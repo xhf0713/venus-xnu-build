@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "device": {
+    "brand": "Xiaomi",
+    "model": "Mi 11",
+    "codename": "venus",
+    "aliases": ["M2011K2C", "M2011K2G"]
+  },
+  "soc": {
+    "platform": "lahaina",
+    "qualcomm": "SM8350",
+    "marketing": "Snapdragon 888",
+    "cpu": {
+      "prime_cores": 1,
+      "performance_cores": 3,
+      "efficiency_cores": 4,
+      "page_granule": null
+    },
+    "gpu": "Adreno 660"
+  },
+  "display": {
+    "width": 1440,
+    "height": 3200,
+    "refresh_hz": [30, 60, 90, 120],
+    "panel_id": null,
+    "touch_controller": null
+  },
+  "storage": {
+    "type": "UFS 3.1",
+    "ufs_host_reg": null,
+    "userdata_root": "required for ios-sweet style bring-up"
+  },
+  "boot": {
+    "method": "fastboot boot",
+    "bootloader_unlocked": null,
+    "temporary_only": true
+  },
+  "ios_identity": {
+    "userland_baseline": "iPhone X iOS 16.7.16 (20H392)",
+    "reported_model": "iPhone10,3",
+    "target": "D22AP"
+  },
+  "port": {
+    "baseline": "ios-apollo",
+    "state": "inventory-only",
+    "verified_on_hardware": false,
+    "source_requirements": [
+      "live Mi 11 DTB",
+      "stock boot/vendor_boot metadata",
+      "read-only fastboot/ADB facts",
+      "device-specific firmware inventory"
+    ]
+  },
+  "hardware_map": {
+    "source": "live venus DTB required",
+    "gic": null,
+    "psci": null,
+    "memory": null,
+    "framebuffer": null,
+    "touch": null,
+    "pmic": null,
+    "wifi": null,
+    "modem": null,
+    "audio": null,
+    "camera": null
+  }
+}
