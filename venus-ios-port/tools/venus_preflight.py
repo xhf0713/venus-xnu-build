@@ -22,13 +22,14 @@ def main() -> int:
         errors.append("soc.qualcomm must be SM8350")
     if profile.get("port", {}).get("verified_on_hardware"):
         errors.append("verified_on_hardware cannot be true before a readback is recorded")
-    if profile.get("port", {}).get("state") != "inventory-only":
-        errors.append("port.state must remain inventory-only until the first device inventory")
+    state = profile.get("port", {}).get("state")
+    if state not in {"inventory-only", "hardware-inventory", "shim-diagnostic"}:
+        errors.append("port.state must be inventory-only, hardware-inventory, or shim-diagnostic")
     if errors:
         for error in errors:
             print(f"ERROR: {error}")
         return 1
-    print("venus profile preflight: PASS (inventory-only; no device write authorized)")
+    print(f"venus profile preflight: PASS (state={state}; iOS boot remains unverified)")
     return 0
 
 

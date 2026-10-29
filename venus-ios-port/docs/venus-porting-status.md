@@ -13,13 +13,22 @@ XNU patches and the build tooling, but its `SM8250` MMIO constants, panel
 driver, touch driver, GPU firmware and Wi-Fi path must not be reused as Mi 11
 facts.
 
+On 2026-10-29 the Mi 11 bootloader was unlocked through Xiaomi's official
+China API client. The official LineageOS `venus` recovery set (`dtbo`,
+`vendor_boot`, `boot`, build 23.2/20261028) was written to slot `b` and booted
+successfully. Recovery's root ADB exported `/sys/firmware/fdt` (776,903 bytes)
+and exposed read-only UFS block nodes. The captured DTB is a Lineage Recovery
+DTB: it is valid evidence for SoC, memory, GIC, UFS and controller addresses,
+but its primary panel node is a simulator panel, so stock panel timings remain
+unverified.
+
 ## Gates before a real boot
 
 | Gate | State | Evidence required |
 | --- | --- | --- |
-| Identify exact model | pending | `venus`/M2011K2C or M2011K2G readback |
-| Extract stock DTB | pending | boot/vendor_boot artifact from the phone |
-| Parse memory/GIC/PSCI/UFS map | pending | redacted `fdt_inventory.py` output |
+| Identify exact model | done | Android reported `M2011K2C`; Recovery USB descriptor reported `M2011K2G`; both are supported `venus` aliases |
+| Extract live DTB | done | root ADB readback from `/sys/firmware/fdt`; stock HyperOS DTB still pending |
+| Parse memory/GIC/PSCI/UFS map | done for Recovery DTB | redacted `fdt_inventory.py` output and `venus_hw_summary.py` |
 | Host shim checks | pending | `clang` host tests and payload validation |
 | XNU build for `venus` | not started | CI build with a dedicated machine profile |
 | Temporary boot | blocked on device facts | unlocked spare phone and `fastboot boot` readback |
@@ -30,8 +39,7 @@ facts.
 - No public `venus` iOS build is being treated as verified here.
 - Mi 11's Adreno 660, 2K panel and touch controller are different from the
   `apollo` baseline and need their own driver work.
-- A stock Android DTB is required for safe address and interrupt discovery;
-  source code alone is not enough because Xiaomi's shipped DT can vary by
-  region and firmware.
+- A stock Android DTB is still required for final panel, touch and firmware
+  selection; the Recovery DTB intentionally selects a simulator DSI panel.
 - The initial target will be a diagnostic XNU boot. It will not promise Wi-Fi,
   cellular, camera, audio, App Store or Apple account support.

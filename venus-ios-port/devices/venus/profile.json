@@ -5,7 +5,10 @@
     "model": "Mi 11",
     "codename": "venus",
     "aliases": ["M2011K2C", "M2011K2G"],
-    "observed_model_code": "M2011K2C"
+    "observed_model_codes": {
+      "android_getprop": "M2011K2C",
+      "lineage_recovery_usb": "M2011K2G"
+    }
   },
   "soc": {
     "platform": "lahaina",
@@ -24,19 +27,31 @@
     "height": 3200,
     "refresh_hz": [30, 60, 90, 120],
     "panel_id": null,
-    "touch_controller": null
+    "panel_candidates": [
+      "k2_38_08_0a_cmd_mode_dsc_dsi_panel",
+      "k2b_38_08_0a_cmd_mode_dsc_dsi_panel"
+    ],
+    "touch_controller": "xiaomi-touch / fts_touch_spi (panel variant still pending)"
   },
   "storage": {
     "type": "UFS 3.1",
-    "ufs_host_reg": null,
+    "ufs_host_reg": "0x01d84000",
+    "ufs_phy_reg": "0x01d87000",
+    "ufs_lanes_per_direction": 2,
     "userdata_root": "required for ios-sweet style bring-up"
   },
   "boot": {
-    "method": "fastboot boot",
-    "bootloader_unlocked": false,
-    "temporary_only": true,
+    "method": "fastboot flash dtbo + vendor_boot + boot (Lineage Recovery diagnostic path)",
+    "bootloader_unlocked": true,
+    "temporary_only": false,
     "observed_slot": "_b",
-    "observed_verified_boot": "green"
+    "observed_verified_boot": "orange",
+    "recovery": {
+      "name": "Lineage Recovery",
+      "version": "23.2 (20261028)",
+      "adb_root": true,
+      "system_partition_written": false
+    }
   },
   "ios_identity": {
     "userland_baseline": "iPhone X iOS 16.7.16 (20H392)",
@@ -45,14 +60,22 @@
   },
   "port": {
     "baseline": "ios-apollo",
-    "state": "inventory-only",
+    "state": "hardware-inventory",
     "verified_on_hardware": false,
     "source_requirements": [
       "live Mi 11 DTB",
       "stock boot/vendor_boot metadata",
       "read-only fastboot/ADB facts",
       "device-specific firmware inventory"
-    ]
+    ],
+    "evidence_boundary": "The captured DTB is from Lineage Recovery, not the stock HyperOS DTB; no iOS boot has been verified."
+  },
+  "live_readback": {
+    "source": "Lineage Recovery 23.2 /sys/firmware/fdt",
+    "dtb_size": 776903,
+    "root_model": "Venus based on Qualcomm Technologies, Inc SM8350",
+    "root_compatible": ["qcom,lahaina-mtp", "qcom,lahaina", "qcom,mtp"],
+    "recovery_adb_identity": "uid=0(root), context=u:r:su:s0"
   },
   "observed_android": {
     "board_platform": "lahaina",
@@ -61,20 +84,69 @@
     "hyperos_build": "OS2.0.6.0.UKBCNXM",
     "ufs_bootdevice": "1d84000.ufshc",
     "selinux": "Enforcing",
-    "dtb_readable_from_adb_shell": false,
-    "boot_partitions_readable_from_adb_shell": false
+    "dtb_readable_from_adb_shell": true,
+    "boot_partitions_readable_from_adb_shell": true,
+    "readback_context": "Lineage Recovery; the B-slot boot/vendor_boot/dtbo now contain the verified Lineage images"
   },
   "hardware_map": {
-    "source": "live venus DTB required",
-    "gic": null,
-    "psci": null,
-    "memory": null,
-    "framebuffer": null,
-    "touch": null,
-    "pmic": null,
-    "wifi": null,
-    "modem": null,
+    "source": "live Lineage Recovery DTB at /sys/firmware/fdt; stock DTB overlay still pending",
+    "gic": {
+      "compatible": "arm,gic-v3",
+      "distributor_base": "0x17a00000",
+      "distributor_size": "0x10000",
+      "redistributor_base": "0x17a60000",
+      "redistributor_size": "0x100000"
+    },
+    "psci": {
+      "compatible": "arm,psci-1.0",
+      "method": "present in DTB; call convention not yet probed on venus"
+    },
+    "memory": {
+      "regions": [
+        {"base": "0x80000000", "size": "0x39700000"},
+        {"base": "0xc0000000", "size": "0x1c0000000"}
+      ],
+      "reported_bytes": 8479834112
+    },
+    "framebuffer": {
+      "splash_base": "0xe2a00000",
+      "splash_size": "0x2300000",
+      "width": 1440,
+      "height": 3200,
+      "note": "Recovery DTB selects a simulator DSI panel; stock panel timing is not inferred from it"
+    },
+    "touch": {
+      "compatible": "xiaomi-touch",
+      "status": "ok",
+      "recovery_modules": ["fts_touch_spi.ko", "xiaomi_touch.ko"]
+    },
+    "pmic": {
+      "spmi_base": "0x0c440000",
+      "controllers": ["pmk8350", "pm8350", "pm8350c", "pm8350b"]
+    },
+    "wifi": {
+      "reserved_memory": "0x01400000",
+      "note": "cnss_wlan_region is present; radio model and PCIe path remain unverified"
+    },
+    "modem": {
+      "reserved_base": "0x8f000000",
+      "reserved_size": "0x10000000"
+    },
     "audio": null,
-    "camera": null
+    "camera": {
+      "compatible": "qcom,cam-cpas",
+      "status": "ok",
+      "note": "camera bus nodes are present; sensor and firmware mapping is not implemented"
+    },
+    "gpu": {
+      "clock_controller_base": "0x03d90000",
+      "firmware_family": "Adreno 660 / a660_*",
+      "note": "firmware names are corroborated by the public venus Lineage device tree"
+    },
+    "ufs": {
+      "host_base": "0x01d84000",
+      "phy_base": "0x01d87000",
+      "lanes_per_direction": 2
+    }
   }
 }

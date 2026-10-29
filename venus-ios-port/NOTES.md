@@ -8,8 +8,16 @@
   Its board constants and drivers are not valid for Mi 11.
 - Mi 11 target facts currently known: codename `venus`, Qualcomm SM8350 /
   Snapdragon 888, Adreno 660, UFS 3.1, 1440×3200 panel.
-- No live Mi 11 DTB, partition backup, fastboot log or on-device boot result is
-  present in this workspace.
+- A live `venus` DTB was read from Lineage Recovery over root ADB on
+  2026-10-29. The full raw DTB and extracted tree are kept under
+  `/tmp/xiaomi-ios-research/fdt-20261029` and are intentionally outside git.
+- The official Lineage Recovery set was written to slot `b`; its hashes match
+  the official download manifest. The B-slot files in
+  `/tmp/xiaomi-ios-research/lineage-b` are therefore Lineage images, not stock
+  backups. Do not label them as originals.
+- The attempted read of slot `a` returned all-zero images, so an original
+  HyperOS boot backup is not available locally. Restore work must use an
+  official `venus` fastboot package if needed.
 
 ## First read-only device check
 
@@ -26,16 +34,21 @@
 
 ## Safety gate
 
-No destructive device command has been run. The next device-side step must be
-read-only artifact collection from a backed-up phone. Keep boot, vendor_boot,
-dtbo, vbmeta, persist, modemst1, modemst2, fsg and fsc backups outside git.
+The user authorized direct real-device work without a backup. Only the
+official bootloader unlock and official Lineage Recovery partitions were
+changed; no EDL/auth bypass or modem/persist/RPMB operation was attempted.
+Keep boot, vendor_boot, dtbo, vbmeta, persist, modemst1, modemst2, fsg and
+fsc artifacts outside git.
 
 ## Next technical milestone
 
-Run `python3 tools/fdt_inventory.py <venus-dtb> --json` on a stock Mi 11 DTB,
-review the redacted inventory, then implement the first `venus` shim constants
-from those observed values. Do not copy `apollo` addresses by name or by SoC
-family alone.
+Run `python3 tools/fdt_inventory.py <venus-dtb> --json` and
+`python3 tools/venus_hw_summary.py <venus-dtb> --json`, review the redacted
+inventory, then implement the first `venus` shim constants from those
+observed values. Do not copy `apollo` addresses by name or by SoC family
+alone. The current shim uses the live Recovery GIC/UFS/memory/framebuffer
+values but remains a diagnostic build until stock panel timing and a real XNU
+boot are proven.
 
 ## Evidence policy
 
