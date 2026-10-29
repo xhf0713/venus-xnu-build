@@ -4,7 +4,8 @@
     "brand": "Xiaomi",
     "model": "Mi 11",
     "codename": "venus",
-    "aliases": ["M2011K2C", "M2011K2G"]
+    "aliases": ["M2011K2C", "M2011K2G"],
+    "observed_model_code": "M2011K2C"
   },
   "soc": {
     "platform": "lahaina",
@@ -32,8 +33,10 @@
   },
   "boot": {
     "method": "fastboot boot",
-    "bootloader_unlocked": null,
-    "temporary_only": true
+    "bootloader_unlocked": false,
+    "temporary_only": true,
+    "observed_slot": "_b",
+    "observed_verified_boot": "green"
   },
   "ios_identity": {
     "userland_baseline": "iPhone X iOS 16.7.16 (20H392)",
@@ -50,6 +53,16 @@
       "read-only fastboot/ADB facts",
       "device-specific firmware inventory"
     ]
+  },
+  "observed_android": {
+    "board_platform": "lahaina",
+    "soc_model": "SM8350",
+    "android_release": "14",
+    "hyperos_build": "OS2.0.6.0.UKBCNXM",
+    "ufs_bootdevice": "1d84000.ufshc",
+    "selinux": "Enforcing",
+    "dtb_readable_from_adb_shell": false,
+    "boot_partitions_readable_from_adb_shell": false
   },
   "hardware_map": {
     "source": "live venus DTB required",

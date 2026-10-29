@@ -11,6 +11,19 @@
 - No live Mi 11 DTB, partition backup, fastboot log or on-device boot result is
   present in this workspace.
 
+## First read-only device check
+
+- ADB device `venus` identified as model `M2011K2C`, SoC `SM8350`, board
+  platform `lahaina`, Android 14, HyperOS `OS2.0.6.0.UKBCNXM`.
+- Active slot is `_b`; `ro.boot.verifiedbootstate=green`,
+  `ro.boot.vbmeta.device_state=locked`, `ro.boot.flash.locked=1`.
+- SELinux is `Enforcing`. The shell account cannot read
+  `/dev/block/by-name/boot_b` or `vendor_boot_b`, and cannot read the live DTB
+  properties. No bypass was attempted.
+- The only safe next route to obtain the stock DTB is an authorized backup or
+  an unlocked-device/recovery path; unlocking may erase user data and requires
+  a separate user decision after backup.
+
 ## Safety gate
 
 No destructive device command has been run. The next device-side step must be
