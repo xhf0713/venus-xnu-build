@@ -306,6 +306,12 @@ const char *loader_boot(uintptr_t dtb)
 		    s->file_size > payload_size - s->file_off ||
 		    s->vmaddr + s->vmsize < s->vmaddr ||
 		    s->vmaddr + s->vmsize > p->virt_base + p->mem_size)
+		{
+			con_hex2("BADSEG", "i=", i, "vw=", (uint32_t)s->vmaddr);
+			con_hex2("BADSEG2", "vsz=", (uint32_t)s->vmsize, "fsz=", (uint32_t)s->file_size);
+			con_hex2("BADSEG3", "foff=", (uint32_t)s->file_off, "psz=", (uint32_t)payload_size);
+			con_hex2("BADSEG4", "vbase=", (uint32_t)p->virt_base, "msz=", (uint32_t)p->mem_size);
+		}
 			return "bad payload segment";
 		uintptr_t dst = s->vmaddr + pa_of_va_base;
 		copy64(dst, (uintptr_t)p + s->file_off, s->file_size);

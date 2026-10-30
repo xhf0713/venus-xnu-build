@@ -720,3 +720,63 @@ then `tools/mkminimalvendorboot.py <lineage vendor_boot_b.img> <payload> <out>`,
 
 Authentication: `gh auth login` device flow, account `xhf0713`, token scopes
 `repo` + `workflow` (no other permissions requested).
+
+## CI kernel pipeline works; display probe is a real blocker; UFS crash is next (2026-10-30 09:50 CDT)
+
+**Build pipeline (working):** the kernel is now built by GitHub Actions from a
+dedicated repo `xhf0713/venus-xnu-build` (fork tree of aTechGeekDev/ios-apollo,
+which has the ath11k header generation step) with the full local series
+0001-0137. Two CI-specific fixes were needed:
+- `tools/mk-ath11k.sh`: compile the wifi object with `-g0` (its DWARF made the
+  kernel link fail with `core.c: failed to resolve types`);
+- the workflow's `validate` job runs on Ubuntu/GNU patch and false-fails the
+  diagnostics patch, so `build` no longer `needs: validate`.
+Run 41061382816 built in 4m26s; kernel artifact downloaded with a **partial
+ZIP Range reader** (`get-kernel-chunks2.sh`: reads the zip central directory
+over HTTP Range and fetches only the 6.78 MB kernel entry, then inflates it).
+Kernel `kernel.development.sweet` sha256
+`ce53feb07f56654647ff796fc5efe153739d2e6c310f2bfef4cb99dcc5ec29f8`, 17,978,480 B.
+
+**Payload cmdline offset:** the payload's cmdline field is at file offset
+**0x48** (608 bytes). Writing it at 0x50 overwrites the first segment's vmaddr
+with zeros and the shim rejects the payload with `bad payload segment` (found
+the hard way). Patch in place at 0x48.
+
+**Display probe (patch 0125) is a real venus blocker.** With the CI kernel the
+log runs to `SWEET FB: probe VIG0/VIG1 ... probe CTL5 ...` and then the screen
+goes black and the machine resets. `sweet_fb_probe()` in
+`iokit/Kernel/arm/SweetFramebuffer.cpp` reads Apollo MDP registers
+(0x0ae01000, DPU 6.0 layout) and has a boot-arg escape:
+`PE_parse_boot_argn("sweetfb_probe")`, level 0 = skip. Adding
+` sweetfb_probe=0` to the payload cmdline (same-length safe, no rebuild) gets
+past it. Also note the probe reports the boot framebuffer as 720x3200 (half of
+the 1440 panel width), another sign the Apollo register map does not match
+venus.
+
+**Next blocker after the probe: the UFS driver, again.** With the probe
+disabled the kernel runs ~54 s and panics:
+
+    panic(cpu 0 caller ...): Kernel data abort. at pc _memmove+0x48,
+      lr _sweet_ufs_strategy+0x29c, esr 0x96000010 (synchronous external abort)
+    backtrace: _cluster_io+0xa40 -> _buf_strategy+0x238 ->
+      _sweet_ufs_strategy -> _memmove
+
+So the failing copy is the clustered-I/O read path. XNU's `buf_map`
+(bsd/vfs/vfs_bio.c) maps a `B_CLUSTER` buffer through `ubc_upl_map()` +
+`b_uploffset`; the store into that mapping takes a bus error, i.e. one of the
+UPL pages resolves to a physical address that does not exist. Next step: add a
+diagnostic that prints `b_flags/b_bcount/b_data` for cluster buffers (include
+the internal `../sys/buf.h` from `bsd/dev/sweet_ufs.c` so `struct buf` is
+complete) and fix the driver's cluster path, e.g. by using
+`buf_map_range()`/`buf_upl` correctly or bouncing cluster I/O through the
+driver's own buffer.
+
+## Useful CI commands (2026-10-30)
+
+    gh run list -R xhf0713/venus-xnu-build --workflow=xnu.yml --limit 1
+    gh run download <run> -R xhf0713/venus-xnu-build -n xnu-kernel -D <dir>
+    # if the link is slow: /tmp/xiaomi-ios-research/get-kernel-chunks2.sh
+    tools/build-venus-payload.sh <kernel> /tmp/xiaomi-ios-research/lineage-b/boot_b.img <out>
+    python3 tools/mkminimalvendorboot.py <lineage vendor_boot_b.img> <out>/SWEETXNU.payload <out>/vendor_boot.img
+    fastboot flash vendor_boot_b <out>/vendor_boot.img
+    fastboot boot /tmp/xiaomi-ios-research/venus-handoff2/shim-v3-small.img
