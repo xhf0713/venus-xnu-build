@@ -368,6 +368,47 @@ static void __attribute__((unused)) psci_line(const char *label, uint64_t fn)
 #define PRAM_BASE	0x27ff00000UL
 #define PRAM_SIZE	0x00100000UL
 
+/*
+ * Breadcrumb ring written by the venus UFS driver (patch 0138) at physical
+ * 0x27fe00000: seq, flags, off, count, done, want, vaddr per chunk, so a crash
+ * inside the driver can be read back after the reset.
+ */
+#define BC_PA		0x27fe00000UL
+#define BC_MAGIC	0x5345455457554653ULL
+#define BC_N		64
+
+static void dump_breadcrumbs(void)
+{
+	const volatile uint64_t *p = (const volatile uint64_t *)BC_PA;
+	int newest = 0, shown = 0;
+	uint64_t maxseq = 0;
+
+	if (p[0] != BC_MAGIC) {
+		con_str("BC", "no breadcrumb magic");
+		return;
+	}
+	for (int i = 0; i < BC_N; i++) {
+		uint64_t seq = p[8 + i * 8];
+
+		if (seq > maxseq) {
+			maxseq = seq;
+			newest = i;
+		}
+	}
+	con_hex("BCMAX", maxseq);
+	for (int k = 0; k < BC_N && shown < 6; k++) {
+		int idx = (newest - k + BC_N) % BC_N;
+		const volatile uint64_t *r = &p[8 + idx * 8];
+
+		if (r[0] == 0)
+			continue;
+		con_hex2("BC", "seq=", (uint32_t)r[0], "fl=", (uint32_t)r[1]);
+		con_hex2("BC2", "cnt=", (uint32_t)r[3], "done=", (uint32_t)r[4]);
+		con_hex2("BC3", "want=", (uint32_t)r[5], "va=", (uint32_t)r[6]);
+		shown++;
+	}
+}
+
 static void dump_pram(void)
 {
 	const volatile uint8_t *p = (const volatile uint8_t *)PRAM_BASE;
@@ -447,6 +488,7 @@ void shim_main(uint64_t dtb)
 	stage = "pram";
 	con_str("DIAG", "XNU /pram debug log dump (no handover)");
 	dump_pram();
+	dump_breadcrumbs();
 	con_str("DIAG", "dump done, screen held for capture");
 	delay_ms(480000);
 	reset(60);

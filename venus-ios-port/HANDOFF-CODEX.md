@@ -1,0 +1,184 @@
+# 交接文档：Xiaomi Mi 11 (venus / SM8350) 的 iOS 16 (XNU-8796) 移植
+
+> 给接手的 Codex：读完这份就能接着干。所有路径、命令、坑都是实测过的。
+> 工作目录：`/Users/xhf/Documents/ChatGPT/小米手机刷机IOS/venus-ios-port/`
+> 迁移环境：macOS 主机（无 Linux 机器），手机 = Xiaomi Mi 11 (venus, SM8350/Snapdragon 888)。
+
+---
+
+## 0. 一句话现状
+
+iOS 16 的 root 文件系统（HFSX）已经能在 Mi 11 上跑起来（launchd + SpringBoard 已启动过），
+XNU 内核已由 **GitHub Actions CI** 从我们自己的 137+ 补丁序列稳定构建；
+现在卡在 **UFS 驱动在 cluster I/O（聚集读）路径上的外部中止 panic**（`cluster_io → buf_strategy → sweet_ufs_strategy → memmove`）。
+显示子系统的 Apollo 寄存器探测（补丁 0125）是真阻塞，已用启动参数 `sweetfb_probe=0` 绕过（无需重编内核）。
+
+---
+
+## 1. 关键事实（别重复踩）
+
+| 事实 | 说明 |
+|---|---|
+| ABL 只把 **vendor_boot 分区的 ramdisk** 当 `/chosen` initrd | boot.img 的 ramdisk 被忽略（实测 `GZIP 00000000ADC6C000`）。payload 必须打进 vendor ramdisk |
+| 设备跑在 **EL1** | EL1 物理定时器寄存器（`CNTP_CTL_EL0`）在 venus 上 **未定义** → 早期 panic `str=d51be228`；补丁 0136 跳过物理定时器掩码是正确修复 |
+| GICv3 在 0x17a00000 / 0x17a60000 | 虚拟定时器 PPI 27 (0x1B) 在 EL1 可用（已验证 `hppi/last=0x1B`） |
+| 启动镜像必须用 **Boot Header v3** | v2 容器会 `Booting OKAY` 但设备卡在 fastboot |
+| `Load Error` 不是镜像问题 | 是 `slot-unbootable:b:yes` / `slot-retry-count:b:0`；修法：`fastboot reboot bootloader` + `fastboot set_active b` |
+| payload 的 cmdline 字段在文件偏移 **0x48**（608 字节） | 写到 0x50 会覆盖段表 seg0 的 vmaddr → shim 报 `bad payload segment` |
+| payload 结构 | `SWEETXNU` magic, ver=1, nsegs, virt_base, entry, adt_off/size, kernel_end, phys_base, mem_size, cmdline[608], 段表在 0x2a8（每段 32 字节：vmaddr, vmsize, file_off, file_size） |
+| 段必须满足 `vmsize >= file_size` | 否则 loader 拒绝 |
+| 显示 probe 补丁 0125 | `sweet_fb_probe()` 读 Apollo MDP（0x0ae01000，DPU 6.0 布局）；venus 上跑完 `probe CTL5` 就黑屏重启。**启动参数 `sweetfb_probe=0` 可关闭**（`PE_parse_boot_argn`，level 0 = skip） |
+| 当前 panic | `_memmove+0x48` ← `_sweet_ufs_strategy+0x29c`，esr=0x96000010（同步外部中止），调用链 `_cluster_io+0xa40 → _buf_strategy+0x238 → sweet_ufs_strategy → memmove`（读路径：`memcpy(vaddr+done, bounce+skip, want)`，vaddr 来自 `buf_map`） |
+| XNU 的 `buf_map`（bsd/vfs/vfs_bio.c） | 非 `B_CLUSTER`：返回 `b_datap`；`B_CLUSTER`：`ubc_upl_map(upl) + b_uploffset`（legacy 模式，映射整个 UPL） |
+| decmpfs | macOS `tar`/`cp`/`ditto` 会保留压缩；`rsync`（无 `-X`）和 `COPYFILE_DISABLE=1 cp` 会展开。重建 root 用 `rsync -rltpH` + `COPYFILE_DISABLE=1` |
+| root fs 要求 | dyld shared cache 必须 **uid 0**（否则 `owned by uid=501 instead of 0`）；CSR `lp-sip0=0x6f` 允许未签名 cache；需要 `systembag.kb`（`<data>U1dFRVQ=</data>`）+ `_logd`(272) 目录带 `.migrated` |
+| 挂载 root 镜像 | 必须 `hdiutil attach -owners on`（默认 noowners 会让 chown 静默无效）；刷入的镜像必须是 **裸 HFSX**（偏移 1024 处 `HX\x00\x05`），从 dmg 取 Apple_HFS 分区（offset 409640 sectors, size 32882608）再 `img2simg` |
+| CI 的 ath11k 对象 | 必须 `-g0` 编译（`tools/mk-ath11k.sh`），否则链接报 `core.c: failed to resolve types` |
+| CI 的 validate 作业 | 跑在 Ubuntu（GNU patch），会误判纯新增补丁；`.github/workflows/xnu.yml` 里 build **不再 `needs: validate`** |
+| CI run 可能是红的但构建成功 | 只看 `build` job 是否绿；validate 失败不影响产物 |
+
+---
+
+## 2. 仓库与 CI
+
+- 主仓库（本地）：`/Users/xhf/Documents/ChatGPT/小米手机刷机IOS/venus-ios-port/`
+  - `xnu/patches/0001..0138` 补丁序列（138 个；0137 = UFS 诊断，0138 = UFS 面包屑，**0138 目前上下文需要按 buildtree 里的真实文件修正**）
+  - `shim/`（loader.c, start.S, shim.c, build-clang.sh）
+  - `tools/`（mkpayload.py, mkadt.py, mkbootv3.py, mkminimalvendorboot.py, build-venus-payload.sh）
+  - `NOTES.md`（全部实测证据日志）、`docs/venus-porting-status.md`、`docs/venus-root-plan.md`
+- **CI 构建仓库**：`https://github.com/xhf0713/venus-xnu-build`（private；内容 = aTechGeekDev/ios-apollo 的完整树 + 我们的补丁）
+  - workflow：`.github/workflows/xnu.yml`，`runs-on: macos-14`（Xcode 15.0.x，必备）
+  - 触发：push 到 `main`（改 `xnu/patches/**` 或 `tools/mk-ath11k.sh` 会自动触发），或
+    `gh workflow run xnu.yml -R xhf0713/venus-xnu-build -f macos_version=13.5 -f kernel_config=DEVELOPMENT -f machine_config=SWEET -f keep_going=true`
+  - 状态：`gh run list -R xhf0713/venus-xnu-build --workflow=xnu.yml --limit 3`
+  - 构建约 **4.5 分钟**
+- GitHub 账号 `xhf0713`（token scopes: gist, read:org, repo, workflow）。**用户没有 Apple 开发者账号也不需要**。
+- 网络：走用户 Mac 上的 FlClash 代理（fake-IP 198.18.0.0/15，HTTP 端口 7890），**对 GitHub 时通时断、带宽常只有 20–150 KB/s**。
+
+### 下载 CI 产物（重要技巧）
+60 MB 的 `xnu-kernel` artifact 在这种网速下下不动。用 **HTTP Range 只取 zip 里的内核条目**：
+```bash
+/tmp/xiaomi-ios-research/get-kernel-chunks2.sh        # 旧 run id 写死在脚本里，改 RUN 即可
+```
+脚本逻辑：`gh api .../artifacts` 拿 archive_download_url → `curl -sSI` 取 302 Location（Azure blob 签名 URL，**4 分钟就过期**，脚本会自动刷新）→ Range 取 zip 尾部 64KB 读 EOCD → 取中央目录 → 定位 `kernel.development.sweet` 条目 → 256KB 分块拉取该条目（6.78MB）→ zlib 解压。
+更省事的全自动版本：`/tmp/xiaomi-ios-research/ci-iterate.sh`（等最新 run → 下载内核 → 建 payload → 加 `sweetfb_probe=0` → 打 vendor_boot）。
+
+---
+
+## 3. 设备操作（每轮实验）
+
+```bash
+# 0) 设备必须在 fastboot（崩溃后需手动：长按电源 12s → 音量下+电源）
+fastboot devices
+
+# 1) 刷 payload 的 vendor_boot（A/B slot b）
+fastboot flash vendor_boot_b /tmp/venus-ci-out4/vendor_boot-ci4.img
+fastboot reboot bootloader
+fastboot set_active b
+
+# 2) 启动 shim（v3，小镜像，只做 handoff）
+fastboot boot /tmp/xiaomi-ios-research/venus-handoff2/shim-v3-small.img
+
+# 3) 观察屏幕（会打印内核日志），崩溃后：
+#    重启到 fastboot，boot 面包屑/PRAM 转储 shim，拍照
+fastboot boot /tmp/venus-pram2/pram2-small.img        # 打印 /pram 与 UFS 面包屑环
+```
+其它常用镜像：
+- 还原 Android/Recovery：`fastboot flash vendor_boot_b /tmp/xiaomi-ios-research/lineage-b/vendor_boot_b.img`（sha256 a8a46e52…）
+- pram 转储：`/tmp/xiaomi-ios-research/venus-pram/pram-v3-small.img`
+- 修复 `Load Error`：`fastboot reboot bootloader && fastboot set_active b`
+
+---
+
+## 4. 已打通的里程碑
+
+1. fastboot 临时启动流水线可复现（shim → XNU → ADT → payload）。
+2. EL1 定时器问题修复（0136），XNU 不再早期 panic。
+3. root fs（iOS 16 HFSX）可挂载，launchd + SpringBoard 跑起来（用公开内核的旧 payload）。
+4. **CI 内核构建**：137 补丁 + venus 门控（0135）+ 定时器修复（0136）+ UFS 诊断（0137）→ 构建成功（4m26s）。
+5. 显示 probe 阻塞定位并用 `sweetfb_probe=0` 绕过；绕过内核跑到 ~54s 后在 UFS cluster 读 panic。
+
+---
+
+## 5. 当前唯一阻塞点与下一步
+
+**阻塞**：`sweet_ufs_strategy` 读路径 `memcpy(vaddr + done, bounce + skip, want)` 触发外部中止。
+- 该 buffer 来自 `cluster_io`（聚集读），很可能带 `B_CLUSTER`（`buf_map` 走 UPL 映射），也可能带 `B_PHYS`/`B_PAGEIO`。
+- 需要知道崩溃那一刻 `buf->b_flags / b_bcount / b_upl / b_uploffset / b_data` 的真实值。
+
+**已准备好的观测方案（补丁 0138，待修好上下文）**：
+`xnu/patches/0138-venus-ufs-breadcrumb.patch` 让驱动把每个 I/O 块的
+`seq, flags, off, count, done, want, vaddr` 写进**物理地址 0x27fe00000** 的 64 条环形记录（magic `SWEETUFS`）；
+对应的 shim（`/tmp/venus-pram2/pram2-small.img`，源码 `shim/shim.c` 的 `dump_breadcrumbs()`）会在重启后把最近 6 条打出来：
+```
+BCMAX seq=...
+BC   seq=.. fl=..        (b_flags)
+BC2  cnt=.. done=..      (b_bcount / 已拷贝字节)
+BC3  want=.. va=..       (本次拷贝长度 / buf_map 返回的地址)
+```
+**当前 0138 的 hunk 上下文不对**（CI 里 `xnu-series-file.py: 0138 ... does not apply`）。
+修法：用上一轮成功构建的 buildtree（artifact `xnu-buildtree`）里的真实文件做上下文。
+该 artifact 可用同样 Range 技巧下（约 23.7 MB，慢），解压后取 `xnu/bsd/dev/sweet_ufs.c`。
+（下载脚本参考 `/tmp/xiaomi-ios-research/get-buildtree.sh`。）
+
+**拿到 breadcrumb 后的修法方向**（按可能性排序）：
+1. `B_CLUSTER` 时 `buf_map()` 的 UPL 映射范围/偏移不对 → 改用 `buf_map_range(bp, &vaddr)`（新 API）或自己 `ubc_upl_map` + 只在 `b_uploffset..b_uploffset+b_bcount` 内拷贝；
+2. cluster buffer 的 `b_real_bp`/`b_datap` 路径返回了无效地址 → 拷贝前校验 `vaddr` 是否在内核地址范围；
+3. 驱动自己的 bounce/`dma_sync` 把某些页 cache 状态弄坏 → 读路径加 `invalidate_dcache64`（当前 0069 的 `ufscache` 逻辑）；
+4. 兜底：把 cluster I/O 的请求拆成 ≤ `BOUNCE_SIZE` 且按 `UFS_BLOCK` 对齐的单块，绕开 UPL（先用 breadcrumb 确认是不是只在大请求时崩）。
+
+---
+
+## 6. 常用命令速查
+
+```bash
+# 构建内核（push 自动触发；或手动 dispatch）
+cd /tmp/venus-build-repo && git add -A && git commit -m "..." && git push
+
+# 等构建 + 下内核 + 打包（全自动）
+/tmp/xiaomi-ios-research/ci-iterate.sh
+
+# 手动打 payload（内核 → payload → vendor_boot）
+cd "/Users/xhf/Documents/ChatGPT/小米手机刷机IOS/venus-ios-port"
+tools/build-venus-payload.sh <kernel> /tmp/xiaomi-ios-research/lineage-b/boot_b.img /tmp/out
+python3 tools/mkminimalvendorboot.py /tmp/xiaomi-ios-research/lineage-b/vendor_boot_b.img /tmp/out/SWEETXNU.payload /tmp/out/vendor_boot.img
+
+# 改 cmdline（务必 0x48，不是 0x50）
+python3 - <<'PY'
+d=bytearray(open('/tmp/out/SWEETXNU.payload','rb').read()); C=0x48; L=608
+cur=bytes(d[C:C+L]).split(b'\0')[0]; new=cur+b' sweetfb_probe=0'
+d[C:C+L]=new+b'\0'*(L-len(new)); open('/tmp/out/p2.payload','wb').write(d)
+PY
+
+# 编译 shim
+./shim/build-clang.sh /tmp/shimout
+SHIM_CFLAGS=-DSHIM_HANDOFF_ONLY ./shim/build-clang.sh /tmp/shimhandoff
+python3 tools/mkbootv3.py /tmp/xiaomi-ios-research/lineage-b/boot_b.img /tmp/shimout/Image /tmp/shimout/shim.img
+
+# 符号化 panic（内核是 Mach-O，text 基址 0xfffffe0007004000）
+/opt/homebrew/opt/llvm/bin/llvm-nm -n --defined-only <kernel> | sort
+```
+
+---
+
+## 7. 环境备忘
+
+- 主机：macOS 27.2，Xcode 只有 CommandLineTools（**不能本地编 xnu-8796**，必须 CI）。
+- 关键产物目录（不在 git 里）：
+  - `/tmp/xiaomi-ios-research/venus-handoff2/`（shim-v3-small.img、各种 vendor_boot）
+  - `/tmp/xiaomi-ios-research/lineage-b/`（boot_b.img / vendor_boot_b.img 模板，vendor_boot_b.img sha256 a8a46e52…）
+  - `/tmp/xiaomi-ios-research/ios-root-macos/ios16-root.img.dmg`（原始 root）、`ios-root2.sparseimage`、`ios-root2-bare.simg`
+  - `/tmp/xiaomi-ios-research/venus-pram/`（pram 转储 shim）、`/tmp/venus-pram2/`（面包屑 shim）
+  - `/tmp/venus-build-repo/`（CI 仓库本地克隆）、`/tmp/kernel-ci.sweet`、`/tmp/venus-ci-out4/`
+- 设备序列号：`7bede822`；USB 偶发 bulk-write 失败（`e00002ed`）→ 换线/换口。
+- 用户偏好：中文汇报、表格/要点、诚实评估可行性；凌晨已连续多轮，尽量减少他的物理操作（只有在需要拍照/重置时才找他）。
+
+---
+
+## 8. 给 Codex 的第一件事
+
+1. 下载/解压 buildtree（`get-buildtree.sh`，或等 `/tmp/buildtree.tgz` 完成），取出 `xnu/bsd/dev/sweet_ufs.c`；
+2. 用它修正 `0138-venus-ufs-breadcrumb.patch` 的两个 hunk（helper 放在 `dma_clean()` 之后；调用点放在 `void *bounce = ...` 之后、`if (rd) {` 之前）；
+3. push 到 `xhf0713/venus-xnu-build` → 等构建绿 → `ci-iterate.sh` 出镜像；
+4. 刷入、启动、崩溃后重启、boot `pram2-small.img`，读 breadcrumb；
+5. 按 §5 的方向改驱动，重复 3–4，直到越过 UFS panic。

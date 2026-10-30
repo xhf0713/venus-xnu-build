@@ -1,0 +1,59 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -134,6 +134,58 @@
+ 	clean_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
+ }
+ 
++/*
++ * venus breadcrumb ring (2026-10-30): this kernel panics inside the clustered
++ * read copy with a synchronous external abort, and the panic screen only shows
++ * the last screenful of the log.  Record every UFS chunk in a fixed physical
++ * page that the boot shim can read back after the reset, so the next boot
++ * shows exactly what the driver was doing when the machine died.
++ */
++#define VENUS_UFS_LOG_PA	0x27fe00000ULL
++#define VENUS_UFS_LOG_N		64
++#define VENUS_UFS_LOG_MAGIC	0x5345455457554653ULL	/* "SWEETUFS" */
++
++struct venus_ufs_rec {
++	uint64_t seq, flags, off, count, done, want, vaddr, pad;
++};
++
++static volatile struct venus_ufs_rec *sweet_ufs_log;
++static uint64_t sweet_ufs_log_seq;
++
++static void
++sweet_ufs_breadcrumb(uint32_t flags, uint64_t off, uint32_t count, uint32_t done,
++    uint32_t want, uint64_t vaddr)
++{
++	volatile struct venus_ufs_rec *r;
++
++	if (sweet_ufs_log == NULL) {
++		sweet_ufs_log = (volatile struct venus_ufs_rec *)
++		    ml_io_map(VENUS_UFS_LOG_PA, PAGE_SIZE);
++		if (sweet_ufs_log == NULL) {
++			return;
++		}
++		sweet_ufs_log[0].seq = VENUS_UFS_LOG_MAGIC;
++	}
++	r = &sweet_ufs_log[1 + (sweet_ufs_log_seq++ % VENUS_UFS_LOG_N)];
++	r->seq = sweet_ufs_log_seq;
++	r->flags = flags;
++	r->off = off;
++	r->count = count;
++	r->done = done;
++	r->want = want;
++	r->vaddr = vaddr;
++}
++
+ /*
+  * One SCSI command in slot 0, data (if any) to/from the bounce buffer
+  * (to the device when write is set). Returns 0 or an errno.
+@@ -371,6 +423,7 @@
+ 		uint32_t want = MIN(count - done, BOUNCE_SIZE - skip);
+ 		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
+ 		void *bounce = (void *)(su.dma + DMA_BOUNCE);
++		sweet_ufs_breadcrumb(buf_flags(bp), off, count, done, want, (uint64_t)(uintptr_t)vaddr);
+ 		if (rd) {
+ 			error = ufs_read_blocks(su.first_block + lba, blocks);
+ 			if (!error) {
