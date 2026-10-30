@@ -106,7 +106,7 @@ fastboot boot /tmp/venus-pram2/pram2-small.img        # 打印 /pram 与 UFS 面
 - 该 buffer 来自 `cluster_io`（聚集读），很可能带 `B_CLUSTER`（`buf_map` 走 UPL 映射），也可能带 `B_PHYS`/`B_PAGEIO`。
 - 需要知道崩溃那一刻 `buf->b_flags / b_bcount / b_upl / b_uploffset / b_data` 的真实值。
 
-**已准备好的观测方案（补丁 0138，待修好上下文）**：
+**已准备好的观测方案（补丁 0138，已用真实源码修正，CI 构建已绿）**：
 `xnu/patches/0138-venus-ufs-breadcrumb.patch` 让驱动把每个 I/O 块的
 `seq, flags, off, count, done, want, vaddr` 写进**物理地址 0x27fe00000** 的 64 条环形记录（magic `SWEETUFS`）；
 对应的 shim（`/tmp/venus-pram2/pram2-small.img`，源码 `shim/shim.c` 的 `dump_breadcrumbs()`）会在重启后把最近 6 条打出来：
@@ -116,10 +116,12 @@ BC   seq=.. fl=..        (b_flags)
 BC2  cnt=.. done=..      (b_bcount / 已拷贝字节)
 BC3  want=.. va=..       (本次拷贝长度 / buf_map 返回的地址)
 ```
-**当前 0138 的 hunk 上下文不对**（CI 里 `xnu-series-file.py: 0138 ... does not apply`）。
-修法：用上一轮成功构建的 buildtree（artifact `xnu-buildtree`）里的真实文件做上下文。
-该 artifact 可用同样 Range 技巧下（约 23.7 MB，慢），解压后取 `xnu/bsd/dev/sweet_ufs.c`。
-（下载脚本参考 `/tmp/xiaomi-ios-research/get-buildtree.sh`。）
+**0138 已修好**：用 buildtree（artifact `xnu-buildtree`，已下载解压在 `/tmp/bt/`）
+里的真实 `xnu/bsd/dev/sweet_ufs.c` 生成，CI run **41078851581** 构建绿（`✓ build in 4m42s`），
+补丁已推到 `xhf0713/venus-xnu-build` 的 main。
+现成镜像：`/tmp/venus-ci-out5/vendor_boot-ci5.img`（含 0138 + `sweetfb_probe=0`），
+面包屑转储 shim：`/tmp/venus-pram2/pram2-small.img`。
+（make 新镜像：`/tmp/xiaomi-ios-research/pack-run.sh <run-id>`。）
 
 **拿到 breadcrumb 后的修法方向**（按可能性排序）：
 1. `B_CLUSTER` 时 `buf_map()` 的 UPL 映射范围/偏移不对 → 改用 `buf_map_range(bp, &vaddr)`（新 API）或自己 `ubc_upl_map` + 只在 `b_uploffset..b_uploffset+b_bcount` 内拷贝；
