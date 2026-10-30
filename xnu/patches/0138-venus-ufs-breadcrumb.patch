@@ -1,10 +1,9 @@
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
-@@ -134,6 +134,58 @@
- 	clean_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
+@@ -145,6 +145,48 @@
  }
  
-+/*
+ /*
 + * venus breadcrumb ring (2026-10-30): this kernel panics inside the clustered
 + * read copy with a synchronous external abort, and the panic screen only shows
 + * the last screenful of the log.  Record every UFS chunk in a fixed physical
@@ -46,10 +45,11 @@
 +	r->vaddr = vaddr;
 +}
 +
- /*
++/*
   * One SCSI command in slot 0, data (if any) to/from the bounce buffer
   * (to the device when write is set). Returns 0 or an errno.
-@@ -371,6 +423,7 @@
+  */
+@@ -452,6 +494,7 @@
  		uint32_t want = MIN(count - done, BOUNCE_SIZE - skip);
  		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
  		void *bounce = (void *)(su.dma + DMA_BOUNCE);
