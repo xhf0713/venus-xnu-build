@@ -134,3 +134,21 @@ investigation once the root below is correct.
   (sha256 `a8a46e52…`).
 - Android `userdata` is already gone (it holds the iOS root since 2026-10-29);
   this is documented in `NOTES.md`.
+
+## Which kernel the dyld stage needs (evidence, 2026-10-30)
+
+- The local patch series contains **no** `dyld_shared_cache`/subcache patch
+  (only `vm_shared_region` references in the crash-log and sampler patches), so
+  vanilla XNU is expected to handle iOS 16 split caches; the failure is most
+  likely that the cache is not where the SWEET root layout puts it, or that the
+  hand-built root's copy is not the cryptex hard link the kernel maps.
+- The **public** SWEET kernel prints to the framebuffer and reaches launchd,
+  and the venus build of the local series contains the AMFI 0x5a handler
+  (`sweetamfistate`) that dyld asks for. Both kernels carry the framebuffer
+  console (`sweetfb` strings and the `0xe2a00000` base are present in both).
+- Therefore: fix the root first (this document). If dyld still reports
+  `no dyld cache` with a correct cryptex layout, the next suspect is the
+  public kernel's shared-region handling and the venus kernel becomes
+  mandatory - which means finding out where that kernel dies before its first
+  printf (its `/pram` region reads back all zeros, so the death is before
+  debug-log init).
