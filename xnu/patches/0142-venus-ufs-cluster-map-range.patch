@@ -1,0 +1,20 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -482,7 +482,7 @@ sweet_ufs_strategy(buf_t bp)
+ 	if (count == 0) {
+ 		goto done;
+ 	}
+-	if (buf_map(bp, &vaddr)) {
++	if (buf_map_range(bp, &vaddr)) {
+ 		error = EIO;
+ 		goto done;
+ 	}
+@@ -518,7 +518,7 @@ sweet_ufs_strategy(buf_t bp)
+ 		buf_setresid(bp, count - done);
+ 	}
+ 	lck_mtx_unlock(&sweet_ufs_lock);
+-	buf_unmap(bp);
++	buf_unmap_range(bp);
+ 
+ done:
+ 	if (error) {
