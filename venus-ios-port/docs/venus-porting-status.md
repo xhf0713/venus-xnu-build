@@ -29,17 +29,29 @@ unverified.
 | Identify exact model | done | Android reported `M2011K2C`; Recovery USB descriptor reported `M2011K2G`; both are supported `venus` aliases |
 | Extract live DTB | done | root ADB readback from `/sys/firmware/fdt`; stock HyperOS DTB still pending |
 | Parse memory/GIC/PSCI/UFS map | done for Recovery DTB | redacted `fdt_inventory.py` output and `venus_hw_summary.py` |
-| Host shim checks | pending | `clang` host tests and payload validation |
-| XNU build for `venus` | not started | CI build with a dedicated machine profile |
-| Temporary boot | blocked on device facts | unlocked spare phone and `fastboot boot` readback |
+| GPU/GMU/SMMU inventory | Recovery DTB plus KGSL runtime registration done | KGSL, GMU, GPUCC, SMMU registers/IRQs, GPU carve-out and `Adreno660v2` sysfs readback |
+| Host shim checks | done for the diagnostic artifact | Homebrew LLVM cross-build, zero C `ABS64` relocations, zero unresolved symbols, and host framebuffer render |
+| XNU build for `venus` | a public plain-arm64 SWEET artifact is available; timer guard 0136 is source-only | full Xcode/iig or CI build with patches 0135–0136, then `tools/build-venus-payload.sh` |
+| Diagnostic shim temporary boot | passed | `fastboot boot` returned `OKAY`; user photo shows shim loader and read-only UFS/GPT probe |
+| XNU temporary boot | public payload reached an early panic; no Venus-safe build yet | build with patches 0135–0136, then repeatable `fastboot boot` with screen/USB readback |
 | iOS UI | unverified | on-device log plus screen/readback evidence |
 
 ## Known blockers
 
 - No public `venus` iOS build is being treated as verified here.
+- The public trial still panics in `_fiq_context_init` at `CNTP_CTL_EL0`; the
+  source guard in patch 0136 has not yet been included in a device image.
 - Mi 11's Adreno 660, 2K panel and touch controller are different from the
   `apollo` baseline and need their own driver work.
 - A stock Android DTB is still required for final panel, touch and firmware
   selection; the Recovery DTB intentionally selects a simulator DSI panel.
 - The initial target will be a diagnostic XNU boot. It will not promise Wi-Fi,
   cellular, camera, audio, App Store or Apple account support.
+
+## GPU work order
+
+The A660-specific work is tracked in
+[docs/venus-gpu-plan.md](venus-gpu-plan.md). The first device milestone is a
+read-only GPU/GMU inventory, followed by a firmware handshake and one fenced
+2D command. CPU framebuffer output remains the fallback throughout these
+stages.

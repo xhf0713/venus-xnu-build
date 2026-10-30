@@ -2,8 +2,8 @@
 """Build the minimal Apple Device Tree that the SWEET xnu needs to boot.
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
-address comes from the sweet live FDT. Usage:
-  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--p3] [--touch-fw FW.bin] [--gmu-fw a650_gmu.bin]
+address comes from the target live FDT. Usage:
+  mkadt.py OUT.adt [--venus] [--dump] [--qemu] [--highmem] [--p3] [--touch-fw FW.bin] [--gmu-fw a650_gmu.bin]
             [--sqe-fw a650_sqe.fw] [--zap-mdt a650_zap.mdt] [--zap-seg a650_zap.b02] [--wifi-fw DIR|amss.bin] [--wifi-board FILE] [--wifi-mac aa:bb:cc:dd:ee:ff]
 /product says the display is sRGB, not the iPhone X's P3 (--p3 keeps P3): see build().
 --file /usr/local/PATH=LOCAL (as many as wanted) carries a file in /sweet-files; the kernel
@@ -69,6 +69,18 @@ VTIMER_INTID = 27
 QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE = 0x08000000, 0x080a0000, 62500000
 QEMU_VTIMER_INTID = 27
 
+# Mi 11 `venus` Recovery DTB (SM8350/lahaina). The upper DDR bank is the
+# kernel-managed range; fixed Qualcomm carve-outs are in the low bank.
+VENUS_PHYS_BASE = 0xc0000000
+VENUS_MEM_SIZE = 0x1c0000000
+VENUS_GICD, VENUS_GICD_SIZE = 0x17a00000, 0x10000
+VENUS_GICR, VENUS_GICR_SIZE = 0x17a60000, 0x100000
+VENUS_FB, VENUS_FB_SIZE = 0xe2a00000, 0x2300000
+VENUS_FB_W, VENUS_FB_H = 1440, 3200
+VENUS_FB_STRIDE = VENUS_FB_W * 4
+VENUS_UFS, VENUS_UFS_SIZE = 0x01d84000, 0x3000
+VENUS_TIMEBASE = 19200000
+
 BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
 
 # The iOS userland is the iPhone X (iPhone10,3 / D22AP) IPSW. MobileGestalt
@@ -106,14 +118,24 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, touch_fw=None, gmu_fw=None, gpu_extra=(), p3=False, files=(),
+def build(seed=None, qemu=False, highmem=False, venus=False, touch_fw=None, gmu_fw=None, gpu_extra=(), p3=False, files=(),
           deletes=(), lists=(), wifi=(), macs=()):
-    """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
-    phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
+    """Build the SWEET ADT; ``venus`` selects the Mi 11 Recovery-DTB map."""
+    if qemu and venus:
+        raise ValueError("--qemu and --venus are mutually exclusive")
+    if venus:
+        phys_base, mem_size = VENUS_PHYS_BASE, VENUS_MEM_SIZE
+    else:
+        phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
     # Carve the panic log off the top so the kernel never allocates over it.
     panic_base = phys_base + mem_size - PANIC_LOG_SIZE
     mem_size -= PANIC_LOG_SIZE
-    gicd, gicr, timebase = (QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE) if qemu else (GICD, GICR, TIMEBASE)
+    if qemu:
+        gicd, gicr, timebase = QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE
+    elif venus:
+        gicd, gicr, timebase = VENUS_GICD, VENUS_GICR, VENUS_TIMEBASE
+    else:
+        gicd, gicr, timebase = GICD, GICR, TIMEBASE
     seed = seed if seed is not None else os.urandom(64)
     phandle = iter(range(1, 1000))
     ph = lambda: ('AAPL,phandle', u32(next(phandle)))
@@ -171,10 +193,24 @@ def build(seed=None, qemu=False, highmem=False, touch_fw=None, gmu_fw=None, gpu_
     # QEMU retains its original single-CPU tree: its MPIDRs differ from sweet.
     cpu_nodes = []
     for core in range(1 if qemu else 8):
+        if venus:
+            # The live Recovery DTB reports the generic ``qcom,kryo``
+            # compatible.  Keep the SM8350 marketing name as a second
+            # compatible for consumers that use the more specific spelling,
+            # while retaining the generic match used by XNU's CPU parser.
+            # Keep the older SWEET CPU personality alias so a public
+            # pre-Venus kernel can register the boot CPU during bring-up;
+            # the live Venus identity remains first in the list.
+            cpu_compatible = (cstr('qcom,kryo') + cstr('qcom,kryo680') +
+                              cstr('qcom,kryo470') + cstr('ARM,v8'))
+            cpu_clock = 1800000000 if core < 4 else 2420000000 if core < 7 else 2840000000
+        else:
+            cpu_compatible = cstr('qcom,kryo470') + cstr('ARM,v8')
+            cpu_clock = 2304000000 if core >= 6 else 1804800000
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),
-            ('compatible', cstr('qcom,kryo470') + cstr('ARM,v8')),
+            ('compatible', cpu_compatible),
             ('reg', u32(core << 8)),  # actual MPIDR Aff1:Aff0, NOT logical ID
             ('cpu-id', u32(core)),   # descriptive: XNU assigns IDs by DT order
             ('cluster-id', u32(0)),  # descriptive; see ml_parse_cpu_topology
@@ -185,7 +221,7 @@ def build(seed=None, qemu=False, highmem=False, touch_fw=None, gmu_fw=None, gpu_
             ('l3-cache-id', u32(0)),     # shared L3
             ('state', cstr('running' if core == 0 else 'stopped')),
             ('timebase-frequency', u32(timebase)),
-            ('clock-frequency', u32(2304000000 if core >= 6 else 1804800000)),
+            ('clock-frequency', u32(cpu_clock)),
             ('bus-frequency', u32(100000000)),
             ('memory-frequency', u32(1866000000)),
             ('peripheral-frequency', u32(timebase)),
@@ -221,8 +257,8 @@ def build(seed=None, qemu=False, highmem=False, touch_fw=None, gmu_fw=None, gpu_
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(1125)),
-            ('canvas-height', u32(2436)),
+            ('canvas-width', u32(VENUS_FB_W if venus else 1125)),
+            ('canvas-height', u32(VENUS_FB_H if venus else 2436)),
         ])] + (
         # launchd starts wifid only when the device tree has a node named "wlan" or "marconi-wifi"
         # (com.apple.wifid _LimitLoadToDeviceTree; launchd asks io_device_tree_entry_exists_with_name):
@@ -231,22 +267,25 @@ def build(seed=None, qemu=False, highmem=False, touch_fw=None, gmu_fw=None, gpu_
         [node('wlan', [
             ph(),
             ('device_type', cstr('wlan')),
-            ('compatible', cstr('apollo,qca6390')),
+            ('compatible', cstr('venus,qca6390' if venus else 'apollo,qca6390')),
         ])] if wifi else []))
 
+    fb_w, fb_h, fb_stride = ((VENUS_FB_W, VENUS_FB_H, VENUS_FB_STRIDE) if venus
+                             else (FB_W, FB_H, FB_STRIDE))
+    fb_base, fb_size = ((VENUS_FB, VENUS_FB_SIZE) if venus else (FB, FB_SIZE))
     fbcon = node('sweet-fbcon', [
         ph(),
-        ('reg', u64(FB, FB_SIZE)),
-        ('width', u32(FB_W)),
-        ('height', u32(FB_H)),
-        ('stride', u32(FB_STRIDE)),
+        ('reg', u64(fb_base, fb_size)),
+        ('width', u32(fb_w)),
+        ('height', u32(fb_h)),
+        ('stride', u32(fb_stride)),
     ])
 
     # bsd/dev/sweet_ufs.c: the UFS host ABL leaves running (absolute physical reg).
     ufs = node('sweet-ufs', [
         ph(),
         ('compatible', cstr('qcom,ufshc')),
-        ('reg', u64(UFS, UFS_SIZE)),
+        ('reg', u64(VENUS_UFS, VENUS_UFS_SIZE) if venus else u64(UFS, UFS_SIZE)),
     ])
 
     # pmap_compute_max_asids requires the node even when no overrides are set.
@@ -284,9 +323,15 @@ def build(seed=None, qemu=False, highmem=False, touch_fw=None, gmu_fw=None, gpu_
     # hw.model/hw.target (D22AP), model is hw.machine/hw.product
     # (iPhone10,3). 'xiaomi,sweet' MUST stay — SweetPlatformExpert matches
     # only that string (patch 0016). Keep apollo/sm8250 for identification.
+    if venus:
+        compatible = (cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,sweet') +
+                      cstr('xiaomi,venus') + cstr('qcom,sm8350') + cstr('AppleARM'))
+    else:
+        compatible = (cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,sweet') +
+                      cstr('xiaomi,apollo') + cstr('qcom,sm8250') + cstr('AppleARM'))
     return node('device-tree', [
         ph(),
-        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,sweet') + cstr('xiaomi,apollo') + cstr('qcom,sm8250') + cstr('AppleARM')),
+        ('compatible', compatible),
         ('model', cstr('iPhone10,3')),
         ('target-type', cstr('D22')),
         ('target-sub-type', cstr('D22AP')),
@@ -434,7 +479,8 @@ if __name__ == '__main__':
                  'the boot image would grow too much')
     if files:
         print(f'files for the root: {len(files)}, {sum(len(d) for _, d, _ in files) / 1048576:.1f} MiB', file=sys.stderr)
-    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, touch_fw=touch_fw, gmu_fw=gmu_fw,
+    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, venus='--venus' in sys.argv,
+                 touch_fw=touch_fw, gmu_fw=gmu_fw,
                  gpu_extra=gpu_extra, p3='--p3' in sys.argv, files=files, deletes=deletes, lists=lists, wifi=wifi, macs=macs)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)

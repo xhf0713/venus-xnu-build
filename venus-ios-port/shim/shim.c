@@ -139,6 +139,8 @@ static void irq_handler(void)
 
 void exc_handler(uint64_t slot, uint64_t *regs)
 {
+	uint64_t cel = rsr("CurrentEL") >> 2;
+
 	if (slot == 5) {	/* IRQ from current EL, SPx */
 		irq_handler();
 		return;
@@ -150,16 +152,24 @@ void exc_handler(uint64_t slot, uint64_t *regs)
 	case 2: con_str("PANIC", "FIQ"); break;
 	default: con_str("PANIC", "SERROR"); break;
 	}
-	con_hex2("SLOT", "n=", slot, "cpu=", rsr("mpidr_el1"));
+	con_hex2("SLOT", "n=", (uint32_t)slot, "el=", (uint32_t)cel);
 	con_str("STAGE", stage);
-	con_hex("ESR", rsr("esr_el1"));
-	con_hex("ELR", rsr("elr_el1"));
-	con_hex("FAR", rsr("far_el1"));
-	con_hex("SPSR", rsr("spsr_el1"));
+	if (cel == 2) {
+		con_hex("ESR2", rsr("esr_el2"));
+		con_hex("ELR2", rsr("elr_el2"));
+		con_hex("FAR2", rsr("far_el2"));
+		con_hex("SPSR2", rsr("spsr_el2"));
+	} else {
+		con_hex("ESR", rsr("esr_el1"));
+		con_hex("ELR", rsr("elr_el1"));
+		con_hex("FAR", rsr("far_el1"));
+		con_hex("SPSR", rsr("spsr_el1"));
+	}
 	con_hex("X0", regs[0]);
 	con_hex("X1", regs[1]);
 	con_hex("X30", regs[29]);	/* stashed lr is just above the frame */
-	reset(40);
+	con_str("HOLD", "panic screen held ~2.5 min");
+	reset(150);
 }
 
 /* ---- SMP ---- */
@@ -270,7 +280,8 @@ static void irq_window(const char *label, uintptr_t r, int src)
 		}
 	__asm__ volatile("msr daifset, #2" ::: "memory");
 	wsr("cntv_ctl_el0", 0);
-	wsr("cntp_ctl_el0", 0);
+	/* venus: EL1 physical-timer registers are UNDEFINED (EL2 keeps
+	 * CNTHCTL_EL2.EL1PCTEN=0), so never touch CNTP_* from EL1. */
 	isb();
 
 	con_hex2(label, "irqs=", irq_count, "other=", irq_other);
@@ -348,6 +359,54 @@ static void __attribute__((unused)) psci_line(const char *label, uint64_t fn)
 	con_hex2(label, "feat=", smc(PSCI_FEATURES, fn, 0, 0), 0, 0);
 }
 
+/*
+ * XNU's debug log lives in the /pram region the ADT advertises
+ * (reg = <0x27ff00000 0x100000>, chosen/embedded-panic-log-size = 0x100000).
+ * The shim runs before anything else clears that DRAM, so after a boot that
+ * died silently we can still print the kernel's last log lines here.
+ */
+#define PRAM_BASE	0x27ff00000UL
+#define PRAM_SIZE	0x00100000UL
+
+static void dump_pram(void)
+{
+	const volatile uint8_t *p = (const volatile uint8_t *)PRAM_BASE;
+	char line[48];
+	int col = 0, printed = 0;
+
+	/* First 96 bytes as hex: lets us recognise a log header even when the
+	 * payload is not plain text. */
+	char hex[33];
+	for (int row = 0; row < 2; row++) {
+		int c = 0;
+		for (int i = 0; i < 16; i++) {
+			static const char hx[] = "0123456789ABCDEF";
+			uint8_t b = p[row * 16 + i];
+			hex[c++] = hx[b >> 4];
+			hex[c++] = hx[b & 0xf];
+		}
+		hex[c] = 0;
+		con_str(row ? "HEAD+" : "HEAD ", hex);
+	}
+
+	for (uint64_t i = 0; i < PRAM_SIZE && printed < 42; i++) {
+		uint8_t ch = p[i];
+		if (ch >= 0x20 && ch < 0x7f) {
+			if (col < 47)
+				line[col++] = (char)ch;
+		} else {
+			if (col >= 8) {
+				line[col] = 0;
+				con_str("LOG", line);
+				printed++;
+			}
+			col = 0;
+		}
+	}
+	if (!printed)
+		con_str("PRAM", "no printable text in 1 MiB");
+}
+
 static uint64_t scratch[8192];	/* 64KB, lives in our (later cacheable) image */
 
 static uint64_t ticks_fill(uint32_t c)
@@ -380,6 +439,18 @@ void shim_main(uint64_t dtb)
 	con_clear(RED);
 	con_str("SHIM", "sweet milestone 4: xnu loader");
 	con_skip();
+#ifndef SHIM_HANDOFF_ONLY
+	/* Diagnostic build: dump the XNU panic/debug-log region that the ADT
+	 * hands to the kernel as /pram, so a black-screen death still leaves
+	 * evidence in DRAM.  Build with -DSHIM_HANDOFF_ONLY for the real
+	 * loader path. */
+	stage = "pram";
+	con_str("DIAG", "XNU /pram debug log dump (no handover)");
+	dump_pram();
+	con_str("DIAG", "dump done, screen held for capture");
+	delay_ms(480000);
+	reset(60);
+#endif
 	const char *why = loader_boot(dtb);
 	con_str("LOADER", why);
 	con_skip();
@@ -389,9 +460,9 @@ void shim_main(uint64_t dtb)
 	test_ufs();
 	con_skip();
 	/* Keep the probe results on screen (later tests clear it); reset after 3 min. */
-	con_str("UFS", "probe done, reset in ~3 min");
-	delay_ms(180000);
-	reset(20);
+	con_str("UFS", "probe done, reset in ~8 min for capture");
+	delay_ms(480000);
+	reset(60);
 
 	stage = "fill off";
 	uint64_t fill_off = ticks_fill(RED);

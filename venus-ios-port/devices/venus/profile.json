@@ -60,7 +60,7 @@
   },
   "port": {
     "baseline": "ios-apollo",
-    "state": "hardware-inventory",
+    "state": "shim-diagnostic",
     "verified_on_hardware": false,
     "source_requirements": [
       "live Mi 11 DTB",
@@ -141,7 +141,17 @@
     "gpu": {
       "clock_controller_base": "0x03d90000",
       "firmware_family": "Adreno 660 / a660_*",
-      "note": "firmware names are corroborated by the public venus Lineage device tree"
+      "runtime_readback": {
+        "source": "Lineage Recovery /sys/class/kgsl/kgsl-3d0",
+        "driver": "kgsl-3d",
+        "model": "Adreno660v2",
+        "current_clock_mhz": 315,
+        "available_clock_mhz": [315, 379, 443, 491, 540, 608, 676, 738, 778, 840],
+        "gpu_busy_percent": 0,
+        "reset_count": 0,
+        "firmware_matches_in_recovery": []
+      },
+      "note": "firmware names are corroborated by the public venus Lineage device tree; Recovery did not mount the vendor GPU payloads"
     },
     "ufs": {
       "host_base": "0x01d84000",

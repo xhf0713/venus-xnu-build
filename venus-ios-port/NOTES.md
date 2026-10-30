@@ -50,8 +50,463 @@ alone. The current shim uses the live Recovery GIC/UFS/memory/framebuffer
 values but remains a diagnostic build until stock panel timing and a real XNU
 boot are proven.
 
+The host-only diagnostic artifact now builds with `./shim/build-clang.sh`.
+The verified result is an AArch64 ELF/raw Image with zero absolute C
+relocations and zero unresolved symbols; it has not been booted on the phone.
+The raw Image is intentionally not wrapped or flashed because the stock DTB
+and XNU payload are still missing. GPU bring-up follows the staged gates in
+`docs/venus-gpu-plan.md`.
+
+## Continuation read-only check (2026-10-29)
+
+- Before the next probe, Fastboot reported `product: venus`, `current-slot: b`,
+  `slot-count: 2`, `is-userspace: no`, `secure: yes` and `unlocked: yes`.
+- `tools/venus_hw_summary.py` now includes the Recovery DTB's KGSL, GMU,
+  GPUCC, SMMU and GPU carve-out inventory. Those are DTB declarations, not
+  register readback or proof of stock HyperOS firmware selection.
+- The public `android_device_xiaomi_venus` file list names the expected A660
+  payloads (`a660_gmu.bin`, `a660_sqe.fw`, `a660_zap.*`), but no binary or
+  hash was pulled during this pass; do not treat the names as a firmware
+  handshake.
+- `fastboot reboot recovery` was issued without writing a partition. The host
+  then saw neither an ADB nor a Fastboot USB device, so no firmware filename
+  or runtime GPU state was recorded. Do not infer a successful Recovery boot
+  from the missing enumeration; a physical USB/recovery re-entry is required
+  before the next device read.
+
+## Recovery GPU readback (2026-10-29)
+
+- After `Enable ADB`, Recovery exposed root ADB (`context=u:r:su:s0`). The
+  second DTB is 776,903 bytes with SHA-256
+  `ec62eb8458503e9cdd22c50b72ad67aedf5cf8c381ec6b380f5c31c40f36567c`.
+  Its redacted inventory and `venus_hw_summary.py` output match the first
+  capture. The raw DTB difference is limited to a randomized Hypervisor
+  resource-manager RPC node and its address cells.
+- The Recovery kernel registered `kgsl-3d` for
+  `/soc/qcom,kgsl-3d0@3d00000` and reported `gpu_model=Adreno660v2`.
+  The current clock is 315 MHz; the available table is 315, 379, 443, 491,
+  540, 608, 676, 738, 778 and 840 MHz. `reset_count=0`, `gpu_busy=0%`, and
+  the driver reports ten power levels.
+- No `a660`, `adreno`, `gmu`, `zap`, `sqe` or `kgsl` firmware filename was
+  present under the mounted Recovery roots. `/vendor` is not mounted there;
+  `/firmware` exposes the modem firmware partition. The public `venus` file
+  list still names `a660_gmu.bin`, `a660_sqe.fw` and `a660_zap.*`, but no
+  device-specific binary or hash was obtained.
+- This proves the Recovery GPU device/driver boundary only. No GPU register
+  was written, no GMU handshake was observed, and no command buffer was
+  submitted; G1 and G2 remain unverified.
+
+## Temporary boot image (2026-10-29)
+
+- `tools/mkbootv3.py` created `out-clang-venus/shim-boot.img` from the
+  verified Lineage `boot_b.img`. It preserves the v3 header and Recovery
+  ramdisk, replaces only the kernel with the host-validated `Image`, and
+  retains the 192 MiB template padding.
+- `adb reboot bootloader` was issued after the image check. The phone then
+  stopped enumerating on USB, so the first attempt was stopped without sending
+  the image. No partition write occurred. A physical USB replug or Volume
+  Down + Power re-entry restored the Fastboot connection.
+
+## First real Venus shim boot (2026-10-29)
+
+- After the phone re-entered Fastboot, read-only checks reported `product:
+  venus`, `current-slot: b`, `unlocked: yes` and `is-userspace: no`.
+- `fastboot boot out-clang-venus/shim-boot.img` returned `Sending ... OKAY`
+  and `Booting OKAY`. No `flash` command was used.
+- The user-provided screen photo shows the shim executing on the phone:
+  `sweet milestone 4: xnu loader`, `LOADER no SWEETXNU payload`, then
+  `sweet milestone 5 probe (read-only)`. The shim completed UFS TUR, READ
+  CAPACITY, READ(10) of LBA 0, protective MBR/GPT validation and partition
+  listing including `userdata`, then displayed `probe done, reset in ~3 min`.
+- This is the first verified Venus kernel/shim execution and proves the
+  ABL-to-AArch64 entry, framebuffer console, UFS controller hand-off and
+  read-only GPT path. It does not prove XNU, iOS userland, GPU acceleration,
+  touch, Wi-Fi or a complete boot. The next payload must be a Venus-built
+  Mach-O XNU plus ADT packed with `tools/mkpayload.py`.
+
+## Venus XNU payload preparation
+
+- `tools/mkadt.py --venus` now emits a Venus-specific ADT using the Recovery
+  facts: kernel RAM at `0xc0000000`, the 7.5 GiB upper DDR bank, GICv3 at
+  `0x17a00000/0x17a60000`, the `0xe2a00000` 1440x3200 framebuffer and UFS at
+  `0x01d84000`. Its CPU nodes identify Kryo 680 and the tree identifies
+  `xiaomi,venus` / `qcom,sm8350`.
+- `tools/build-venus-payload.sh` packages a future plain-arm64 SWEET XNU
+  Mach-O with that ADT and the already verified temporary boot container.
+  The host lacks full Xcode/iig, so no XNU Mach-O has been built locally yet.
+
+## Venus minimal XNU safety gate (2026-10-29)
+
+- Added patch `0135-venus-disable-apollo-drivers.patch`. With boot-arg
+  `venus=1`, the common UFS/log path remains available while the Apollo-only
+  CPU-frequency, GPU, keys/touch, USB and Wi-Fi initializers are skipped. The
+  register maps in those drivers are for Apollo/SM8250 and must not run on the
+  Venus/SM8350 board before Venus-specific replacements are implemented.
+- `tools/build-venus-payload.sh` now supplies `venus=1`, `sweetgpu=0`,
+  `sweetwifi=0`, `sweettouch=0` and `ufsroot=userdata` by default.
+- Repository validation passes with 135 contiguous patches; the local shim
+  cross-build and FDT test still pass. No XNU build or device boot was claimed
+  from this change because the host still lacks Xcode/iig and a Mach-O payload.
+
+## Corrected vendor ramdisk payload candidate (2026-10-29)
+
+- The first experimental `vendor_boot_b` candidate appended raw bytes after the
+  gzip stream. ABL rejected that malformed stream with a blue `SYNC` screen;
+  the original `vendor_boot_b` was then restored from the retained image
+  (`a8a46e52885cf90348b57305e4a27e6a54d1c02b39c66b1af532bbfee9c4b97f`).
+- `tools/mkvendorbootv3.py` now inserts `.sweetxnu-payload` into the
+  decompressed `newc` cpio archive, recompresses it, shifts the vendor DTB and
+  updates the v3 ramdisk size. The host candidate
+  `out-clang-venus/venus-vendor_boot-cpio-payload.img` has SHA-256
+  `33457cd3f0ed493b8b7cb3adc6b2dfef430245356900ebd8481d9aac91538038`;
+  its decompressed payload marker is offset `49682208` (8-byte aligned), and
+  cpio listing, gzip decompression and repository validation pass.
+- This candidate has not been written to the device. Any `vendor_boot_b`
+  write still needs a separate explicit authorization for that exact operation;
+  the original image remains available for recovery.
+- A separately authorized stored-gzip trial was then written to `vendor_boot_b`
+  (`42396903ecf61e8c16cf5ba1a388e8f8aa20bb295aca9fefa777194164640b18`). ABL
+  accepted and booted the image, but the shim reached a blue `SYNC` exception
+  in `stage=loader` before reporting a payload entry. The original image was
+  immediately restored (`a8a46e52885cf90348b57305e4a27e6a54d1c02b39c66b1af532bbfee9c4b97f`),
+  and the phone was rebooted to Recovery. Do not retry this stored-gzip
+  candidate without changing the loader's decompression/scan assumptions.
+- The `SYNC` photo gives `FAR=0xffffffffc0000000` in `stage=loader`. The
+  payload header had a Mach-O `__PAGEZERO` segment (`vmaddr=0`, `vmsize=4 GiB`,
+  `file_size=0`); the loader tried to clear it using the negative
+  `phys_base - virt_base` slide. `tools/mkpayload.py` now excludes that
+  non-loadable segment, and `shim/loader.c` scans the published range and
+  validates segment, memory and ADT bounds before copying.
+- The host-built follow-up artifacts are
+  `out-clang-venus/shim-boot-fixed.img` and
+  `out-clang-venus/venus-vendor_boot-stored-nopagezero.img` (SHA-256
+  `9570d23a7985d09590913561ea40a2480852a76c5d2601d5c09407faa45ec97f`).
+  They have passed cross-build, marker-alignment, cpio/gzip and repository
+  validation, but have not yet been written to the device.
+- The follow-up trial with those corrected artifacts was reported by the user
+  as another blue `SYNC` screen. The original `vendor_boot_b` was restored
+  again immediately and the phone returned to Recovery. No further device
+  trial should run until the new crash's `ESR/ELR/FAR` and register values are
+  captured; the remaining uncertainty is whether the fault occurs in the
+  loader's validated copy path or after the test payload jump.
+- Host analysis then found two independent issues in that trial: scanned
+  payload file offsets were still interpreted relative to `rd_start` rather
+  than the found header, and the stored-gzip payload's ADT crossed a DEFLATE
+  block boundary. `shim/loader.c` now copies from `payload + file_off`; the
+  stored packer places the complete payload inside one aligned block. The
+  resulting host candidate is
+  `out-clang-venus/venus-vendor_boot-stored-nopagezero-blocksafe.img`
+  (SHA-256 `3c56fac2afdd89b01cabff48105e20a7048e1a6afca9bb023445e3e11bb0d9d9`),
+  and independent checks confirm both segment bytes and the ADT match the
+  source payload exactly.
+
 ## Evidence policy
 
 Every hardware value in the port must carry a source: live DTB path/property,
 MiCode `venus-r-oss` source path, or an on-device readback log. Unknown values
 stay marked `null`; they are never filled with a guessed address.
+
+## Public XNU artifact trial (2026-10-29)
+
+- The public `dipa-studio/ios-sweet` workflow run `39158169212` (commit
+  `fdad0de8dc0e75c5ea84762adc03f7232dc91f19`) supplied a plain arm64
+  `kernel.development.sweet`; its SHA-256 is
+  `d9cb893bd2baf841e94cd2001f0ec70c0fea42f045f87f14ae807e4ebc50e1e5`.
+  The kernel and downloaded artifact remain under `/tmp/xiaomi-ios-research`.
+- `tools/build-venus-payload.sh` successfully built a 16 MiB `SWEETXNU`
+  payload with the Venus ADT.  A self-contained v2 temporary image was then
+  built at `/tmp/xiaomi-ios-research/venus-xnu-attempt-20261029/venus-xnu-v2.img`
+  (SHA-256 `031e66dc93e14cfb22c47a43e75977268a5088f283ebb57b9d2daaff0679343e`).
+- `fastboot boot` accepted that v2 image (`Sending` and `Booting` both `OKAY`),
+  but the phone did not re-enumerate as ADB or Fastboot during the following
+  205 seconds.  The shim's expected 3-minute fallback did not re-enumerate
+  either.  No XNU framebuffer/log readback was obtained, so this is **not** a
+  verified XNU boot.  No partition was written.
+- The public artifact predates local patch `0135-venus-disable-apollo-drivers`;
+  the trial therefore remains a bring-up probe and must not be treated as the
+  Venus-safe kernel build.  A physical Fastboot/recovery re-entry and either a
+  crash-screen readback or USB log are required before another device trial.
+
+## XNU panic-screen readback (2026-10-29)
+
+- The user-provided screen photo from the v2 temporary boot shows the Apple
+  panic screen with repeated `Nested panic detected` entries and `Stage 2
+  bailout`.  This is not Fastboot and is not a shim-only screen: it confirms
+  that the XNU entry point was reached and XNU ran until a nested panic.
+- No iOS userland or SpringBoard boot is claimed.  The device must be returned
+  to Fastboot with hardware keys before collecting the next controlled trial;
+  preserve the photo as the current panic evidence.
+
+## EL2-to-EL1 bootstrap fix and second trial (2026-10-29)
+
+- The panic photo shows `str=d51be228`, which is the `msr CNTP_CTL_EL0, x8`
+  instruction in the public kernel at `0xfffffe0007491348`.  The XNU source
+  series already contains an EL2-to-EL1 transition for secondary CPUs, while
+  the shim's primary path previously branched directly into XNU.  The shim
+  now detects `CurrentEL==EL2`, enables EL1 physical/virtual timer and ICC
+  system-register access, clears stage-2/trap state, sets an EL1h `SPSR`, and
+  enters the kernel with `eret`; the existing EL1 path remains a direct branch.
+- Host LLVM disassembly confirms the transition sequence in `xnu_enter`, and
+  shim build, patch validation, FDT test and diff checks pass.
+- The rebuilt v2 image
+  `/tmp/xiaomi-ios-research/venus-xnu-attempt-20261029/venus-xnu-v2-el1.img`
+  has SHA-256
+  `8f4ae6f38414118c24a1d684416d470d640f04522cf7d0a8ca3161a155f97571`.
+  `fastboot boot` accepted it with `Sending OKAY` and `Booting OKAY`; the
+  second user photo again shows `str=d51be228`, the same
+  `CNTP_CTL_EL0` instruction, followed by repeated nested panics and
+  `Stage 2 bailout`.  The shim transition alone did not clear this fault;
+  no iOS userland was reached and no partition was written.
+
+## Venus physical-timer guard (2026-10-29)
+
+- The public XNU source maps the failing instruction to
+  `osfmk/arm64/machine_routines.c:_enable_virtual_timer()` in the
+  xnu-8796.141.3 source used by the public artifact.  It enables the
+  virtual timer first, then writes `CNTP_CTL_EL0` only to mask an unused
+  physical timer.  Venus's ADT and the local `SWEET` interrupt patch use the
+  virtual timer PPI 19, so the physical write is not part of the timer path
+  needed for this bring-up.
+- Added source patch `0136-venus-skip-physical-timer.patch`. With the existing
+  `venus=1` boot argument it returns after enabling `CNTV_CTL_EL0`, leaving
+  other SWEET targets on the original path.  This is a source-level
+  diagnostic fix; it has not been compiled into XNU or booted on the phone.
+- The patch applies cleanly to the xnu-8796.141.3 source context, and
+  `tools/validate-repo.py` passes all 136 contiguous patches. A Venus-safe
+  XNU build with patches 0135 and 0136 is required before another device
+  trial.
+
+## Verified EL1 physical-timer fault (2026-10-30)
+
+- The venus shim reports `CurrentEL=EL1` before handoff (screen value `CUREL=1`),
+  so ABL drops the boot core to EL1 and XNU also starts at EL1.
+- A staged diagnostic shim executed `mrs x19, CNTP_CTL_EL0` at EL1 and took a
+  synchronous exception: `ESR=0x02000000` (EC=0, IL=1: undefined instruction),
+  `ELR` = shim+0x27fc (host disassembly confirms this is exactly
+  `mrs x19, CNTP_CTL_EL0`), `FAR=0`, `SPSR=0x6000000e`.
+- Consequence: on venus the EL1 physical timer system registers are
+  **undefined**, not merely trapped. This matches the recorded XNU panic
+  `str=d51be228` at `0xfffffe0007491348` (`msr CNTP_CTL_EL0, x8`). Patch 0136
+  (skip the unused physical-timer mask) is therefore the correct fix for this
+  platform, not a workaround.
+- The shim cannot repair this from EL1: `CNTHCTL_EL2` is only writable at EL2
+  and the shim never runs at EL2 on this device. Any kernel code path that
+  touches `CNTP_*`/`CNTHP_*` from EL1 will panic.
+
+## ABL slot state is the real cause of `Load Error` (2026-10-30)
+
+- Repeated `fastboot boot` failures with
+  `Failed to load/authenticate boot image: Load Error` were slot state, not
+  images: `fastboot getvar all` reported `slot-unbootable:b:yes` and
+  `slot-retry-count:b:0` after a failed trial. `fastboot reboot bootloader`
+  followed by `fastboot set_active b` restores the slot, and the identical
+  image then boots. Always read `slot-unbootable` / `slot-retry-count` before
+  blaming an image.
+- Self-contained Boot Header v2 containers no longer run on this device:
+  `fastboot boot` answers `Booting OKAY` but the phone never leaves the
+  Fastboot session. Use v3 containers built from the Lineage `boot_b.img`
+  template.
+- With explicit user authorization, `vendor_boot_b` was restored to the
+  official Lineage image (`a8a46e52…`) at 03:10 to undo the 01:01
+  `vendor_boot-apollo-front.img` writes. `vendor_boot_a` still holds that
+  Apollo test image. `boot_b` remains the Lineage kernel/ramdisk image.
+- Correction to the earlier safety note: an 8 GiB iOS 16 root was written to
+  `userdata` at 22:01–22:05 on 2026-10-29 (`fastboot -S 512M flash userdata`,
+  17/17 sparse chunks OKAY), so `userdata` is no longer Android user data.
+
+## Venus GICv3 / virtual-timer verified on EL1 (2026-10-30)
+
+The diagnostic shim (no XNU handoff) brought up GICv3 from the Recovery DTB and
+ran one VTIMER window plus one SGI window. Screen values:
+
+    CUREL 1
+    SRE   0000000000000001
+    GICD  was=00000053 now=00000053
+    GICR  base=17A60000 waker=00000002
+    ENABLE was=00000000 now=48000002      (INTID 27, 30 and 1 enabled)
+    ICC   ctlr=00000000 grpen1=00000001
+    VTIMER irqs=00000001 other=00000000
+     pre  isr=0000000B hppi=0000001B tctl=00000000 last=0000001B
+    SGI1  irqs=00000005 other=00000000
+
+- The distributor at `0x17a00000` and the redistributor at `0x17a60000` respond
+  exactly as the live Recovery DTB describes; the kernel's ADT stores the same
+  addresses as `gicd - SOC_BASE` (0x16a00000 + 0x1000000), so the ADT GIC node
+  is correct.
+- `hppi`/`last` = `0x1b` (27) proves the **virtual-timer PPI really asserts and
+  is serviced at EL1**. The virtual timer is therefore available to XNU.
+- The GIC probe first died because `irq_window()` cleaned up with a
+  `msr CNTP_CTL_EL0, x10`; that write is undefined on venus (same class as the
+  XNU panic). The cleanup write was removed.
+
+Consequence: "XNU black screen" cannot be explained by a missing timer
+interrupt. The next evidence channel is the kernel's own /pram log.
+
+## XNU /pram debug-log readback channel (2026-10-30)
+
+- The ADT gives XNU `chosen/embedded-panic-log-size = 0x100000` and
+  `pram { reg = <0x27ff00000 0x100000> }` (top of the 7.5 GiB upper DDR bank,
+  `dram-base = 0xc0000000`, `dram-size = 0x1bff00000`).
+- `shim/shim.c` now has a diagnostic mode that, instead of handing over to XNU,
+  reads that 1 MiB region and prints its printable strings (plus a hex header of
+  the first 32 bytes) to the framebuffer. Because the shim runs right after ABL
+  and never clears DRAM, a kernel that died with a black screen can still be
+  read back by a second boot: boot XNU, wait for the reset, then boot the dump
+  shim and photograph the screen.
+- This is the first kernel-side observability channel the port has; it does not
+  need an XNU rebuild.
+
+## MILESTONE: XNU boots to userspace exec on venus (2026-10-30 04:17 CDT)
+
+First verified XNU run on the Mi 11 that reaches BSD userland. Screen photos of
+the panic screen (kept outside git) show the kernel log:
+
+    Processing: ...
+    ipc: ... waiting for all kernel threads ...
+    BSD root ...
+    launchd: root volume is not authenticated (error 23); continuing unsealed
+    launchd: attempting to load /sbin/launchd
+    com.apple.decmpfs_read_compressed: <private>: tried to access a compressed
+        file of unregistered type 4
+    com.apple.decmpfs_read_compressed: <private>: error 45
+    launchd: failed loading /sbin/launchd: error 45
+    panic(cpu 0 caller 0xfffffff0077ad200): Process 1 exec of /sbin/launchd
+        failed, errno 45
+    Hardware Model: iPhone10,3
+    Darwin Kernel Version 22.6.0 ... xnu-8796.141.3
+    boot-args: ... venus=1 sweetgpu=0 sweetwifi=0 sweettouch=0 sweetkeys=0
+        sweetusb=0 sweetcpufreq=0 rd=ufsroot0 ufsroot=userdata ufsrw=1 rootrw=1
+        unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1
+        wdt_test=no_user_checkin wdt=-1
+
+How the payload finally reached the kernel (this was the real blocker):
+
+- Under Boot Header v3, ABL publishes `/chosen` initrd = the **vendor_boot
+  partition's** ramdisk. A payload placed in the boot image's own ramdisk is
+  never visible (verified: `GZIP 00000000ADC6C000` at the start of the initrd).
+- `tools/mkminimalvendorboot.py` (new) builds a vendor_boot v3 image whose
+  vendor ramdisk is a *minimal stored-DEFLATE gzip* holding one `newc` member:
+  the SWEETXNU payload. It is 24.6 MiB, so flashing it is quick.
+- `shim/loader.c` now prefers the inflate path when the initrd starts with the
+  gzip magic (a stored stream also contains the literal payload bytes, and
+  using those would corrupt the segment data).
+- `shim/build-clang.sh` accepts `SHIM_CFLAGS`; `-DSHIM_HANDOFF_ONLY` builds the
+  real loader path instead of the diagnostic (pram dump) path.
+- Verified artifact chain: `vendor_boot-payload0136.img` (sha256 fcd5fb52...,
+  flashed to `vendor_boot_b` with explicit user authorization) + `shim-v3-small.img`
+  (kernel = shim, 1.6 MiB) + `fastboot boot`. The shim inflates 16.6 MiB,
+  finds the payload, copies the segments, and jumps to XNU.
+
+Root cause of the panic (host-side confirmation):
+
+    hdiutil attach -readonly ios-root-macos/ios16-root.img.dmg   -> /Volumes/iOSRoot
+    ls -lO /Volumes/iOSRoot/sbin/launchd   -> compressed 541600
+    ls -lO /Volumes/iOSRoot/usr/lib/dyld   -> compressed 922912
+    diskutil: Case-sensitive HFS+
+
+The venus root image was built by copying files that kept their **decmpfs**
+compression attribute. The port's decmpfs has no decoder for the type-4 stream
+in this image, so `/sbin/launchd` (and `/usr/lib/dyld` after it) cannot be read
+and `exec` fails with ENOTSUP(45). This is a root-image/staging problem, not a
+board/kernel bring-up problem; the apollo (Mi 10T) port runs the same class of
+kernel to a full iOS UI with a root whose files are expanded.
+
+Next step for venus: rebuild the root image with decmpfs expanded (copy the
+tree with a method that materializes the compressed files, e.g. a plain data
+copy rather than `cp`/`ditto` metadata-preserving copies), reflash `userdata`
+(`fastboot -S 512M flash userdata <sparse image>`), then repeat the payload
+boot. Kernel-side alternative (needs an XNU build): register the missing
+decmpfs decoder.
+
+## Venus device state after the 2026-10-30 session
+
+- `vendor_boot_b` currently holds the **test** image
+  `vendor_boot-payload0136.img` (sha256 `fcd5fb52c8503eff670466ca370303ca...`).
+  Restore the official Lineage image with:
+  `fastboot flash vendor_boot_b /tmp/xiaomi-ios-research/lineage-b/vendor_boot_b.img`
+  (sha256 `a8a46e52885cf90348b57305e4a27e6a54d1c02b39c66b1af532bbfee9c4b97f`).
+- `boot_b` is still the Lineage kernel/ramdisk image; `vendor_boot_a` still holds
+  `vendor_boot-apollo-front.img` from the earlier session.
+- Slot state gotchas that cost hours: `slot-unbootable:b:yes` /
+  `slot-retry-count:b:0` makes every `fastboot boot` fail with
+  `Failed to load/authenticate boot image: Load Error`. `fastboot reboot
+  bootloader` + `fastboot set_active b` clears it; a `Load Error` is never a
+  verdict on the image.
+- USB: the cable/port link drops bulk writes (`e00002ed`). Replugging (ideally
+  another Mac port) restores it; keep transfers small (the 1.6 MiB shim image
+  and the 24.6 MiB vendor_boot work, 196 MiB images are fragile).
+
+## Expanded root image rebuild (2026-10-30 04:40 CDT)
+
+The venus root image was rebuilt with every decmpfs-compressed file expanded so
+the kernel does not need a decoder it lacks:
+
+- Source: the read-only mount of `ios-root-macos/ios16-root.img.dmg`
+  (`/Volumes/iOSRoot`, case-sensitive HFS+, 16 GiB). `ls -lO` showed
+  `compressed` on `/sbin/launchd` and `/usr/lib/dyld`.
+- New image: `hdiutil create -size 16g -fs "Case-sensitive HFS+" -type SPARSE`,
+  then `COPYFILE_DISABLE=1 rsync -rltpH /Volumes/iOSRoot/ /Volumes/iOSRoot2/`.
+  macOS `tar` does **not** work for this (libarchive restores the decmpfs xattr,
+  the copy stayed compressed); `COPYFILE_DISABLE=1 cp` or plain `rsync` without
+  `-X` do expand it. Verified: `ls -lO` shows no `compressed` flag and
+  `cmp /Volumes/iOSRoot/sbin/launchd <expanded copy>` matches the auto-expanded
+  read.
+- The sparse image is wrapped in a GPT; the port expects a **bare** filesystem
+  at userdata offset 0 (the previous image has `HX\x00\x05` at offset 1024).
+  Extract the Apple_HFS partition (`hdiutil pmap`: offset 409640 sectors,
+  32882608 sectors), then `img2simg` the result. Final artifact:
+  `/tmp/ios-root2-bare.simg` (10.23 GB, 16.84 GB raw).
+- Flashed with `fastboot -S 512M flash userdata /tmp/ios-root2-bare.simg`
+  (23/23 sparse chunks OKAY) and `set_active b`.
+
+## After the expanded root: exec reaches dyld, blocked on libSystem/cache (2026-10-30 04:41 CDT)
+
+Booting the same payload with the rebuilt (expanded) root moved the failure past
+decmpfs. The new panic screen shows dyld running and then failing to resolve
+libSystem:
+
+    dyld: Library not loaded: /usr/lib/libSystem.B.dylib
+      Referenced from: /sbin/launchd
+      Reason: tried: '/usr/lib/libSystem.B.dylib' (no such file),
+              '/var/db/dyld/...' (no such file, no dyld cache)
+    panic(cpu 0 caller ...): Process 1 exec of /sbin/launchd failed, errno 45
+
+So `/sbin/launchd` itself is now read and executed (the decmpfs problem is
+gone), and the remaining failure is the absence of a usable dyld shared cache:
+on iOS `libSystem.B.dylib` exists only inside
+`/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64*`, and this root
+carries the 3.1 GiB split cache. The port cannot use it as-is (kernel shared
+region budget / cache registration), which is exactly the problem the apollo
+tree solved with its own root pipeline.
+
+The venus root was built ad hoc on macOS from the mounted IPSW DMG image; the
+apollo tree builds it with `build-ios-root.sh` + `sweet-root-tweaks.py`, which
+also handle the cache and launchd/DataMigration tweaks. Rebuilding the venus
+root with that pipeline is the next concrete step; it is a staging problem, not
+a kernel or board problem.
+
+Evidence photos kept outside git (session attachments); NOTES records the
+transcribed lines only.
+
+## Full-patch venus kernel payload: black screen, empty /pram (2026-10-30 04:46 CDT)
+
+Next attempt after the dyld finding: replaced the payload with
+`apollo-latest/venus-build/SWEETXNU.payload` (17.6 MB, built from
+`kernel.development.venus`, which contains the sweet/AMFI patches --
+`strings` shows `sweetamfistate`, `sweetinject`; the public artifact does not).
+Packed it into a minimal stored-DEFLATE vendor ramdisk
+(`venus-handoff2/vendor_boot-venuskernel.img`, sha256 `66dae260...`, 25.6 MB),
+flashed to `vendor_boot_b`, booted the same shim.
+
+Result: **black screen, then an automatic reset back to Fastboot** - the same
+symptom the earlier session recorded for this kernel. Reading the ADT `/pram`
+region (`0x27ff00000`, 1 MiB) with the diagnostic shim afterwards found **all
+zeros** ("no printable text in 1 MiB"), so either that kernel never wrote its
+debug log there or the region is cleared before the shim runs. The public
+kernel + `0x0136` binary patch remains the only payload whose log is
+observable (it prints to the framebuffer and is what reached launchd).
+
+Open question worth the next session: why the internal full-patch kernel dies
+before the framebuffer console prints anything, while the public kernel prints
+and runs to `execve("/sbin/launchd")`. Likely a payload/ADT mismatch or a
+patch that assumes a different hardware state, not a Venus hardware limit.

@@ -5,12 +5,22 @@ XNU bring-up to the standard Xiaomi Mi 11. The Mi 11 is `venus` with a
 Qualcomm SM8350/Snapdragon 888 and Adreno 660. It is a different board from
 the Mi 10T (`apollo`), Mi 11 Lite 5G (`renoir`) and POCO X5 Pro (`redwood`).
 
-The current state is **hardware inventory plus a diagnostic shim update**. The
-copied `xnu/patches/` and generic shim are still a reference baseline; they do
-not claim to boot `venus` or iOS. A real Mi 11 was used to obtain a root DTB
-readback through the official Lineage Recovery. The B-slot recovery-related
-partitions now contain the verified Lineage images; the Android system
-partition was not written.
+The current state is **verified XNU execution on real `venus` hardware reaching
+BSD userland**. On 2026-10-30 the Mi 11 booted a public arm64 SWEET XNU payload
+(0136 binary-patched) through the shim, ran kernel initialisation, mounted the
+HFS+ iOS root from `userdata` and executed PID 1; the boot panics in
+`execve("/sbin/launchd")` with errno 45 because the root image's files are
+still decmpfs-compressed (`unregistered type 4`) and the port has no decoder
+for that stream. The panic log is reproduced in `NOTES.md`.
+
+Getting the payload to the kernel needed the vendor ramdisk: under Boot Header
+v3 ABL only publishes the **vendor_boot** ramdisk as `/chosen` initrd, so
+`tools/mkminimalvendorboot.py` embeds the payload in a minimal stored-DEFLATE
+vendor ramdisk. See `NOTES.md` for the exact artifacts, hashes and the
+`fastboot boot` sequence.
+A real Mi 11 was used to obtain a root DTB readback through the official
+Lineage Recovery. The B-slot recovery-related partitions now contain the
+verified Lineage images; the Android system partition was not written.
 
 The port must be built in this order:
 
@@ -27,6 +37,47 @@ image labelled “Mi 11 iOS” until it is tied to this `venus` profile and has 
 reproducible source build.
 
 See [docs/venus-porting-status.md](docs/venus-porting-status.md),
+[docs/venus-gpu-plan.md](docs/venus-gpu-plan.md),
 [devices/venus/profile.json](devices/venus/profile.json),
 [tools/fdt_inventory.py](tools/fdt_inventory.py), and
 [tools/venus_hw_summary.py](tools/venus_hw_summary.py).
+
+The freestanding diagnostic shim can be checked on macOS with Homebrew LLVM:
+
+    ./shim/build-clang.sh
+
+This produces `out-clang-venus/shim.elf` and a raw AArch64 `Image`, plus the
+host framebuffer render check. It is not a boot image until a verified `venus`
+DTB and an XNU payload are available.
+
+For the first device milestone, a verified Lineage `boot_b.img` can be used
+as a temporary Boot Header v3 container. Replace only its kernel and start it
+with `fastboot boot`:
+
+    python3 tools/mkbootv3.py /path/to/boot_b.img out-clang-venus/Image out-clang-venus/shim-boot.img
+    fastboot boot out-clang-venus/shim-boot.img
+
+This is a RAM-only diagnostic boot. It does not flash `boot`, `vendor_boot`,
+`dtbo`, `vbmeta` or any data partition.
+
+The Venus ADT path is ready for the first XNU Mach-O artifact. Once a plain
+arm64 SWEET kernel is available from the XNU build, package it with:
+
+    tools/build-venus-payload.sh kernel.development.sweet /path/to/boot_b.img out-venus
+
+That command creates a Venus ADT, a `SWEETXNU` payload and a new temporary
+boot image. The repository still does not contain an XNU binary or an iOS
+root image. For bring-up only, a public `kernel.development.sweet` artifact
+can be kept under `/tmp/xiaomi-ios-research`; it predates local safety patch
+0135–0136 and is not evidence of Venus support until the phone supplies a
+framebuffer or USB readback.
+
+The Venus payload builder adds `venus=1` to the kernel command line. Patch
+0135 uses that gate to keep Apollo-only touch, CPU-frequency, GPU, USB and
+Wi-Fi probes out of the first Venus XNU boot; 0136 also skips the unused
+physical-timer mask that currently panics on the Venus trial. Those drivers
+stay disabled until their register maps come from a Venus live-DT readback.
+
+If a v3 bootloader keeps the generic ramdisk separate from `vendor_boot`,
+`tools/mkbootv2.py` can build a self-contained v2 test image with the kernel,
+ramdisk, and Venus DTB embedded in one file.

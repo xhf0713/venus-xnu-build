@@ -57,6 +57,34 @@ def _reg_pairs(node: dict[str, Any], address_cells: int = 1, size_cells: int = 1
     return pairs
 
 
+def _interrupts(node: dict[str, Any], cells: int = 3) -> list[dict[str, int]]:
+    """Decode the standard GIC triplets without publishing other DTB data."""
+    values = node.get("props", {}).get("interrupts", [])
+    if not isinstance(values, list) or cells != 3 or len(values) % cells:
+        return []
+    return [
+        {"type": values[offset], "id": values[offset + 1], "flags": values[offset + 2]}
+        for offset in range(0, len(values), cells)
+    ]
+
+
+def _gpu_node(node: dict[str, Any], *, include_status: bool = False) -> dict[str, Any]:
+    props = node.get("props", {})
+    result: dict[str, Any] = {
+        "node": node["path"],
+        "compatible": props.get("compatible", []),
+        "reg": _reg_pairs(node),
+        "interrupts": _interrupts(node),
+    }
+    if "iommus" in props:
+        result["iommus"] = props["iommus"]
+    if "#iommu-cells" in props:
+        result["iommu_cells"] = props["#iommu-cells"]
+    if include_status:
+        result["status"] = props.get("status", [])
+    return result
+
+
 def summarize(dtb: Path) -> dict[str, Any]:
     nodes = _nodes(dtb)
     root = _by_path(nodes, "/")
@@ -71,6 +99,10 @@ def summarize(dtb: Path) -> dict[str, Any]:
     spmi = _by_path(nodes, "/soc/qcom,spmi@c440000")
     touch = _by_path(nodes, "/soc/xiaomi_touch")
     cam = _compatible(nodes, "qcom,cam-cpas")
+    gpucc = _by_path(nodes, "/soc/qcom,gpucc@3d90000")
+    kgsl = _by_path(nodes, "/soc/qcom,kgsl-3d0@3d00000")
+    gmu = _by_path(nodes, "/soc/qcom,gmu@3d69000")
+    gpu_smmu = _by_path(nodes, "/soc/kgsl-smmu@3da0000")
 
     reserved = {}
     for node in nodes:
@@ -105,6 +137,13 @@ def summarize(dtb: Path) -> dict[str, Any]:
             "spmi": {"node": spmi["path"], "reg": _reg_pairs(spmi)},
             "touch": {"node": touch["path"], "props": touch.get("props", {})},
             "camera": {"node": cam["path"], "compatible": cam.get("props", {}).get("compatible", [])},
+            "gpu": {
+                "gpucc": _gpu_node(gpucc),
+                "kgsl": _gpu_node(kgsl, include_status=True),
+                "gmu": _gpu_node(gmu),
+                "smmu": _gpu_node(gpu_smmu),
+                "reserved_memory": reserved.get("pil_gpu_region", []),
+            },
         },
         "reserved_memory": reserved,
     }

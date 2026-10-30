@@ -26,7 +26,14 @@ _start:
 	mov	sp, x1
 	adr	x1, vectors
 	msr	vbar_el1, x1
-	isb
+	/* ABL has been seen to leave the boot core at EL2: keep a vector table
+	 * there too, so an EL2 trap reports itself instead of hanging silently. */
+	mrs	x1, CurrentEL
+	cmp	x1, #0x8
+	b.ne	7f
+	adr	x1, vectors
+	msr	vbar_el2, x1
+7:	isb
 	/* zero .bss */
 	adr	x1, _bss_start
 	adr	x2, _bss_end
@@ -38,6 +45,67 @@ _start:
 	bl	shim_main
 3:	wfe
 	b	3b
+
+/*
+ * ABL has been observed to leave the primary core at EL2 on Qualcomm
+ * devices. XNU's bootstrap code expects EL1 and immediately touches the
+ * architected physical timer (CNTP_CTL_EL0); without this transition that
+ * access traps as an undefined instruction.  Secondary CPU entry in XNU
+ * already performs the same EL2 -> EL1 hand-off.
+ *
+ * x0 = physical boot_args, x1 = physical XNU entry.  The EL1 path is a
+ * direct branch, so this remains compatible with firmware that already
+ * entered the shim at EL1.
+ */
+	.globl xnu_enter
+	.type xnu_enter, %function
+xnu_enter:
+	mrs	x2, CurrentEL
+	cmp	x2, #0x8
+	b.ne	1f
+	/* Keep a valid EL1h stack until XNU installs its own bootstrap stack. */
+	mov	x2, sp
+	msr	sp_el1, x2
+	/* EL1 is AArch64, with interrupts masked; no EL2 stage-2/traps. */
+	mov	x2, #(1 << 31)
+	msr	hcr_el2, x2
+	msr	vttbr_el2, xzr
+	msr	cptr_el2, xzr
+	msr	mdcr_el2, xzr
+	mov	x2, #3
+	msr	cnthctl_el2, x2
+	msr	cntvoff_el2, xzr
+	/* Permit ICC system-register access after the exception-level change. */
+	mrs	x2, icc_sre_el2
+	orr	x2, x2, #1
+	orr	x2, x2, #8
+	msr	icc_sre_el2, x2
+	/* Armv8 RES1 bits, MMU/cache disabled; XNU owns the final setup. */
+	mov	x2, #0x0800
+	movk	x2, #0x30d0, lsl #16
+	msr	sctlr_el1, x2
+	msr	elr_el2, x1
+	mov	x2, #0x3c5
+	msr	spsr_el2, x2
+	/* Report the inherited state on the shim console. */
+	mov	x19, x0
+	mov	x20, x1
+	adr	x0, s_hcr2
+	mrs	x1, hcr_el2
+	bl	con_hex
+	adr	x0, s_cnth2
+	mrs	x1, cnthctl_el2
+	bl	con_hex
+	adr	x0, s_spsr2
+	mrs	x1, spsr_el2
+	bl	con_hex
+	mov	x0, x19
+	mov	x1, x20
+	dsb	sy
+	isb
+	eret
+1:
+	br	x1
 
 /* PSCI CPU_ON target. x0 = context id = cpu index (1..7). */
 	.globl secondary_entry
@@ -126,3 +194,9 @@ exc_common:
 	add	sp, sp, #(30 * 8)
 	ldp	x29, x30, [sp], #16
 	eret
+
+	.section .rodata
+	.balign	8
+s_hcr2:		.asciz	"HCR2"
+s_cnth2:	.asciz	"CNTH2"
+s_spsr2:	.asciz	"SPSR2"
