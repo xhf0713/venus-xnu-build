@@ -34,7 +34,7 @@ unverified.
 | XNU build for `venus` | a public plain-arm64 SWEET artifact is available; timer guard 0136 is source-only | full Xcode/iig or CI build with patches 0135–0136, then `tools/build-venus-payload.sh` |
 | Diagnostic shim temporary boot | passed | `fastboot boot` returned `OKAY`; user photo shows shim loader and read-only UFS/GPT probe |
 | XNU temporary boot | **done 2026-10-30**: public arm64 SWEET kernel + binary `0136` patch boots on venus to BSD userland (`execve("/sbin/launchd")`) | screen photos transcribed in `NOTES.md` |
-| iOS UI | blocked on the root image, not the kernel: dyld cannot find `libSystem.B.dylib` / the shared cache, and the expanded macOS-built root lacks the cryptex layout | build the root with `tools/build-ios-root.sh` on Linux (see [venus-root-plan.md](venus-root-plan.md)) |
+| iOS UI | **reached 2026-10-30**: launchd (PID 1), the early-boot tasks and SpringBoard all run on venus; the boot then dies in a **kernel data abort inside a display-path driver** while SpringBoard draws | symbolicate the backtrace, then bring up the venus display path (or stub the fb blit to keep running headless) |
 
 ## Known blockers
 

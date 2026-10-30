@@ -586,3 +586,36 @@ in `mkiosroot.sh` when the Linux pipeline is used.
 Note: with the payload vendor_boot flashed, a normal reboot cannot start
 Lineage recovery, so each experiment ends with a manual power-cycle back to
 Fastboot.
+
+## MILESTONE: iOS SpringBoard runs on venus, then a kernel data abort (2026-10-30 05:26 CDT)
+
+Boot with the system keybag in place: keybagd no longer aborts, launchd keeps
+running the job list, and the panic screen shows **SpringBoard as pid 26**:
+
+    panicked task ...: 59 pages, 1 threads: pid 26: SpringBoard
+    panic(cpu 0 caller 0xfffffe0007ad6164): Kernel data abort.
+      at pc 0xfffffe0007b34bb8, lr 0xfffffe0007b3a6c0
+    ... (full kernel backtrace, Stackshot Succeeded)
+
+So on 2026-10-30 the Mi 11 reached: XNU -> BSD -> launchd (PID 1) -> the iOS
+early-boot tasks (FIPS POST all passed) -> keybagd -> SpringBoard.
+
+The remaining failure is a **kernel data abort inside a kernel driver while
+SpringBoard is running**, not a userspace/root problem. The pc from the photo
+falls inside the kernel's `__hib_text` region (`0xfffffe0007b34280`), whose
+nearest defined symbol is `_memmove` - consistent with a block copy for the
+display/framebuffer path (Apollo-era driver code still in this public kernel).
+Next steps for the port, in order:
+
+1. identify the kext from the backtrace (symbolicate the full lr list against
+   `kernel.development.sweet` with the payload's fixed segment VAs; the photo
+   digits need a re-shoot for certainty);
+2. bring up the venus display path (panel timings/MDP from the live DT) or stub
+   the framebuffer blit so SpringBoard can run headless and keep logging;
+3. then touch/GPU/Wi-Fi, one subsystem at a time, as README step 4 says.
+
+Artifacts for reproducing this exact boot: root
+`/tmp/ios-root2-bare.simg` (11.63 GB sparse, expanded decmpfs, uid 0 files,
+system keybag, logd stores), `vendor_boot_b` =
+`venus-handoff2/vendor_boot-payload0136.img`, and
+`fastboot boot venus-handoff2/shim-v3-small.img`.
