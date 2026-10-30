@@ -619,3 +619,47 @@ Artifacts for reproducing this exact boot: root
 system keybag, logd stores), `vendor_boot_b` =
 `venus-handoff2/vendor_boot-payload0136.img`, and
 `fastboot boot venus-handoff2/shim-v3-small.img`.
+
+## SpringBoard crash is the UFS driver (symbolicated), read-only root is not viable (2026-10-30 05:30 CDT)
+
+Symbolication of the SpringBoard panic against `kernel.development.sweet`:
+
+    pc  0xfffffe0007b34bb8 -> _memmove+0x48   (faulting instruction: `stp x12, x13, [x0]`)
+    lr  0xfffffe00074e7e04 -> _sweet_ufs_strategy+0x1e0
+    esr 0x96000010  ->  EC=0x25 (data abort, same EL), DFSC=0x10
+                        (synchronous external abort / bus error, not a translation fault)
+    panicked task: pid 26: SpringBoard
+
+So the fault is inside the port's own UFS stack: `sweet_ufs_strategy()` calls a
+block copy whose *destination* is mapped as device memory / a bus that aborts,
+while SpringBoard is doing file I/O. The driver lives in the patch series
+(`xnu/patches/0028-sweet-ufs-root-device.patch`,
+`0030-sweet-ufs-writes.patch`: `physio(sweet_ufs_strategy, ...)`, the
+`DMA_BOUNCE` buffer, `memcpy(vaddr + done, bounce + skip, want)` and the write
+direction `memcpy(bounce + skip, vaddr + done, want)`); patch `0034` is the
+"UFS DMA above 4G" fix, which suggests exactly this class of bug on a board
+whose RAM spans 4 GiB.
+
+Tried a read-only root to test whether only the write path faults
+(`ufsrw=0 rootrw=0`, same-length cmdline patch inside the payload): the root
+cannot even mount that way and PID 3 (`mount`) panics:
+
+    GetMasterBlock: Error 16 opening /dev/ufsroot0
+    mount_hfs: error on mount(): error = -1.
+    mount_hfs: Read-only file system
+    mount: / failed with 1
+    panic(cpu 0 ...): mount[3] exited -- no exit reason available
+
+The SWEET root mount needs read-write (journal replay), so read-only is not a
+usable configuration. Revert to `ufsrw=1 rootrw=1`.
+
+Next steps for this blocker (all need an XNU build, which this host cannot do):
+- check whether the public artifact predates patch `0034` and the UFS bounce
+  fixes of the local series, and build a venus kernel that includes them;
+- or restrict the ADT's RAM to below 4 GiB so UFS DMA buffers cannot land in
+  the high bank (the Venus dram is 7.5 GiB; `0xc0000000 + 0x40000000` is the
+  largest sub-4-GiB window, which may be too small for XNU's 1.2 GiB minimum,
+  so measure before assuming);
+- the full-patch `kernel.development.venus` (which has 0034 and the AMFI
+  patches) is the better kernel for this stage, but it still black-screens
+  before its first printf and its `/pram` log is empty.
