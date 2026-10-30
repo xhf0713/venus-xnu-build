@@ -663,3 +663,38 @@ Next steps for this blocker (all need an XNU build, which this host cannot do):
 - the full-patch `kernel.development.venus` (which has 0034 and the AMFI
   patches) is the better kernel for this stage, but it still black-screens
   before its first printf and its `/pram` log is empty.
+
+## UFS data-abort: what was tried, and why a kernel build is now required (2026-10-30 05:45 CDT)
+
+The crash is reproducible and always the same: `_memmove+0x48` (a `stp` store),
+`esr=0x96000010` (data abort, DFSC=0x10 synchronous external abort), in
+`sweet_ufs_strategy` while `pid 26: SpringBoard` does file I/O. Tried, without
+a rebuild:
+
+- read-only root (`ufsrw=0 rootrw=0`): root cannot mount, PID 3 `mount` panics;
+- RAM window below 4 GiB (ADT `dram-size` 0x1bff00000 -> 0x40000000, `/pram`
+  moved to 0xfff00000, payload `mem_size` patched): same crash, same pc/esr -
+  so it is not a 4 GiB DMA truncation;
+- the internal full-patch kernel (`kernel.development.venus`, which contains
+  `sweetamfistate`, `sweetinject` and later driver code) with both the 7.5 GiB
+  and the 1 GiB ADT: black screen + reset before its first printf, `/pram`
+  empty - it never reaches the console on venus.
+
+Build constraints measured on this host: macOS 27.2, CommandLineTools only,
+no Xcode, no KDK. xnu-8796 needs Xcode 15's `iig` (the CI comment notes Xcode 16
+emits an incompatible `IORPC.kernelContent`), and Xcode 15 cannot install on
+macOS 27 - so the kernel cannot be built on this Mac regardless of downloads.
+
+The only build environment available is the repository's GitHub Actions
+workflow (`macos-14` + Xcode 15, `.github/workflows/xnu.yml`). A ready-to-push
+bundle was prepared at `/tmp/venus-ci-bundle.tar.gz` (all 137 patches including
+the new diagnostics patch + README-CI.md with the four steps: fork
+dipa-studio/ios-sweet, replace `xnu/patches/`, run the `xnu` workflow with
+macos_version=13.5 / DEVELOPMENT / SWEET, download `xnu-kernel`).
+
+New patch `0137-venus-ufs-diagnostics.patch` (added to the series and to the
+bundle) logs the buffer flags/offset/count, `bp->b_data` and the mapped
+`vaddr` for the first 32 I/Os plus every `B_PHYS` buffer outside the venus DRAM
+window. A kernel built with it will print the culprit on the panic screen (or
+show that `b_data` is the bad address), which is the next piece of evidence
+needed for the real fix.
