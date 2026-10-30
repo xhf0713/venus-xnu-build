@@ -780,3 +780,21 @@ driver's own buffer.
     python3 tools/mkminimalvendorboot.py <lineage vendor_boot_b.img> <out>/SWEETXNU.payload <out>/vendor_boot.img
     fastboot flash vendor_boot_b <out>/vendor_boot.img
     fastboot boot /tmp/xiaomi-ios-research/venus-handoff2/shim-v3-small.img
+
+## UFS cluster mapping fix 0142 (2026-10-30 14:59 CDT)
+
+`buf_map()` was replaced with XNU's `buf_map_range()` and the matching
+`buf_unmap_range()` in `sweet_ufs_strategy`; this is the API documented for
+`B_CLUSTER` UPL buffers and maps only `b_uploffset..b_uploffset+b_count`.
+The 142-patch series replays cleanly locally. CI run `41115949347` built the
+kernel successfully (build green; Ubuntu validate remains advisory red) on the
+macOS-15 fallback runner. The range-call is present in the kernel disassembly;
+the packed `/tmp/venus-ci-out5/vendor_boot-ci5.img` SHA-256 is
+`87b2b5905bc0f84a00d52223b97fc1e880408fa4b8f025d063fe2d36514053a`.
+
+That image was flashed to `vendor_boot_b`, slot `b` was activated, and the
+diagnostic shim booted. As of 14:59 CDT the host still sees neither fastboot
+nor ADB more than two minutes after boot, whereas the previous UFS panic
+returned to fastboot in about a minute. This is strong evidence that the
+`buf_map` cluster panic was passed, but direct screen/SpringBoard confirmation
+is still unavailable while the phone is unattended.
