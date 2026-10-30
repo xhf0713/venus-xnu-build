@@ -1,0 +1,28 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -151,7 +151,7 @@
+  * page that the boot shim can read back after the reset, so the next boot
+  * shows exactly what the driver was doing when the machine died.
+  */
+-#define VENUS_UFS_LOG_PA	0x27fe00000ULL
++#define VENUS_UFS_LOG_PA	0x27fff0000ULL	/* last 64 KiB of the reserved /pram */
+ #define VENUS_UFS_LOG_N		64
+ #define VENUS_UFS_LOG_MAGIC	0x5345455457554653ULL	/* "SWEETUFS" */
+ 
+@@ -172,6 +172,7 @@
+ 		sweet_ufs_log = (volatile struct venus_ufs_rec *)
+ 		    ml_io_map(VENUS_UFS_LOG_PA, PAGE_SIZE);
+ 		if (sweet_ufs_log == NULL) {
++			printf("SWEET UFS: breadcrumb map failed at 0x%llx\n", VENUS_UFS_LOG_PA);
+ 			return;
+ 		}
+ 		sweet_ufs_log[0].seq = VENUS_UFS_LOG_MAGIC;
+@@ -184,6 +185,8 @@
+ 	r->done = done;
+ 	r->want = want;
+ 	r->vaddr = vaddr;
++	flush_dcache64((addr64_t)VENUS_UFS_LOG_PA, PAGE_SIZE, TRUE);
++	__builtin_arm_dsb(0xf);
+ }
+ 
+ /*

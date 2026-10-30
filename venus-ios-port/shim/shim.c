@@ -370,10 +370,10 @@ static void __attribute__((unused)) psci_line(const char *label, uint64_t fn)
 
 /*
  * Breadcrumb ring written by the venus UFS driver (patch 0138) at physical
- * 0x27fe00000: seq, flags, off, count, done, want, vaddr per chunk, so a crash
- * inside the driver can be read back after the reset.
+ * 0x27fff0000 (last 64 KiB of /pram): seq, flags, off, count, done, want,
+ * vaddr per chunk, so a crash inside the driver can be read back after reset.
  */
-#define BC_PA		0x27fe00000UL
+#define BC_PA		0x27fff0000UL
 #define BC_MAGIC	0x5345455457554653ULL
 #define BC_N		64
 
