@@ -81,3 +81,6 @@ stay disabled until their register maps come from a Venus live-DT readback.
 If a v3 bootloader keeps the generic ramdisk separate from `vendor_boot`,
 `tools/mkbootv2.py` can build a self-contained v2 test image with the kernel,
 ramdisk, and Venus DTB embedded in one file.
+See also [docs/venus-root-plan.md](docs/venus-root-plan.md) for the root-image
+build that the dyld/shared-cache stage needs, and the exact artifacts used for
+the verified XNU run.
