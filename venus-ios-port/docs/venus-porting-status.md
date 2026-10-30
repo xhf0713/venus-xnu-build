@@ -33,7 +33,7 @@ unverified.
 | Host shim checks | done for the diagnostic artifact | Homebrew LLVM cross-build, zero C `ABS64` relocations, zero unresolved symbols, and host framebuffer render |
 | XNU build for `venus` | a public plain-arm64 SWEET artifact is available; timer guard 0136 is source-only | full Xcode/iig or CI build with patches 0135–0136, then `tools/build-venus-payload.sh` |
 | Diagnostic shim temporary boot | passed | `fastboot boot` returned `OKAY`; user photo shows shim loader and read-only UFS/GPT probe |
-| XNU temporary boot | public payload reached an early panic; no Venus-safe build yet | build with patches 0135–0136, then repeatable `fastboot boot` with screen/USB readback |
+| XNU temporary boot | **done 2026-10-30**: public arm64 SWEET kernel + binary `0136` patch boots on venus to BSD userland (`execve("/sbin/launchd")`) | screen photos transcribed in `NOTES.md` |
 | iOS UI | blocked on the root image, not the kernel: dyld cannot find `libSystem.B.dylib` / the shared cache, and the expanded macOS-built root lacks the cryptex layout | build the root with `tools/build-ios-root.sh` on Linux (see [venus-root-plan.md](venus-root-plan.md)) |
 
 ## Known blockers
