@@ -698,3 +698,25 @@ bundle) logs the buffer flags/offset/count, `bp->b_data` and the mapped
 window. A kernel built with it will print the culprit on the panic screen (or
 show that `b_data` is the bad address), which is the next piece of evidence
 needed for the real fix.
+
+## Kernel build pipeline via GitHub Actions (2026-10-30 07:31 CDT)
+
+Local build is impossible on this host (macOS 27.2 + CommandLineTools only; no
+Xcode 15, no KDK; xnu-8796 needs Xcode 15's `iig`), so the repository's own
+workflow is used as the build service:
+
+- Fork: https://github.com/xhf0713/ios-sweet (fork of dipa-studio/ios-sweet)
+- `xnu/patches/` replaced with the full local series 0001-0137 (including the
+  new `0137-venus-ufs-diagnostics.patch`)
+- Trigger: `gh workflow run xnu.yml -R xhf0713/ios-sweet
+  -f macos_version=13.5 -f kernel_config=DEVELOPMENT -f machine_config=SWEET
+  -f keep_going=true` -> run 41055956150
+- Artifacts: `xnu-kernel` (kernel.development.sweet) and `xnu-buildtree`
+
+Downstream after the artifact arrives:
+`tools/build-venus-payload.sh <kernel> /tmp/xiaomi-ios-research/lineage-b/boot_b.img <out>`
+then `tools/mkminimalvendorboot.py <lineage vendor_boot_b.img> <payload> <out>`,
+`fastboot flash vendor_boot_b <out>`, `fastboot boot .../shim-v3-small.img`.
+
+Authentication: `gh auth login` device flow, account `xhf0713`, token scopes
+`repo` + `workflow` (no other permissions requested).
