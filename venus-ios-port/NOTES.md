@@ -510,3 +510,79 @@ Open question worth the next session: why the internal full-patch kernel dies
 before the framebuffer console prints anything, while the public kernel prints
 and runs to `execve("/sbin/launchd")`. Likely a payload/ADT mismatch or a
 patch that assumes a different hardware state, not a Venus hardware limit.
+
+## Root image ownership: the exact dyld/shared-cache blocker (2026-10-30 05:08 CDT)
+
+The panic screen from the expanded-root boot contains the precise reason the
+shared cache could not be mapped (transcribed from the photo):
+
+    shared_region: 0xffc7c419f4c97f [[(launchd)] map(0x...: 'dyld_shared_cache_arm64': not in trust cache
+    shared_region: 0xffc7c419f4c97f [[(launchd)] map(0x...: 'dyld_shared_cache_arm64': owned by uid=501 instead of 0
+    shared_region: 0xffc7c419f4c97f [[(launchd)] check_np(...) vm_shared_region_start_address() failed
+    dyld cache '(null)' not loaded: syscall to map cache into shared region failed
+    Library not loaded: /usr/lib/libSystem.B.dylib
+    Reason: tried: '/usr/lib/libSystem.B.dylib' (no such file, no dyld cache),
+            '/usr/local/lib/libSystem.B.dylib' (no such file)
+
+- "not in trust cache" is expected and already handled: `mkadt.py` writes
+  `asmb { lp-sip0 = 0x6f, lp-sip1 = 1 }` (CSR_ALLOW_UNRESTRICTED_FS etc.), and
+  its comment states exactly that the iOS shared cache is in no trust cache and
+  dyld can only map it with that CSR bit.
+- **"owned by uid=501 instead of 0" was fatal.** The root image was built on
+  macOS as the login user, so every file in it is owned by 501. XNU's
+  `vm_unix.c` shared-region check requires the cache file to be owned by root.
+  The apollo pipeline never hits this because Linux `rsync -aH` runs as root.
+- Fix on a Mac without Linux: `sudo` + `hdiutil attach -owners on` on the
+  sparse image, then `chown -R 0:0 /Volumes/iOSRoot2` (keeping
+  `/private/var/mobile` at 501:501), detach, convert, extract the Apple_HFS
+  partition, `img2simg`, flash. Verified: `ls -ln` shows `0 0` for
+  `/sbin/launchd`, `/usr/lib/dyld` and every `dyld_shared_cache_arm64*`, and
+  `find /System ! -user 0` is empty. Script:
+  `/tmp/xiaomi-ios-research/chown-root.sh`.
+- Note the image must be attached with `-owners on`: the default mount reports
+  `noowners`, so a `chown` there silently does nothing.
+
+## MILESTONE: iOS launchd runs on venus (2026-10-30 05:08 CDT)
+
+After the root-ownership fix the userspace actually starts. The panic screen
+photo (transcribed) shows the standard iOS early-boot chain executing:
+
+    com.apple.xpc.launchd ... (commit-boot-mode) <Notice>: Doing boot task
+    com.apple.xpc.launchd ... boot-mode committed
+    com.apple.xpc.launchd ... (restore-datapartition) <Notice>: Doing boot task
+    exec mount
+    mount: data volume missing, but not required in env: 0
+    exec MSUEarlyBootTask
+    MSUEarlyBootTask: I have nothing to do. Goodbye!
+    exec cc_fips_test
+    FIPS POST: all tests PASSED   (every Hmac/Integrity/Indicator/AES/RSA/ECDH/
+                                   RSA_enc/dec/ECDSA/... test, 1 .. 200)
+    exec keybagd
+    *** IN KBJ_INIT ***
+    KBJ_INIT: unable to load keybag from /private/var/keybags/systembag.kb:
+              No such file or directory
+    KBJ_INIT: Could not load keybag with No Crypto: -7
+    FIPS POST ERROR: kb:load
+    REBOOTING INTO RECOVERY MODE
+    ... syncing disks ... Killing all processes ... vfs_unmount ...
+
+So dyld maps the shared cache now (the ownership fix), launchd is PID 1 and
+runs the real boot tasks, and the only failure left is the missing
+`/private/var/keybags/systembag.kb` - the SWEET-specific file that
+`tools/mkiosroot.sh` writes:
+
+    <plist version="1.0"><dict><key>KeyBagKeys</key>
+      <data>U1dFRVQ=</data></dict></plist>
+
+together with the logd stores `/private/var/db/{diagnostics,uuidtext,
+diagnostics/timesync}` owned by `_logd` (272) with `.migrated` markers (without
+them libtrace refuses to migrate and crashes).
+
+Added both on the macOS-built image with a one-time root script
+(`/tmp/xiaomi-ios-research/add-keybag.sh`), then reflashed; see the sections
+above for the image pipeline. `tools/venus-ios-port` should eventually do this
+in `mkiosroot.sh` when the Linux pipeline is used.
+
+Note: with the payload vendor_boot flashed, a normal reboot cannot start
+Lineage recovery, so each experiment ends with a manual power-cycle back to
+Fastboot.
