@@ -1,0 +1,11 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -185,8 +185,6 @@
+ 	r->done = done;
+ 	r->want = want;
+ 	r->vaddr = vaddr;
+-	flush_dcache64((addr64_t)VENUS_UFS_LOG_PA, PAGE_SIZE, TRUE);
+-	__builtin_arm_dsb(0xf);
+ }
+ 
+ /*
