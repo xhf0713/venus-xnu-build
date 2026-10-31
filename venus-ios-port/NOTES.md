@@ -845,3 +845,100 @@ booting the existing handoff shim both returned OKAY. Artifacts and receipt
 are in `/tmp/venus-evidence143-high/`. Screen confirmation is pending: the
 memory-layout defect is established, but its causal role in this specific
 panic and successful UI startup remain unverified.
+
+## High-memory boot reaches a userspace crash loop; Cryptex repair prepared (2026-10-30)
+
+Observed in the user's `IMG_9504.MOV` (12.378 s, 3840x2160): the console
+continues to run launchd jobs. SpringBoard and several other Objective-C
+services abort with `couldn't dlopen libobjc-trampolines.dylib` and
+`no such file, not in dyld cache`, then are relaunched with new PIDs. No
+kernel panic appears in the inspected frames. This is progress beyond the
+earlier halted UFS panic, not proof of complete UFS stability or a working UI.
+Frames and the missing-path inventory are under `/tmp/venus-video9504/`.
+
+The matching System Cryptex and the root both report iOS 16.7.16 / 20H392.
+`/usr/lib/libobjc-trampolines.dylib` is absent from the root but present in
+its `private/preboot/Cryptexes/OS` copy and the original System Cryptex mount;
+both source copies have SHA-256
+`16a48e7784630faa0aa893443033a13f6bb465ce986b11bf0bbd8d9b9b77e46c`.
+The existing `mkiosroot.sh` normally creates these root paths for
+`ignition_level=1`; the macOS-built image omitted that step. Comparing the
+two original Cryptex mounts with the original root found 19 missing paths
+(8 OS, 11 App, excluding the normal system dyld cache already linked).
+Every chosen source also matches the byte contents of the root's own
+preboot Cryptex copy. This comparison uses the original local root snapshot,
+not a readback of the phone's present filesystem.
+
+The next image uses the already-built 0143 kernel's `/sweet-files` support
+(0120-0123) to install those 19 files before launchd. The host whitelist now
+permits these exact write targets; unrelated system paths, deletions of the
+new targets, wildcards and parent traversal remain rejected. Files carry
+explicit owner 0:0 and the source's permission bits, since macOS's mounted
+source volume masks owner IDs to 501. The two libstdc++ symlink aliases are
+packed as regular files with byte-identical resolved Mach-O contents; the
+target stays inside the same Cryptex. No removals are included.
+
+Artifacts: `/tmp/venus-cryptex-repair143/` (`files.txt`, source hashes and
+receipt, preparation and verification scripts, ADT, payload, vendor_boot).
+The 19 files total 15,775,074 bytes. The vendor image is 37,203,968 bytes,
+within the device-reported `vendor_boot_b` size 0x6000000, SHA-256
+`b44ad2895fe2e5f910cc7c195d4a473ba31005336dd2837a0686022a9bddb251`.
+Validation checked all source/embedded hashes, ownership/modes, unchanged
+9 kernel segments, cmdline at 0x48, high-memory bounds, gzip/newc roundtrip
+and original vendor DTB. Repository checks pass (143 patches, 32 Python
+tools, 17 shell scripts); host path-rejection checks pass. No local kernel
+compilation or new CI kernel build was needed; run 41159917002's build job
+was rechecked as successful (validate is the existing advisory failure).
+
+After the user manually returned to fastboot, product venus, slot b and
+vendor_boot_b capacity were checked. Flashing this image, rebooting the
+bootloader, activating b and starting the known handoff shim all returned
+OKAY. Device installation of the files and the next screen are pending;
+the absence of USB enumeration is not used as a success criterion.
+
+## Cryptex repair: Apple logo observed; mobileactivationd migration failure (2026-10-30)
+
+The user's next video `IMG_9507.MOV` and photos show an Apple logo amid
+console output, then thread samples of SpringBoard PID 26 and backboardd.
+The inspected frames no longer show the libobjc-trampolines dlopen error.
+No home/lock screen has been observed and the 19 installed files have not
+each been read back from the phone. Backboardd's `IOAcceleratorES -> 0 found`
+trace is consistent with the deliberately disabled GPU; it is not by itself
+proof that GPU support is the reason the shell is waiting.
+
+The recurring new failure is userspace SIGTRAP in mobileactivationd. In two
+photo samples, PC minus main Mach-O base gives the same offset 0x1bf3bc.
+The original 20H392 executable has `brk #1` at VM address 0x1001bf3bc. The
+cold failure path passes CFString 0x100229c38, whose original chained pointer
+resolves to the literal `Migration failed.` at 0x10020c1b9; its caller returns
+at 0x100050674. This is an intentional migration-failure trap, not evidence
+of another UFS kernel abort. Binary/disassembly evidence and normalized
+photo addresses are in `/tmp/venus-video9507/screen-analysis.json`.
+
+SpringBoard's photo slide is 0x3d828000. Its t0 PC unslides to 0x1c2611ad0;
+the first return frames match Apollo boot 29/30's recorded wait (original
+checkout `/tmp/xiaomi-ios-research/ios-apollo/NOTES.md`, boot 29/30 entries).
+That is a useful migration-wait lead, not a Venus root-cause proof. The
+original local root already has the migration plain/ByHost markers and
+SpringBoard preferences from sweet-root-tweaks, so blindly reapplying those
+same preferences is not justified. Apollo's later lock-screen result is not
+claimed as a result on this phone.
+
+A second, logging-only image was prepared to expose the failing migration:
+`/tmp/venus-migration-diag143/vendor_boot143-migration.img`, SHA-256
+`de7d61431082544aa56ab735801725492f4d2b99d204eeabecbe63b7cee0437e`.
+Three plist payloads enable OS_ACTIVITY_DT_MODE for SpringBoard, backboardd,
+mobileactivationd, com.apple.datamigrator and com.apple.migrationpluginwrapper.
+Plist semantic comparisons verify that only these environment keys change.
+Two additional exact Info.plist write targets are allowed in mkadt.py;
+the preexisting launchd.plist prefix already permits the third file.
+The 478-byte cmdline enables their sweetnull output and process sampling and
+sets sweetiolog=- to remove the repetitive matching trace. Migration and
+activation behavior are otherwise unchanged; no GPU probe is enabled.
+
+Validation passes for the three hashes/owners/modes, cmdline, high-memory
+layout, unchanged nine kernel segments, vendor payload and partition size.
+All 143-patch repository checks pass. The user returned the phone to fastboot;
+flashing the diagnostic image to vendor_boot_b, activating b and booting the
+existing handoff shim succeeded. New migration log evidence is pending.
+The Cryptex repair remains on the root; no userdata reflash took place.

@@ -4,7 +4,39 @@
 > 工作目录：`/Users/xhf/Documents/ChatGPT/小米手机刷机IOS/venus-ios-port/`
 > 迁移环境：macOS 主机（无 Linux 机器），手机 = Xiaomi Mi 11 (venus, SM8350/Snapdragon 888)。
 
-## 最新实测覆盖说明（2026-10-30，0143）
+## 最新实测覆盖说明（2026-10-30，0143 + 补文件 + 迁移诊断）
+
+- **补库后已出现苹果标志，尚未进入锁屏/桌面**。用户 `IMG_9507.MOV`
+  及照片显示 backboardd 和 SpringBoard（PID 26）有活动线程，新画面未见
+  先前的 libobjc 缺库错误；仍有 `mobileactivationd` 反复 SIGTRAP。
+  对照原始同版本二进制，错误 PC 去掉主程序 slide 后为 `0x1001bf3bc`
+  (`brk #1`)，对应 **`Migration failed.`**，不是新的内核 panic。
+  SpringBoard 等待栈前几帧与 Apollo 的迁移等待记录一致，仍需具体日志确认。
+- **当前启动的是迁移日志版**：
+  `/tmp/venus-migration-diag143/vendor_boot143-migration.img`，SHA-256
+  `de7d61431082544aa56ab735801725492f4d2b99d204eeabecbe63b7cee0437e`。
+  内核与高位 RAM 不变；只在 3 份 plist 中为 5 个服务打开
+  `OS_ACTIVITY_DT_MODE=YES`，`sweetnull` 收集迁移服务输出，
+  `sweetiolog=-` 关闭重复 registry 查询日志。没有修改迁移/激活逻辑。
+  先前补入的库保留在 root。镜像已校验并刷 `vendor_boot_b`、激活 b、
+  boot 原 handoff shim；**等待本轮详细迁移错误的屏幕反馈**。
+
+- **最新视频已越过先前停在 panic 屏的阶段**：`IMG_9504.MOV` 中 XNU
+  持续输出用户态日志，SpringBoard 等服务反复因
+  `/usr/lib/libobjc-trampolines.dylib` 缺失而 abort，被 launchd 重新拉起。
+  这段视频未见原 UFS panic，但不能据此宣布长期稳定或桌面成功。
+- 已从同一份 iOS **16.7.16 / 20H392** 的 OS/App Cryptex 找到 19 个
+  根目录映射遗漏（含 objc/ffi trampolines、libstdc++ 和 Safari 服务）。
+  现有 0120–0123 支持 `/sweet-files` 启动前写入，不需增加内核补丁。
+  `tools/mkadt.py` 只新增 19 个精确写入路径许可，不开放整棵系统目录。
+- **上一轮已实测的补库镜像**：
+  `/tmp/venus-cryptex-repair143/vendor_boot143-cryptex.img`，SHA-256
+  `b44ad2895fe2e5f910cc7c195d4a473ba31005336dd2837a0686022a9bddb251`。
+  19 个源文件/ADT 字节哈希、root 属主、权限、vendor 解包和段表均通过校验；
+  9 个内核段、cmdline、高位 RAM 配置与上一轮一致。已刷 `vendor_boot_b`、
+  激活 b、启动原 handoff shim；照片已证明启动行为推进并出现苹果标志，
+  尚未对手机上全部 19 个文件逐一回读。
+  `receipt.json`、`files.txt`、`prepare.py`、`verify.py` 均在该目录。
 
 - **0142 换成 `buf_map_range` 后仍然 panic**。用户照片 UUID 与 CI 内核
   `4755ADE1-742F-3C66-B6B3-2E141183F32F` 匹配；`memmove+0x58` 的 store 出错，
@@ -14,7 +46,7 @@
   内有 `removed_region`、splash 和 dfps 保留区。`tools/mkadt.py --venus`
   现在只暴露 `[0x100000000,0x27ff00000)`；PRAM 仍在 `0x27ff00000`。
   新范围已对照 23 项固定保留记录及动态池低于 4 GiB 的分配限制验证。
-  是否消除当前 panic 仍待设备屏幕确认。
+  新视频未重现旧 panic；其长期稳定性仍待继续真机验证。
 - **0143 是诊断补丁**：遇到同类外部中止时，原始 panic string 增加
   `VENUS143 va=... pa=...` 和 `PA prev=... x0=... x1=...`，无需重启后读 PRAM。
   多次 PRAM readback 全零，旧 0138 流程不再作为可靠证据通道。
@@ -24,7 +56,7 @@
 - 最新镜像 `/tmp/venus-evidence143-high/vendor_boot143-high.img`，SHA-256
   `8966805fe6de0af57fcc794a72761ed218880bd251f064824e2d32b5429f2dd8`；
   kernel UUID `0C41F86D-7A44-3622-9DE1-855A7BFEC53A`。
-  已刷 `vendor_boot_b`、激活 b、启动原 handoff shim，等待屏幕实测反馈。
+  它是本轮视频所测的基线镜像，最新补库镜像见本节开头。
   `/tmp/venus-ci-out5/vendor_boot-ci5.img` 当前同此版本；0142 旧证据留在
   `/tmp/venus-evidence142/`。以下 0138 路径和结论保留为历史，以本节为准。
 

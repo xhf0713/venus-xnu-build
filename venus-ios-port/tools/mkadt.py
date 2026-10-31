@@ -14,7 +14,8 @@ same for every line "DEST=LOCAL [UID:GID:MODE]" of LIST (owner and octal mode; d
 "-DEST" (or --delete DEST) removes DEST first, a line "?PATH" (or --list PATH) prints PATH's
 matches (a folder: its entries) into the kernel log; in those two a component may hold one '*'
 (xnu 0123; only files are removed that way). tools/wallpaper-files.py writes such lists;
-tools/root-files/ has settings. Only FILE_PREFIXES paths; 64 files and 48 MiB at most.
+tools/root-files/ has settings. Only FILE_PREFIXES paths, plus the exact FILE_PATHS
+write targets for root repair and migration logging; 64 files and 48 MiB at most.
 --touch-fw embeds the NT36675 touch firmware (Xiaomi's
 novatek_nt36675_j3s_fw01.bin, not in git) as /sweet-touch "firmware"; the
 apollo touch driver downloads it into the chip over SPI. --gmu-fw embeds the
@@ -93,8 +94,41 @@ BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
 # an Apple artifact (kept out of git): extract it from the IPSW with
 #   tools/remotezip.py URL DeviceTree.d22ap.im4p DIR
 #   ipsw img4 im4p extract DIR/Firmware/all_flash/DeviceTree.d22ap.im4p -o d22ap.adt
-# the paths the kernel writes (xnu 0120/0121 bsd/dev/sweet_files.c sweet_files_prefixes)
+# Host-side scope for the writer in bsd/dev/sweet_files.c (xnu 0120-0123).
 FILE_PREFIXES = ('/usr/local/', '/Library/Wallpaper/', '/private/var/', '/System/Library/xpc/')
+# iOS 16.7.16 / 20H392 files omitted by the first macOS root-image copy.
+# At ignition_level=1 dyld does not search the cryptex mounts. mkiosroot.sh
+# normally links these into the root. Allow only these exact write targets
+# so an existing root can be repaired through /sweet-files, without opening
+# all of /usr/lib or /System to --file, --delete or wildcard operations.
+CRYPTEX_ROOT_FILES = frozenset((
+    '/usr/lib/libobjc-trampolines.dylib',
+    '/usr/lib/libffi-trampolines.dylib',
+    '/usr/lib/libstdc++.6.0.9.dylib',
+    '/usr/lib/libstdc++.6.dylib',
+    '/usr/lib/libstdc++.dylib',
+    '/System/DriverKit/System/Library/dyld/dyld_shared_cache_arm64',
+    '/System/DriverKit/System/Library/dyld/dyld_shared_cache_arm64.symbols',
+    '/System/Library/PrivateFrameworks/VisualTestKit.framework/VisualTestKit',
+    '/usr/libexec/com.apple.Safari.History',
+    '/usr/libexec/webbookmarksd',
+    '/usr/libexec/webpushd',
+    '/usr/libexec/AuthenticationServicesAgent',
+    '/usr/libexec/safarifetcherd',
+    '/usr/libexec/webinspectord',
+    '/usr/libexec/passwordbreachd',
+    '/System/Library/CoreServices/SafariSupport.bundle/SafariBookmarksSyncAgent',
+    '/System/Library/CoreServices/SafariSupport.bundle/Info.plist',
+    '/System/Library/CoreServices/SafariSupport.bundle/version.plist',
+    '/System/Library/CoreServices/SafariSupport.bundle/_CodeSignature/CodeResources',
+))
+# The --oslog recipe in sweet-root-tweaks.py sets OS_ACTIVITY_DT_MODE in
+# datamigrator's Info.plist. Include its plugin host so both sides of a
+# failed migration can report their errors through sweetnull.
+FILE_PATHS = CRYPTEX_ROOT_FILES | frozenset((
+    '/System/Library/PrivateFrameworks/DataMigration.framework/XPCServices/com.apple.datamigrator.xpc/Info.plist',
+    '/System/Library/PrivateFrameworks/DataMigration.framework/XPCServices/com.apple.migrationpluginwrapper.xpc/Info.plist',
+))
 D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ipsw-x/d22ap.adt')
 
 
@@ -461,9 +495,11 @@ if __name__ == '__main__':
             spec, owner = parts[0], tuple(int(x, 8 if k == 2 else 10) for k, x in enumerate(parts[1].split(':')))
         special = spec[:1] in ('-', '?')
         dest, _, local = spec[1:].partition('=') if special else spec.partition('=')
-        if (not dest.startswith(FILE_PREFIXES) or '/../' in dest + '/' or (not local) != special or
+        allowed = dest.startswith(FILE_PREFIXES) or (not special and dest in FILE_PATHS)
+        if (not allowed or '/../' in dest + '/' or (not local) != special or
                 ('*' in dest and not special) or any(c.count('*') > 1 for c in dest.split('/')) or dest.count('*') > 3):
             sys.exit(f'{where}: {spec}: give DEST=LOCAL_FILE [UID:GID:MODE], -DEST or ?PATH, under ' + ', '.join(FILE_PREFIXES)
+                     + "; exact FILE_PATHS additionally accept writes"
                      + " ('*' only in -DEST/?PATH: one a component, three at most)")
         if spec.startswith('-'):
             deletes.append(dest)
