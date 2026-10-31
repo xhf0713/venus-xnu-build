@@ -1,0 +1,32 @@
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1632,6 +1632,29 @@
+ 		kprintf("Unclassified kernel abort (fault_code=0x%x)\n", fault_code);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/* A halted panic is our only reliable Venus readback channel. Use the
++	 * nofault hardware translation helper: do not touch the aborted memory,
++	 * acquire VM locks or allocate while handling the synchronous abort.
++	 * A zero PA means the translation helper could not resolve that VA.
++	 */
++	if (fault_code == 0x10) { /* synchronous external abort, not a page fault */
++		char msg[256];
++		uint64_t dst = get_saved_state_reg(state, 0);
++		uint64_t src = get_saved_state_reg(state, 1);
++		uint64_t pa = pmap_find_pa_nofault(kernel_pmap, fault_addr);
++		uint64_t prev = fault_addr ?
++		    pmap_find_pa_nofault(kernel_pmap, fault_addr - 1) : 0;
++		uint64_t dst_pa = pmap_find_pa_nofault(kernel_pmap, dst);
++		uint64_t src_pa = pmap_find_pa_nofault(kernel_pmap, src);
++
++		snprintf(msg, sizeof(msg),
++		    "Kernel data abort.\nVENUS143 va=0x%llx pa=0x%llx\n"
++		    "PA prev=0x%llx x0=0x%llx x1=0x%llx\n",
++		    (uint64_t)fault_addr, pa, prev, dst_pa, src_pa);
++		panic_with_thread_kernel_state(msg, state);
++	}
++#endif
+ 	panic_with_thread_kernel_state("Kernel data abort.", state);
+ }
+ 

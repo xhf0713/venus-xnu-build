@@ -781,7 +781,7 @@ driver's own buffer.
     fastboot flash vendor_boot_b <out>/vendor_boot.img
     fastboot boot /tmp/xiaomi-ios-research/venus-handoff2/shim-v3-small.img
 
-## UFS cluster mapping fix 0142 (2026-10-30 14:59 CDT)
+## UFS cluster mapping experiment 0142 (2026-10-30 14:59 CDT; failed on device)
 
 `buf_map()` was replaced with XNU's `buf_map_range()` and the matching
 `buf_unmap_range()` in `sweet_ufs_strategy`; this is the API documented for
@@ -790,11 +790,23 @@ The 142-patch series replays cleanly locally. CI run `41115949347` built the
 kernel successfully (build green; Ubuntu validate remains advisory red) on the
 macOS-15 fallback runner. The range-call is present in the kernel disassembly;
 the packed `/tmp/venus-ci-out5/vendor_boot-ci5.img` SHA-256 is
-`87b2b5905bc0f84a00d52223b97fc1e880408fa4b8f025d063fe2d36514053a`.
+`87b2b5905bc0f84a00d52223b97fc1e880408fa4b8f025d063fe2d36514053a0`.
 
 That image was flashed to `vendor_boot_b`, slot `b` was activated, and the
-diagnostic shim booted. As of 14:59 CDT the host still sees neither fastboot
-nor ADB more than two minutes after boot, whereas the previous UFS panic
-returned to fastboot in about a minute. This is strong evidence that the
-`buf_map` cluster panic was passed, but direct screen/SpringBoard confirmation
-is still unavailable while the phone is unattended.
+diagnostic shim booted. The host saw neither fastboot nor ADB after boot.
+That observation did NOT establish that the kernel survived: the user later
+provided photos of the halted panic screen. The earlier inference that 0142
+passed the UFS panic was incorrect and is withdrawn.
+
+Photo evidence, matched against the exact downloaded kernel's UUID
+`4755ADE1-742F-3C66-B6B3-2E141183F32F`, confirms that 0142 still crashes in
+the UFS read copy, with SpringBoard as the current process. The faulting
+instruction is `_memmove+0x58` (`stnp x8, x9, [x3]`), called from
+`_sweet_ufs_strategy+0x360`; ESR remains `0x96000010`. Callee-saved registers
+and the matching disassembly identify flags `0xc3` (READ, ASYNC, CLUSTER,
+PAGEIO), count/want `0x20000`, done `0`, skip `0`, and block count `0x20`.
+The fault address is `0x10000` bytes past the copy destination: the failure
+occurs at the 64 KiB boundary within a 128 KiB copy. This does not establish
+which physical page or mapping attribute caused the external abort.
+Next: expose the faulting physical translation in the panic string itself;
+PRAM readback after manual reset has repeatedly returned all zeroes.
