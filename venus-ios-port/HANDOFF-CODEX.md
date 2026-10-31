@@ -4,7 +4,24 @@
 > 工作目录：`/Users/xhf/Documents/ChatGPT/小米手机刷机IOS/venus-ios-port/`
 > 迁移环境：macOS 主机（无 Linux 机器），手机 = Xiaomi Mi 11 (venus, SM8350/Snapdragon 888)。
 
-## 最新实测覆盖说明（2026-10-30，0143 + 补文件 + 迁移诊断）
+## 最新实测覆盖说明（2026-10-31，0143 + 关闭 console 覆盖试验）
+
+- **当前启动的镜像**：`/tmp/venus-display143/vendor_boot143-display.img`，
+  SHA-256 `e827c1f9ac052aeafffc5ccc8a2dc34fb0836fd132d5da2a1fdba083693e4312`。
+  相比迁移日志版，payload **仅在 0x48 的 cmdline 字段新增
+  `sweetfb_noconsole=1`**。9 个内核段、ADT、3 份诊断 plist 全部未变；
+  cmdline 长度 498，vendor 解包、容量与哈希校验通过。
+  2026-10-31 已确认手机在 fastboot，刷 `vendor_boot_b`、激活 b、启动
+  原 handoff shim 全部 OKAY；**等待实际画面，不能据此声称桌面成功**。
+- 新原图 `IMG_9516.HEIC` 显示 `SMP --- sample 16`、SpringBoard PID 26、
+  backboardd PID 56、datamigrator exec 和 UFS I/O。按当前采样器
+  90 秒首次、此后 120 秒间隔，名义运行时间约 33.5 分钟。
+  图中未见内核 panic；也没有此次迁移成功的确认。SpringBoard 主线程
+  去 slide 的 PC 已变为 `0x1c2611030`，与先前迁移等待栈不同。
+- **为何做关闭覆盖试验**：0067 / SweetFramebuffer 明确默认允许日志覆盖
+  GUI；首次 swap 后 `sweetfb_noconsole=1` 设置 `sweet_console_muted`。
+  持久日志仍继续，panic 仍画屏。当前不能判断日志下是否已有桌面。
+  所有记录在 `/tmp/venus-photo9516/` 和 `/tmp/venus-display143/`。
 
 - **补库后已出现苹果标志，尚未进入锁屏/桌面**。用户 `IMG_9507.MOV`
   及照片显示 backboardd 和 SpringBoard（PID 26）有活动线程，新画面未见
@@ -12,14 +29,14 @@
   对照原始同版本二进制，错误 PC 去掉主程序 slide 后为 `0x1001bf3bc`
   (`brk #1`)，对应 **`Migration failed.`**，不是新的内核 panic。
   SpringBoard 等待栈前几帧与 Apollo 的迁移等待记录一致，仍需具体日志确认。
-- **当前启动的是迁移日志版**：
+- **上一轮迁移日志版**：
   `/tmp/venus-migration-diag143/vendor_boot143-migration.img`，SHA-256
   `de7d61431082544aa56ab735801725492f4d2b99d204eeabecbe63b7cee0437e`。
   内核与高位 RAM 不变；只在 3 份 plist 中为 5 个服务打开
   `OS_ACTIVITY_DT_MODE=YES`，`sweetnull` 收集迁移服务输出，
   `sweetiolog=-` 关闭重复 registry 查询日志。没有修改迁移/激活逻辑。
   先前补入的库保留在 root。镜像已校验并刷 `vendor_boot_b`、激活 b、
-  boot 原 handoff shim；**等待本轮详细迁移错误的屏幕反馈**。
+  boot 原 handoff shim；后续 `IMG_9516.HEIC` 反馈见本节开头。
 
 - **最新视频已越过先前停在 panic 屏的阶段**：`IMG_9504.MOV` 中 XNU
   持续输出用户态日志，SpringBoard 等服务反复因

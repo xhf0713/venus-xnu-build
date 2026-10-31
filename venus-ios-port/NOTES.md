@@ -942,3 +942,36 @@ All 143-patch repository checks pass. The user returned the phone to fastboot;
 flashing the diagnostic image to vendor_boot_b, activating b and booting the
 existing handoff shim succeeded. New migration log evidence is pending.
 The Cryptex repair remains on the root; no userdata reflash took place.
+
+## Long-running userspace sample; console-overdraw experiment (2026-10-31)
+
+The user's original `IMG_9516.HEIC` shows sample 16, SpringBoard PID 26
+(threads 0 through at least 8), backboardd PID 56 (threads through at least
+12), another datamigrator exec and UFS reads/writes. The current sampler
+starts at 90 seconds and repeats every 120 seconds; sample 16 therefore
+corresponds nominally to 2010 seconds after sampler startup. No kernel
+panic or mobileactivationd failure is visible in this photo, which does
+not prove either migration completion or absence of failures outside it.
+With cache slide 0x1f6b4000, SpringBoard t0 PC becomes 0x1c2611030; its stack
+differs from the earlier migration-wait sample. The original and structured
+observations are retained under `/tmp/venus-photo9516/`.
+
+The framebuffer source and patch 0067 explicitly document that console text
+keeps drawing over the GUI by default. On the first present,
+`sweetfb_noconsole=1` mutes console drawing; sweet_log_append still runs and
+panic_active bypasses the mute. This supports a narrow next experiment,
+not a conclusion that a working desktop is already underneath the text.
+
+`/tmp/venus-display143/vendor_boot143-display.img` adds only that parameter
+to the previous migration-diagnostic payload at 0x48. The rest of the
+payload is byte-identical, including the nine kernel segments, ADT and
+three diagnostic plist payloads. Cmdline is 498 bytes (limit 608).
+The stored-gzip/newc roundtrip and vendor partition capacity checks pass;
+SHA-256 is
+`e827c1f9ac052aeafffc5ccc8a2dc34fb0836fd132d5da2a1fdba083693e4312`.
+The image was prepared before an interrupted turn and was still marked
+not flashed. On the user's explicit continuation, fastboot product venus,
+slot b and partition capacity were rechecked. Flashing vendor_boot_b,
+rebooting the bootloader, activating b and booting the known handoff shim
+all succeeded. Screen verification remains pending; no kernel rebuild,
+driver change or userdata reflash was made.
