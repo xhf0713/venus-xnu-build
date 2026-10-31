@@ -4,6 +4,30 @@
 > 工作目录：`/Users/xhf/Documents/ChatGPT/小米手机刷机IOS/venus-ios-port/`
 > 迁移环境：macOS 主机（无 Linux 机器），手机 = Xiaomi Mi 11 (venus, SM8350/Snapdragon 888)。
 
+## 最新实测覆盖说明（2026-10-30，0143）
+
+- **0142 换成 `buf_map_range` 后仍然 panic**。用户照片 UUID 与 CI 内核
+  `4755ADE1-742F-3C66-B6B3-2E141183F32F` 匹配；`memmove+0x58` 的 store 出错，
+  flags=`0xc3`、count/want=`0x20000`，在复制到 `0x10000` 时发生外部中止。
+  不回 fastboot 不能证明启动成功，可能只是停在 panic 屏；尚未验证 SpringBoard UI。
+- **发现 ADT 内存范围错误并修正**：实测 DT 的 `[0xc0000000,0x280000000)`
+  内有 `removed_region`、splash 和 dfps 保留区。`tools/mkadt.py --venus`
+  现在只暴露 `[0x100000000,0x27ff00000)`；PRAM 仍在 `0x27ff00000`。
+  新范围已对照 23 项固定保留记录及动态池低于 4 GiB 的分配限制验证。
+  是否消除当前 panic 仍待设备屏幕确认。
+- **0143 是诊断补丁**：遇到同类外部中止时，原始 panic string 增加
+  `VENUS143 va=... pa=...` 和 `PA prev=... x0=... x1=...`，无需重启后读 PRAM。
+  多次 PRAM readback 全零，旧 0138 流程不再作为可靠证据通道。
+- CI run **41159917002**（`f72d542`）build 绿；已验证的 runner 是
+  **macOS-15 / Xcode 16.0**，workflow 默认也已改为 macOS-15。
+  本机仍不编译 XNU、不安装 Xcode。validate 红仍是既有 advisory。
+- 最新镜像 `/tmp/venus-evidence143-high/vendor_boot143-high.img`，SHA-256
+  `8966805fe6de0af57fcc794a72761ed218880bd251f064824e2d32b5429f2dd8`；
+  kernel UUID `0C41F86D-7A44-3622-9DE1-855A7BFEC53A`。
+  已刷 `vendor_boot_b`、激活 b、启动原 handoff shim，等待屏幕实测反馈。
+  `/tmp/venus-ci-out5/vendor_boot-ci5.img` 当前同此版本；0142 旧证据留在
+  `/tmp/venus-evidence142/`。以下 0138 路径和结论保留为历史，以本节为准。
+
 ---
 
 ## 0. 一句话现状

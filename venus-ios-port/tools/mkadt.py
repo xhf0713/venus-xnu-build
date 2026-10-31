@@ -69,10 +69,14 @@ VTIMER_INTID = 27
 QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE = 0x08000000, 0x080a0000, 62500000
 QEMU_VTIMER_INTID = 27
 
-# Mi 11 `venus` Recovery DTB (SM8350/lahaina). The upper DDR bank is the
-# kernel-managed range; fixed Qualcomm carve-outs are in the low bank.
-VENUS_PHYS_BASE = 0xc0000000
-VENUS_MEM_SIZE = 0x1c0000000
+# Mi 11 live Recovery DTB (SM8350/lahaina, captured 2026-10-29): the second
+# memory range is [0xc0000000, 0x280000000), but it is NOT all allocatable.
+# It contains removed_region [0xd8800000, 0xe2800000), splash framebuffer
+# [0xe2a00000, 0xe4d00000), and dfps data [0xec900000, 0xeca00000).
+# XNU's contiguous dram range must exclude these firmware reservations.
+# Use only the portion above 4 GiB; /pram stays at the same upper endpoint.
+VENUS_PHYS_BASE = 0x100000000
+VENUS_MEM_SIZE = 0x180000000
 VENUS_GICD, VENUS_GICD_SIZE = 0x17a00000, 0x10000
 VENUS_GICR, VENUS_GICR_SIZE = 0x17a60000, 0x100000
 VENUS_FB, VENUS_FB_SIZE = 0xe2a00000, 0x2300000

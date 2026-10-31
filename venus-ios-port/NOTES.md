@@ -810,3 +810,38 @@ occurs at the 64 KiB boundary within a 128 KiB copy. This does not establish
 which physical page or mapping attribute caused the external abort.
 Next: expose the faulting physical translation in the panic string itself;
 PRAM readback after manual reset has repeatedly returned all zeroes.
+
+## Confirmed DRAM reservation overlap; 0143 diagnostic + upper-memory test (2026-10-30)
+
+The captured Venus Recovery DTB reports memory banks
+`[0x80000000,0xb9700000)` and `[0xc0000000,0x280000000)`. The second bank
+contains firmware reservations: removed_region `[0xd8800000,0xe2800000)`,
+splash `[0xe2a00000,0xe4d00000)`, and dfps `[0xec900000,0xeca00000)`.
+The previous contiguous XNU range incorrectly included them. The earlier
+1 GiB experiment starting at `0xc0000000` also included these reservations,
+so it did not rule out this defect. Dynamic reservation alloc-ranges in the
+captured device-tree filesystem are all below 4 GiB.
+
+`tools/mkadt.py` now starts Venus managed RAM at `0x100000000` and ends it
+at `0x27ff00000` (6 GiB minus the existing 1 MiB PRAM reservation). Validation
+against the raw captured DTB confirms containment in DDR and no overlap with
+any of its 23 fixed reservation records. The serialized ADT and payload
+header agree; all nine payload segments and the cmdline at `0x48` are valid.
+The extracted vendor ramdisk payload matches the validated payload exactly.
+
+Patch 0143 adds physical translations to the original panic string for
+synchronous external aborts on SWEET: `VENUS143 va/pa` and `PA prev/x0/x1`.
+It uses the nofault translation helper without accessing the failed memory.
+A returned zero means translation was unresolved, not proof of physical PA 0.
+The copy path is otherwise unchanged from 0142. CI run `41159917002` build
+succeeded on macOS-15; kernel UUID `0C41F86D-7A44-3622-9DE1-855A7BFEC53A`.
+The kernel-only ZIP Range download passed the archive entry CRC check.
+
+The combined high-memory/0143 vendor_boot image SHA-256 is
+`8966805fe6de0af57fcc794a72761ed218880bd251f064824e2d32b5429f2dd8`.
+After the user manually returned the device to fastboot, product/slot were
+checked and this image was flashed to `vendor_boot_b`; activating b and
+booting the existing handoff shim both returned OKAY. Artifacts and receipt
+are in `/tmp/venus-evidence143-high/`. Screen confirmation is pending: the
+memory-layout defect is established, but its causal role in this specific
+panic and successful UI startup remain unverified.
