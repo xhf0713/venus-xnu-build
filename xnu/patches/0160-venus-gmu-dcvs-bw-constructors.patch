@@ -1,0 +1,537 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -117,6 +117,7 @@
+ bsd/dev/venus_gpu/venus_gpu_fw.c	standard
+ bsd/dev/venus_gpu/venus_hfi_v2.c	standard
+ bsd/dev/venus_gpu/venus_sha256.c	standard
++bsd/dev/venus_gpu_votes/venus_gmu_votes.c	standard
+ bsd/dev/venus_fts_events.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+--- /dev/null
++++ b/bsd/dev/venus_gpu_votes/venus_gmu_votes.c
+@@ -0,0 +1,372 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Source port: LineageOS android_kernel_xiaomi_sm8350
++ * 7ede20c8692e0e0fc044754429e33cfd1d75c40d, adreno_a6xx_rpmh.c,
++ * adreno_a6xx_hfi.{c,h}, adreno_a6xx_gmu.c and adreno-gpulist.h.
++ * Original algorithms: Copyright (c) 2017-2020, The Linux Foundation.
++ * Live DT and exact same-commit dependency pins are in SOURCE-PIN.json.
++ * Pure private-RAM construction only; no MMIO/SMC/RPMh/transport/boot hook. */
++#include "venus_gmu_votes.h"
++#include "venus_gmu_votes_profile.inc"
++
++enum { VGV_ARC_SLAVE = 3, VGV_BCM_SLAVE = 5 };
++enum {
++    VGV_PERF_GX = 3, VGV_PERF_CX = VGV_PERF_GX+VGV_MAX_GPU_LEVELS*3,
++    VGV_BW_CNOC_ADDRS = 6, VGV_BW_CNOC_DATA = VGV_BW_CNOC_ADDRS+VGV_CNOC_CMDS,
++    VGV_BW_DDR_ADDRS = VGV_BW_CNOC_DATA+VGV_CNOC_LEVELS*VGV_CNOC_CMDS,
++    VGV_BW_DDR_DATA = VGV_BW_DDR_ADDRS+VGV_MAX_BW_CMDS
++};
++_Static_assert(VGV_PACKET_WORDS <= VG2_HFI_MAX_WORDS, "P2 HFI word bound");
++_Static_assert(VGV_PERF_WORDS == VGV_PERF_CX+VGV_MAX_GMU_LEVELS*2, "native perf layout");
++_Static_assert(VGV_BW_WORDS == VGV_BW_DDR_DATA+VGV_MAX_GPU_LEVELS*VGV_MAX_BW_CMDS, "native BW layout");
++_Static_assert(VGV_ACD_WORDS == 5+VGV_ACD_DATA_WORDS, "native ACD layout");
++static void vgv_zero(void *ptr, size_t count)
++{ uint8_t *p = ptr; for (size_t i = 0; i < count; ++i) p[i] = 0; }
++static uint16_t vgv_le16(const uint8_t *p)
++{ return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8)); }
++static uint32_t vgv_le32(const uint8_t *p)
++{ return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
++static enum vgv_result vgv_error(struct vgv_error *error, enum vgv_result code,
++    int32_t resource, uint32_t detail)
++{ if (error) *error = (struct vgv_error){code, resource, detail}; return code; }
++static enum vgv_result vgv_fail(struct vgv_plan *out, struct vgv_error *error,
++    enum vgv_result code, int32_t resource, uint32_t detail)
++{ if (out) vgv_zero(out, sizeof(*out)); return vgv_error(error, code, resource, detail); }
++const struct vgv_profile *venus_gmu_votes_native_profile(void)
++{ return &vgv_native_profile; }
++const char *venus_gmu_votes_result_name(enum vgv_result result)
++{
++    static const char *const names[] = {"ok", "argument", "missing", "source",
++        "unsupported", "range", "nonmonotonic", "duplicate", "overflow", "limit",
++        "format", "state"};
++    return (unsigned)result < sizeof(names)/sizeof(names[0]) ? names[result] : "unknown";
++}
++static enum vgv_result vgv_arc_table(const uint16_t *values, size_t count)
++{
++    if (!values) return VGV_ARGUMENT;
++    if (count < 2u || count > VGR_MAX_ARC_LEVELS) return VGV_LIMIT;
++    if (values[0] != 0u || !values[count-1u]) return VGV_FORMAT;
++    for (size_t i = 1; i < count; ++i)
++        if (values[i] < values[i-1u]) return VGV_ORDER;
++    return VGV_OK;
++}
++enum vgv_result venus_gmu_arc_vote(const uint16_t *primary, size_t np,
++    const uint16_t *secondary, size_t ns, uint16_t requested, uint32_t *vote,
++    bool *rounded, bool *clamped)
++{
++    enum vgv_result r;
++    size_t k = 0, j = 0;
++    if (vote) *vote = 0;
++    if (rounded) *rounded = false;
++    if (clamped) *clamped = false;
++    if (!vote || !rounded || !clamped) return VGV_ARGUMENT;
++    r = vgv_arc_table(primary, np);
++    if (r != VGV_OK) return r;
++    r = vgv_arc_table(secondary, ns);
++    if (r != VGV_OK) return r;
++    while (k < np && primary[k] < requested) ++k;
++    if (k == np) return VGV_RANGE;
++    /* Preserve the native last-secondary-index rule; do not invent a voltage. */
++    while (j + 1u < ns && secondary[j] < primary[k]) ++j;
++    *vote = ((uint32_t)primary[k] << 16) | ((uint32_t)j << 8) | (uint32_t)k;
++    *rounded = primary[k] != requested;
++    *clamped = secondary[j] < primary[k];
++    return VGV_OK;
++}
++enum vgv_result venus_gmu_bcm_ib_votes(const struct vgv_bcm *bcms, size_t count,
++    uint32_t ib, uint32_t *votes, uint32_t *wait)
++{
++    uint32_t mask = 0;
++    if (wait) *wait = 0;
++    if (!votes || !wait) return VGV_ARGUMENT;
++    /* At most eight output words, including failure clearing. */
++    if (!count || count > VGV_MAX_BW_CMDS) return VGV_LIMIT;
++    vgv_zero(votes, count*sizeof(*votes));
++    if (!bcms) return VGV_ARGUMENT;
++    for (size_t i = 0; i < count; ++i) {
++        const struct vgv_bcm *b = &bcms[i];
++        if (!b->rpmh_address || (b->rpmh_address & 3u) || ((b->rpmh_address >> 16) & 7u) != VGV_BCM_SLAVE)
++            return VGV_SOURCE;
++        for (size_t j = 0; j < i; ++j)
++            if (b->rpmh_address == bcms[j].rpmh_address) return VGV_DUPLICATE;
++        if (!b->fixed_acv && (!b->unit || !b->width || !b->buswidth)) return VGV_RANGE;
++    }
++    for (size_t i = 0; i < count; ++i) {
++        const struct vgv_bcm *b = &bcms[i];
++        bool commit = i + 1u == count || b->vcd != bcms[i+1u].vcd;
++        uint64_t y;
++        if (b->fixed_acv) {
++            y = ib ? 8u : 0u;
++        } else {
++            /* Native table construction always passes AB=0. Its static BCM
++             * descriptors leave channels=0. Do not execute undefined 0/0 or
++             * invent channels: this explicitly IB-only path sets X=0.
++             * Preserve the TWO integer divisions and their ordering. */
++            y = (uint64_t)ib * b->width;
++            y /= b->buswidth;
++            if (y > UINT64_MAX/1000u) {
++                vgv_zero(votes, count*sizeof(*votes)); return VGV_OVERFLOW;
++            }
++            y = y*1000u/b->unit;
++            if (ib && !y) y = 1u;
++            if (y > 0x3fffu) y = 0x3fffu;
++        }
++        if (commit) mask |= 1u << i;
++        votes[i] = (commit ? 1u << 30 : 0u) | (y ? 1u << 29 : 0u) | (uint32_t)y;
++    }
++    *wait = mask;
++    return VGV_OK;
++}
++enum vgv_result venus_gmu_votes_validate_profile(const struct vgv_profile *p,
++    struct vgv_error *error)
++{
++    const struct vgv_profile *n = &vgv_native_profile;
++    if (error) *error = (struct vgv_error){VGV_OK, -1, 0};
++    if (!p) return vgv_error(error, VGV_ARGUMENT, -1, 0);
++    if (!p->powerlevel_count || p->powerlevel_count >= VGV_MAX_GPU_LEVELS ||
++        p->powerlevel_count > VGV_ACD_DATA_WORDS || !p->ddr_count ||
++        p->ddr_count > VGV_MAX_GPU_LEVELS || p->cnoc_count != VGV_CNOC_LEVELS)
++        return vgv_error(error, VGV_LIMIT, -1, p->powerlevel_count);
++    if (p->default_powerlevel >= p->powerlevel_count || p->ddr_KBps[0] || p->cnoc_KBps[0])
++        return vgv_error(error, VGV_RANGE, -1, p->default_powerlevel);
++    for (uint32_t i = 1; i < p->ddr_count; ++i)
++        if (p->ddr_KBps[i] <= p->ddr_KBps[i-1u]) return vgv_error(error, VGV_ORDER, -1, i);
++    if (!p->cnoc_KBps[1]) return vgv_error(error, VGV_ORDER, -1, 0);
++    for (uint32_t i = 0; i < p->powerlevel_count; ++i) {
++        const struct vgv_powerlevel *v = &p->powerlevels[i];
++        if (!v->frequency_hz || v->frequency_hz%1000u || v->raw_arc_level > UINT16_MAX ||
++            !v->raw_arc_level || !v->acd_control || !v->ddr_bus_min ||
++            v->ddr_bus_min > v->ddr_bus_index || v->ddr_bus_index > v->ddr_bus_max ||
++            v->ddr_bus_max >= p->ddr_count)
++            return vgv_error(error, VGV_RANGE, -1, i);
++        if (i && (v->frequency_hz >= p->powerlevels[i-1u].frequency_hz ||
++            v->raw_arc_level > p->powerlevels[i-1u].raw_arc_level ||
++            v->ddr_bus_index > p->powerlevels[i-1u].ddr_bus_index))
++            return vgv_error(error, VGV_ORDER, -1, i);
++    }
++    /* This narrow port supports precisely the observed chip/bin/DDR tuple,
++     * not a general profile-selection or thermal/governor implementation. */
++    if (p->chipid != n->chipid || p->speedbin != n->speedbin || p->ddr_type != n->ddr_type ||
++        p->gmu_profile_major != n->gmu_profile_major || p->gmu_profile_minor != n->gmu_profile_minor ||
++        p->gmu_frequency_hz != n->gmu_frequency_hz || p->gmu_raw_arc_level != n->gmu_raw_arc_level ||
++        p->powerlevel_count != n->powerlevel_count || p->default_powerlevel != n->default_powerlevel ||
++        p->ddr_count != n->ddr_count || p->cnoc_count != n->cnoc_count)
++        return vgv_error(error, VGV_UNSUPPORTED, -1, 0);
++    for (uint32_t i = 0; i < VGV_MAX_GPU_LEVELS-1u; ++i) {
++        const struct vgv_powerlevel *a = &p->powerlevels[i], *b = &n->powerlevels[i];
++        if (a->frequency_hz != b->frequency_hz || a->raw_arc_level != b->raw_arc_level ||
++            a->ddr_bus_index != b->ddr_bus_index || a->ddr_bus_min != b->ddr_bus_min ||
++            a->ddr_bus_max != b->ddr_bus_max || a->acd_control != b->acd_control)
++            return vgv_error(error, VGV_UNSUPPORTED, -1, i);
++    }
++    for (uint32_t i = 0; i < VGV_MAX_GPU_LEVELS; ++i)
++        if (p->ddr_KBps[i] != n->ddr_KBps[i]) return vgv_error(error, VGV_UNSUPPORTED, -1, i);
++    for (uint32_t i = 0; i < VGV_CNOC_LEVELS; ++i)
++        if (p->cnoc_KBps[i] != n->cnoc_KBps[i]) return vgv_error(error, VGV_UNSUPPORTED, -1, i);
++    return VGV_OK;
++}
++static enum vgv_result vgv_validate_resource(const struct vgr_resource *r,
++    unsigned index, const struct vgv_aux_format *format)
++{
++    unsigned slave = index < 4u ? VGV_ARC_SLAVE : VGV_BCM_SLAVE;
++    if (r->state == VGR_MISSING || !r->matches) return VGV_MISSING;
++    if (r->state == VGR_BAD_AUX) return VGV_FORMAT;
++    if (r->state != VGR_OBSERVED) return VGV_SOURCE;
++    if (r->matches != 1u) return VGV_DUPLICATE;
++    if (r->slave_id != slave || !r->rpmh_address || (r->rpmh_address & 3u) ||
++        ((r->rpmh_address >> 16) & 7u) != slave)
++        return VGV_SOURCE;
++    if (r->aux_bytes > VGR_MAX_AUX_BYTES) return VGV_LIMIT;
++    if (format && r->aux_version != (index < 4u ? format->arc_version : format->bcm_version))
++        return VGV_SOURCE;
++    if (index < 3u) {
++        enum vgv_result code;
++        unsigned count = 0;
++        bool positive = false, padding = false;
++        if (!r->aux_bytes || (r->aux_bytes & 1u)) return VGV_FORMAT;
++        code = vgv_arc_table(r->levels, r->level_count);
++        if (code != VGV_OK) return code;
++        for (unsigned j = 0; j < r->aux_bytes/2u; ++j) {
++            uint16_t value = vgv_le16(r->aux+2u*j);
++            if (padding) { if (value) return VGV_FORMAT; continue; }
++            if (positive && !value) { padding = true; continue; }
++            if (count >= r->level_count || r->levels[count] != value) return VGV_FORMAT;
++            ++count; positive |= value != 0;
++        }
++        if (!positive || count != r->level_count) return VGV_FORMAT;
++    } else if (index >= 4u) {
++        if (r->aux_bytes < 8u) return VGV_FORMAT;
++        if (r->bcm_unit != vgv_le32(r->aux) || r->bcm_width != vgv_le16(r->aux+4u) ||
++            r->bcm_vcd != r->aux[6] || r->bcm_reserved != r->aux[7]) return VGV_FORMAT;
++        if (index != 6u && (!r->bcm_unit || !r->bcm_width)) return VGV_RANGE;
++    }
++    return VGV_OK;
++}
++static uint32_t vgv_header(uint32_t id, uint32_t words)
++{ return id | (words << 8); } /* HFI2 command type0, template sequence0 */
++static void vgv_packet_init(struct vgv_plan *plan, unsigned index, uint32_t id, uint32_t words)
++{ plan->packets[index].word_count = words; plan->packets[index].words[0] = vgv_header(id, words); }
++enum vgv_result venus_gmu_votes_build(const struct vgv_input *in, struct vgv_plan *out,
++    struct vgv_error *error)
++{
++    enum vgv_result r;
++    const struct vgr_report *o;
++    const struct vgv_profile *p;
++    uint32_t *words;
++    struct vgv_bcm bcms[3];
++    const uint32_t buswidths[4] = {16u, 4u, 0u, 4u};
++    const struct vgr_resource *b;
++    if (error) *error = (struct vgv_error){VGV_OK, -1, 0};
++    if (!out) return vgv_fail(NULL, error, VGV_ARGUMENT, -1, 0);
++    vgv_zero(out, sizeof(*out));
++    if (!in || !in->observed || !in->profile) return vgv_fail(out, error, VGV_ARGUMENT, -1, 0);
++    if (in->hfi_major != 2u) return vgv_fail(out, error, VGV_UNSUPPORTED, -1, in->hfi_major);
++    r = venus_gmu_votes_validate_profile(in->profile, error);
++    if (r != VGV_OK) return r;
++    o = in->observed;
++    p = in->profile;
++    if (o->version != 1u || o->magic != 0x0c0330dbu || o->reserved ||
++        !o->slave_headers || o->slave_headers > 8u || o->entries_seen < VGR_RESOURCE_COUNT ||
++        o->entries_seen > VGR_MAX_ENTRIES)
++        return vgv_fail(out, error, VGV_SOURCE, -1, 0);
++    for (unsigned i = 0; i < VGR_RESOURCE_COUNT; ++i) {
++        r = vgv_validate_resource(&o->resources[i], i, in->expected_aux_format);
++        if (r != VGV_OK) return vgv_fail(out, error, r, (int32_t)i, 0);
++        for (unsigned j = 0; j < i; ++j)
++            if (o->resources[i].rpmh_address == o->resources[j].rpmh_address)
++                return vgv_fail(out, error, VGV_DUPLICATE, (int32_t)i, j);
++        out->observed_aux_versions[i] = o->resources[i].aux_version;
++        if (i < 4u) out->arc_rpmh_addresses[i] = o->resources[i].rpmh_address;
++    }
++    out->gpu_level_count = p->powerlevel_count+1u;
++    out->gmu_level_count = 2u; out->ddr_level_count = p->ddr_count;
++    /* Retain the native extra level-count constraint, even when multiple
++     * frequency points might otherwise map to the same ARC voltage index. */
++    if (out->gpu_level_count > o->resources[0].level_count)
++        return vgv_fail(out, error, VGV_RANGE, 0, out->gpu_level_count);
++    for (unsigned i = 0; i < out->gpu_level_count; ++i) {
++        uint16_t level = i ? (uint16_t)p->powerlevels[p->powerlevel_count-i].raw_arc_level : 0u;
++        bool rounded, clamped;
++        r = venus_gmu_arc_vote(o->resources[0].levels, o->resources[0].level_count,
++            o->resources[2].levels, o->resources[2].level_count, level,
++            &out->gx[i].vote, &rounded, &clamped);
++        if (r != VGV_OK) return vgv_fail(out, error, r, 0, i);
++        out->gx[i].acd = UINT32_MAX;
++        out->gx[i].frequency_khz = i ? p->powerlevels[p->powerlevel_count-i].frequency_hz/1000u : 0u;
++        if (rounded) out->primary_rounded_mask |= 1u << i;
++        if (clamped) out->secondary_clamped_mask |= 1u << i;
++    }
++    for (unsigned i = 0; i < out->gmu_level_count; ++i) {
++        bool rounded, clamped;
++        r = venus_gmu_arc_vote(o->resources[1].levels, o->resources[1].level_count,
++            o->resources[2].levels, o->resources[2].level_count,
++            i ? (uint16_t)p->gmu_raw_arc_level : 0u, &out->cx[i].vote, &rounded, &clamped);
++        if (r != VGV_OK) return vgv_fail(out, error, r, 1, i);
++        out->cx[i].frequency_khz = i ? p->gmu_frequency_hz/1000u : 0u;
++        if (rounded) out->primary_rounded_mask |= 1u << (16u+i);
++        if (clamped) out->secondary_clamped_mask |= 1u << (16u+i);
++    }
++    vgv_packet_init(out, VGV_PERFORMANCE_TABLE, 4u, VGV_PERF_WORDS);
++    words = out->packets[VGV_PERFORMANCE_TABLE].words;
++    words[1] = out->gpu_level_count; words[2] = out->gmu_level_count;
++    for (unsigned i = 0; i < out->gpu_level_count; ++i) {
++        words[VGV_PERF_GX+3u*i] = out->gx[i].vote; words[VGV_PERF_GX+1u+3u*i] = out->gx[i].acd;
++        words[VGV_PERF_GX+2u+3u*i] = out->gx[i].frequency_khz;
++    }
++    for (unsigned i = 0; i < out->gmu_level_count; ++i) {
++        words[VGV_PERF_CX+2u*i] = out->cx[i].vote; words[VGV_PERF_CX+1u+2u*i] = out->cx[i].frequency_khz;
++    }
++    for (unsigned i = 0; i < 3u; ++i) {
++        const struct vgr_resource *resource = &o->resources[4u+i];
++        bcms[i] = (struct vgv_bcm){resource->rpmh_address, resource->bcm_unit, resource->bcm_width,
++            resource->bcm_vcd, buswidths[i], i == 2u};
++    }
++    vgv_packet_init(out, VGV_BANDWIDTH_TABLE, 3u, VGV_BW_WORDS);
++    words = out->packets[VGV_BANDWIDTH_TABLE].words;
++    words[1] = p->ddr_count; words[2] = 1u; words[3] = 3u;
++    words[VGV_BW_CNOC_ADDRS] = o->resources[7].rpmh_address;
++    for (unsigned i = 0; i < 3u; ++i) words[VGV_BW_DDR_ADDRS+i] = bcms[i].rpmh_address;
++    for (unsigned i = 0; i < p->ddr_count; ++i) {
++        uint32_t wait;
++        r = venus_gmu_bcm_ib_votes(bcms, 3u, p->ddr_KBps[i], words+VGV_BW_DDR_DATA+VGV_MAX_BW_CMDS*i, &wait);
++        if (r != VGV_OK) return vgv_fail(out, error, r, 4, i);
++        words[5] = wait;
++    }
++    b = &o->resources[7];
++    bcms[0] = (struct vgv_bcm){b->rpmh_address, b->bcm_unit, b->bcm_width,
++        b->bcm_vcd, buswidths[3], false};
++    for (unsigned i = 0; i < p->cnoc_count; ++i) {
++        uint32_t wait;
++        r = venus_gmu_bcm_ib_votes(bcms, 1u, p->cnoc_KBps[i], words+VGV_BW_CNOC_DATA+VGV_CNOC_CMDS*i, &wait);
++        if (r != VGV_OK) return vgv_fail(out, error, r, 7, i);
++        words[4] = wait;
++    }
++    /* A660v2 ACD-capable path, conditional on an eventual AOP mailbox adapter.
++     * Ten entries at stride1 fit data[6*2]. Duplicated ACD values stay duplicated. */
++    vgv_packet_init(out, VGV_ACD_TABLE, 7u, VGV_ACD_WORDS);
++    words = out->packets[VGV_ACD_TABLE].words;
++    words[1] = 1u; words[3] = 1u; words[4] = p->powerlevel_count;
++    for (unsigned i = 0; i < p->powerlevel_count; ++i) {
++        words[2] |= 1u << (i+1u);
++        words[5u+i] = p->powerlevels[p->powerlevel_count-i-1u].acd_control;
++    }
++    vgv_packet_init(out, VGV_ACD_FEATURE, 11u, 4u);
++    words = out->packets[VGV_ACD_FEATURE].words; words[1] = 12u; words[2] = 1u;
++    vgv_packet_init(out, VGV_CORE_FW_START, 14u, 2u); /* handle0 */
++    out->default_native_powerlevel = p->default_powerlevel;
++    out->default_gmu_index = out->gpu_level_count-p->default_powerlevel-1u;
++    out->default_ddr_index = p->powerlevels[p->default_powerlevel].ddr_bus_index;
++    /* No thermal adjustment or bus_mod is invented. This is the pinned cold
++     * default only, before any external policy changes the native defaults. */
++    vgv_packet_init(out, VGV_DEFAULT_FREQUENCY, 30u, 4u);
++    words = out->packets[VGV_DEFAULT_FREQUENCY].words;
++    words[1] = 1u; words[2] = out->default_gmu_index; words[3] = VGV_INVALID_DCVS_INDEX;
++    vgv_packet_init(out, VGV_DEFAULT_BANDWIDTH, 30u, 4u);
++    words = out->packets[VGV_DEFAULT_BANDWIDTH].words;
++    words[1] = 1u; words[2] = VGV_INVALID_DCVS_INDEX; words[3] = out->default_ddr_index;
++    out->packet_count = VGV_PACKET_COUNT;
++    return VGV_OK;
++}
++static bool vgv_shape(uint32_t id, size_t count)
++{
++    return (id == 4u && count == VGV_PERF_WORDS) || (id == 3u && count == VGV_BW_WORDS) ||
++        (id == 7u && count == VGV_ACD_WORDS) || ((id == 11u || id == 30u) && count == 4u) ||
++        (id == 14u && count == 2u);
++}
++enum vgv_result venus_gmu_votes_packet(const struct vgv_plan *plan, unsigned index,
++    struct vg2_hfi_sequence *sequence, uint32_t packet[VGV_PACKET_WORDS],
++    size_t *count, uint32_t *header)
++{
++    static const uint32_t ids[VGV_PACKET_COUNT] = {4u, 3u, 7u, 11u, 14u, 30u, 30u};
++    const struct vgv_packet_template *t;
++    if (packet) vgv_zero(packet, VGV_PACKET_WORDS*sizeof(*packet));
++    if (count) *count = 0;
++    if (header) *header = 0;
++    if (!plan || !sequence || !packet || !count || !header) return VGV_ARGUMENT;
++    if (plan->packet_count != VGV_PACKET_COUNT || index >= VGV_PACKET_COUNT) return VGV_STATE;
++    t = &plan->packets[index];
++    if (!vgv_shape(ids[index], t->word_count) || t->words[0] != vgv_header(ids[index], t->word_count))
++        return VGV_FORMAT;
++    if (!sequence->next || sequence->next > 4095u) return VGV_LIMIT;
++    for (uint32_t i = 0; i < t->word_count; ++i) packet[i] = t->words[i];
++    packet[0] |= sequence->next << 20;
++    ++sequence->next;
++    *header = packet[0]; *count = t->word_count;
++    return VGV_OK;
++}
++enum vgv_result venus_gmu_votes_packet_bytes(const uint32_t *packet, size_t words,
++    uint8_t *bytes, size_t capacity, size_t *written)
++{
++    uint32_t h;
++    if (written) *written = 0;
++    if (bytes) vgv_zero(bytes, capacity < VGV_PACKET_WORDS*4u ? capacity : VGV_PACKET_WORDS*4u);
++    if (!packet || !bytes || !written) return VGV_ARGUMENT;
++    if (!words || words > VGV_PACKET_WORDS) return VGV_LIMIT;
++    h = packet[0];
++    if (!vgv_shape(h & 255u, words) || ((h >> 8) & 255u) != words ||
++        ((h >> 16) & 15u) || !(h >> 20)) return VGV_FORMAT;
++    if (capacity < words*4u) return VGV_RANGE;
++    for (size_t i = 0; i < words; ++i)
++        for (unsigned b = 0; b < 4u; ++b) bytes[i*4u+b] = (uint8_t)(packet[i] >> (8u*b));
++    *written = words*4u;
++    return VGV_OK;
++}
+--- /dev/null
++++ b/bsd/dev/venus_gpu_votes/venus_gmu_votes.h
+@@ -0,0 +1,124 @@
++#ifndef VENUS_GMU_VOTES_H
++#define VENUS_GMU_VOTES_H
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <dev/venus_gpu_resources.h>
++#include <dev/venus_gpu/venus_hfi_v2.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Pure, bounded A660v2 first-GMU-start parameters. No hardware/boot hook.
++ * Units: ARC numbers are native RPMh levels (NOT mV); resource addresses are
++ * RPMh protocol addresses (NOT CPU PA/IOVA); Hz, kHz and KBps are distinct.
++ * Caller owns immutable input and private, nonaliasing output RAM throughout.
++ * Success constructs data only; it grants no power/clock/SMMU/RAM ownership. */
++#define VGV_MAX_GPU_LEVELS 16u
++#define VGV_MAX_GMU_LEVELS 4u
++#define VGV_MAX_BW_CMDS 8u
++#define VGV_CNOC_CMDS 6u
++#define VGV_CNOC_LEVELS 2u
++#define VGV_ACD_DATA_WORDS 12u
++#define VGV_PACKET_WORDS 160u
++#define VGV_PACKET_COUNT 7u
++#define VGV_INVALID_DCVS_INDEX 255u
++#define VGV_PERF_WORDS 59u
++#define VGV_BW_WORDS 160u
++#define VGV_ACD_WORDS 17u
++
++enum vgv_result {
++    VGV_OK, VGV_ARGUMENT, VGV_MISSING, VGV_SOURCE, VGV_UNSUPPORTED,
++    VGV_RANGE, VGV_ORDER, VGV_DUPLICATE, VGV_OVERFLOW, VGV_LIMIT,
++    VGV_FORMAT, VGV_STATE
++};
++struct vgv_error { enum vgv_result code; int32_t resource; uint32_t detail; };
++struct vgv_powerlevel {
++    uint32_t frequency_hz, raw_arc_level;
++    uint32_t ddr_bus_index, ddr_bus_min, ddr_bus_max, acd_control;
++};
++struct vgv_profile {
++    uint32_t chipid, speedbin, ddr_type, gmu_profile_major, gmu_profile_minor;
++    uint32_t gmu_frequency_hz, gmu_raw_arc_level;
++    uint32_t powerlevel_count, default_powerlevel, ddr_count, cnoc_count;
++    struct vgv_powerlevel powerlevels[VGV_MAX_GPU_LEVELS - 1u];
++    uint32_t ddr_KBps[VGV_MAX_GPU_LEVELS], cnoc_KBps[VGV_CNOC_LEVELS];
++};
++/* Optional observation-consistency check, not a made-up ABI version whitelist.
++ * Native rpmh.c does not branch on aux_version: the layout comes from pinned
++ * native structs. Raw versions are always retained in the constructed plan. */
++struct vgv_aux_format {
++    uint16_t arc_version, bcm_version;
++};
++struct vgv_input {
++    const struct vgr_report *observed;
++    const struct vgv_profile *profile;
++    const struct vgv_aux_format *expected_aux_format; /* optional, NULL allowed */
++    uint32_t hfi_major; /* exactly 2; independent of the GMU core FW major */
++};
++struct vgv_opp { uint32_t vote, frequency_khz; };
++struct vgv_gx_opp { uint32_t vote, acd, frequency_khz; };
++enum vgv_packet_id {
++    VGV_PERFORMANCE_TABLE, VGV_BANDWIDTH_TABLE, VGV_ACD_TABLE,
++    VGV_ACD_FEATURE, VGV_CORE_FW_START, VGV_DEFAULT_FREQUENCY,
++    VGV_DEFAULT_BANDWIDTH
++};
++struct vgv_packet_template {
++    uint32_t word_count;
++    uint32_t words[VGV_PACKET_WORDS]; /* host u32 values; sequence == 0 */
++};
++/* No execution entrypoint is provided. An eventual adapter must establish all
++ * ownership requirements of P2 API v2 plus AOP ACD mailbox support, apply the
++ * native interconnect AB vote independently, and ACK each packet in order.
++ * This scope is the first cold GMU start: no prior GPU/ZAP success, no BCL/LM,
++ * no warm restart, no thermal/performance governor and no 3D START message. */
++struct vgv_plan {
++    uint32_t packet_count, gpu_level_count, gmu_level_count, ddr_level_count;
++    uint32_t arc_rpmh_addresses[4]; /* gfx, cx, mx, xo; never physical addresses */
++    uint16_t observed_aux_versions[VGR_RESOURCE_COUNT];
++    uint32_t primary_rounded_mask, secondary_clamped_mask;
++    struct vgv_gx_opp gx[VGV_MAX_GPU_LEVELS];
++    struct vgv_opp cx[VGV_MAX_GMU_LEVELS];
++    uint32_t default_native_powerlevel, default_gmu_index, default_ddr_index;
++    struct vgv_packet_template packets[VGV_PACKET_COUNT];
++};
++struct vgv_bcm {
++    uint32_t rpmh_address, unit;
++    uint16_t width;
++    uint8_t vcd;
++    uint32_t buswidth;
++    bool fixed_acv;
++};
++
++const struct vgv_profile *venus_gmu_votes_native_profile(void);
++enum vgv_result venus_gmu_votes_validate_profile(const struct vgv_profile *profile,
++    struct vgv_error *error);
++/* Exact source lookup, including secondary max-index clamping. The clamp is
++ * reported separately; a primary rail below a required level always fails. */
++enum vgv_result venus_gmu_arc_vote(const uint16_t *primary, size_t primary_count,
++    const uint16_t *secondary, size_t secondary_count, uint16_t requested_level,
++    uint32_t *vote, bool *rounded, bool *secondary_clamped);
++/* Native startup table path only: AB == 0, X == 0. No invented channels count.
++ * BCM IB units are KBps. Exact source integer rounding/minimum/clamping. */
++enum vgv_result venus_gmu_bcm_ib_votes(const struct vgv_bcm *bcms, size_t count,
++    uint32_t ib_KBps, uint32_t *votes, uint32_t *wait_bitmask);
++enum vgv_result venus_gmu_votes_build(const struct vgv_input *input,
++    struct vgv_plan *plan, struct vgv_error *error);
++
++/* Templates cannot be enqueued directly: they have sequence zero. Consume a
++ * fresh number from the SAME queue/session sequence used by P2's FW probe.
++ * One caller-held execution scope serializes this pure helper with all queue
++ * traffic; no locking/transport/ACK/session ownership is created here.
++ * Failure leaves sequence unchanged, clears packet and request_header.
++ * After success the sequence is consumed even if a later enqueue fails. Never
++ * regenerate/reuse that sequence on an unknown transport result. */
++enum vgv_result venus_gmu_votes_packet(const struct vgv_plan *plan, unsigned index,
++    struct vg2_hfi_sequence *sequence, uint32_t packet[VGV_PACKET_WORDS],
++    size_t *word_count, uint32_t *request_header);
++enum vgv_result venus_gmu_votes_packet_bytes(const uint32_t *packet, size_t words,
++    uint8_t *bytes, size_t capacity, size_t *written);
++const char *venus_gmu_votes_result_name(enum vgv_result result);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu_votes/venus_gmu_votes_profile.inc
+@@ -0,0 +1,22 @@
++/* Generated from current live DT, see DT-profile.json and SOURCE-PIN.json. */
++static const struct vgv_profile vgv_native_profile = {
++    .chipid = 0x06060001u, .speedbin = 0u, .ddr_type = 8u,
++    .gmu_profile_major = 2u, .gmu_profile_minor = 0u,
++    .gmu_frequency_hz = 200000000u, .gmu_raw_arc_level = 48u,
++    .powerlevel_count = 10u, .default_powerlevel = 9u,
++    .ddr_count = 12u, .cnoc_count = 2u,
++    .powerlevels = {
++    { 840000000u, 416u, 11u, 11u, 11u, 2284478461u },
++    { 778000000u, 384u, 11u, 11u, 11u, 2821349373u },
++    { 738000000u, 320u, 11u, 11u, 11u, 2821349373u },
++    { 676000000u, 256u, 10u, 10u, 11u, 2284543997u },
++    { 608000000u, 224u, 7u, 7u, 11u, 2821414909u },
++    { 540000000u, 192u, 7u, 7u, 9u, 2821480445u },
++    { 491000000u, 144u, 7u, 5u, 7u, 2821480445u },
++    { 443000000u, 128u, 7u, 5u, 7u, 2821545981u },
++    { 379000000u, 80u, 6u, 5u, 7u, 2284740605u },
++    { 315000000u, 64u, 2u, 2u, 7u, 2284806141u },
++    },
++    .ddr_KBps = { 0u, 781250u, 1761718u, 2136718u, 2660156u, 3000000u, 3972656u, 6074218u, 6671875u, 8171875u, 10687500u, 12484375u },
++    .cnoc_KBps = { 0u, 100u },
++};
