@@ -1,0 +1,309 @@
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -3,9 +3,14 @@
+  * The architected timer and SGI1 already enter through pe_fiq/sleh_irq.
+  * CPU_OFF, suspend and the A76 cores still require separate platform work.
+  */
++#ifndef VENUS_CPU_STATS_HOST_TEST
+ #include <pexpert/arm64/board_config.h>
+-
+-#if defined(SWEET)
++#endif
++
++#if defined(SWEET) || defined(VENUS_CPU_STATS_HOST_TEST)
++#ifdef VENUS_CPU_STATS_HOST_TEST
++#include "venus_cpu_stats_test_shim.h"
++#else
+ #include <IOKit/IOCPU.h>
+ #include <IOKit/IOLib.h>
+ #include <libkern/c++/OSData.h>
+@@ -17,7 +22,274 @@
+ #include <kern/thread.h>
+ #include <mach/mach_time.h>
+ #include <pexpert/pexpert.h>
+-
++#endif
++
++/* Venus live DT: qcom,cpufreq-hw-epss, domain0 0x18591000/0x1000,
++ * cpu0/1 MPIDR 0/0x100, four-byte LUT rows, accumulative counters.
++ * MiCode venus qcom-cpufreq-hw.c supplies the read offsets; Lahaina
++ * RPMh divides the DT's 38.4 MHz XO by two. No clock/PMIC/IRQ write,
++ * frequency request, PMU operation, benchmark or old cpufreq init here.
++ * Ordinary MMIO reads can still fault on unverified XNU handoff state.
++ * Explicit venuscpustats=1 only: after the original three PPI snapshots,
++ * wait another60s, then observe at most300s/30 pairs in this same thread.
++ */
++extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++static const vm_offset_t VCS_DOMAIN_PA = 0x18591000u;
++static const vm_size_t VCS_DOMAIN_SIZE = 0x1000u;
++static const uint32_t VCS_DESIRED = 0x320u;
++static const uint32_t VCS_STATE = 0x020u;
++static const uint32_t VCS_LUT = 0x100u;
++static const uint32_t VCS_CYCLE0 = 0x3c8u;
++static const unsigned VCS_LUT_ROWS = 40u;
++static const unsigned VCS_MAX_PAIRS = 30u;
++static const uint64_t VCS_BUDGET_NS = 300000000000ull;
++static const uint64_t VCS_PAIR_MAX_NS = 250000000ull;
++
++struct vcs_snapshot {
++	uint64_t first, last;
++	uint32_t desired, state, cycles[2];
++	unsigned mask;
++	bool begun;
++};
++
++static void
++vcs_add_sat(uint64_t *value, uint64_t amount)
++{
++	*value = amount > UINT64_MAX - *value ? UINT64_MAX : *value + amount;
++}
++
++static bool
++vcs_ns(uint64_t first, uint64_t last, const mach_timebase_info_data_t &tb, uint64_t *ns)
++{
++	if (last < first || tb.numer == 0 || tb.denom == 0) {
++		return false;
++	}
++	uint64_t ticks = last - first;
++	uint64_t whole = ticks / tb.denom;
++	uint64_t part = ((ticks % tb.denom) * (uint64_t)tb.numer) / tb.denom;
++	if (whole > UINT64_MAX / tb.numer || whole * tb.numer > UINT64_MAX - part) {
++		return false;
++	}
++	*ns = whole * tb.numer + part;
++	return true;
++}
++
++static bool
++vcs_in_budget(uint64_t start, const mach_timebase_info_data_t &tb, uint64_t margin = 0)
++{
++	uint64_t elapsed;
++	return margin < VCS_BUDGET_NS && vcs_ns(start, mach_absolute_time(), tb, &elapsed) &&
++	    elapsed < VCS_BUDGET_NS - margin;
++}
++
++static bool
++vcs_read32(vm_offset_t base, uint32_t offset, unsigned cpus, uint32_t *value)
++{
++	bool allowed = offset == VCS_DESIRED || offset == VCS_STATE ||
++	    (offset >= VCS_LUT && offset < VCS_LUT + 4u * VCS_LUT_ROWS && (offset & 3u) == 0) ||
++	    offset == VCS_CYCLE0 || (cpus == 2u && offset == VCS_CYCLE0 + 4u);
++	if (!base || !value || (cpus != 1u && cpus != 2u) || !allowed) {
++		return false;
++	}
++#ifdef VENUS_CPU_STATS_HOST_TEST
++	*value = venus_cpu_test_read32(base, offset);
++#else
++	*value = *reinterpret_cast<volatile const uint32_t *>(base + offset);
++	__asm__ volatile("dmb oshld" ::: "memory");
++#endif
++	return true;
++}
++
++static bool
++vcs_snapshot_read(vm_offset_t base, unsigned cpus, uint64_t start,
++    const mach_timebase_info_data_t &tb, vcs_snapshot *sample)
++{
++	if (!sample || (cpus != 1u && cpus != 2u)) {
++		return false;
++	}
++	*sample = vcs_snapshot{};
++	static const uint32_t offsets[] = {VCS_DESIRED, VCS_STATE, VCS_CYCLE0, VCS_CYCLE0 + 4u};
++	uint32_t *values[] = {&sample->desired, &sample->state, &sample->cycles[0], &sample->cycles[1]};
++	sample->begun = true;
++	sample->first = mach_absolute_time();
++	for (unsigned i = 0; i < 2u + cpus; i++) {
++		if (!vcs_in_budget(start, tb) || !vcs_read32(base, offsets[i], cpus, values[i])) {
++			sample->last = mach_absolute_time();
++			return false;
++		}
++		sample->mask |= 1u << i;
++	}
++	sample->last = mach_absolute_time();
++	return true;
++}
++
++static void
++vcs_raw(char *out, size_t size, uint32_t value, bool valid)
++{
++	if (valid) {
++		snprintf(out, size, "%08x", value);
++	} else {
++		snprintf(out, size, "NA");
++	}
++}
++
++static void
++vcs_state_hint(char *out, size_t size, uint32_t value, bool valid)
++{
++	/* A domain status indicator only. Zero/all-ones are not zero/max Hz. */
++	if (valid && value != UINT32_MAX && (value & 0xffu) != 0) {
++		snprintf(out, size, "%u", (value & 0xffu) * 19200u);
++	} else {
++		snprintf(out, size, "NA");
++	}
++}
++
++static bool
++vcs_pair_log(uint64_t pair, unsigned cpus, const vcs_snapshot &before,
++    const vcs_snapshot &after, const mach_timebase_info_data_t &tb, bool *time_ok)
++{
++	if (!time_ok || (cpus != 1u && cpus != 2u)) {
++		return false;
++	}
++	char line[384], desired[2][9], state[2][9], hint[2][9], counter[2][30], times[2][35], dt[21];
++	uint64_t elapsed = 0;
++	unsigned expected = (1u << (2u + cpus)) - 1u;
++	bool ordered = before.begun && after.begun && before.first <= before.last &&
++	    before.last <= after.first && after.first <= after.last;
++	bool converted = ordered && vcs_ns(before.first, after.last, tb, &elapsed);
++	*time_ok = before.mask == expected && after.mask == expected && converted &&
++	    elapsed > 0 && elapsed <= VCS_PAIR_MAX_NS;
++	if (converted) {
++		snprintf(dt, sizeof(dt), "%llu", (unsigned long long)elapsed);
++	} else {
++		snprintf(dt, sizeof(dt), "NA");
++	}
++	for (unsigned i = 0; i < 2u; i++) {
++		const vcs_snapshot &s = i ? after : before;
++		if (s.begun) {
++			snprintf(times[i], sizeof(times[i]), "%llx/%llx", (unsigned long long)s.first, (unsigned long long)s.last);
++		} else {
++			snprintf(times[i], sizeof(times[i]), "NA");
++		}
++		vcs_raw(desired[i], sizeof(desired[i]), s.desired, (s.mask & 1u) != 0);
++		vcs_raw(state[i], sizeof(state[i]), s.state, (s.mask & 2u) != 0);
++		vcs_state_hint(hint[i], sizeof(hint[i]), s.state, (s.mask & 2u) != 0);
++		if (i >= cpus) {
++			snprintf(counter[i], sizeof(counter[i]), "NA");
++			continue;
++		}
++		char b[9], a[9], modular[9];
++		unsigned bit = 1u << (2u + i);
++		vcs_raw(b, sizeof(b), before.cycles[i], (before.mask & bit) != 0);
++		vcs_raw(a, sizeof(a), after.cycles[i], (after.mask & bit) != 0);
++		/* Modular subtraction is not a validated cycle count: resets,
++		 * multiple wraps and idle gating are not yet bounded on hardware. */
++		vcs_raw(modular, sizeof(modular), (uint32_t)(after.cycles[i] - before.cycles[i]), *time_ok);
++		snprintf(counter[i], sizeof(counter[i]), "%s/%s/%s", b, a, modular);
++	}
++	int count = snprintf(line, sizeof(line),
++	    "VENUS CPUSTAT: p=%llu b=%s a=%s dt_ns=%s d=%s/%s s=%s/%s state_khz=%s/%s c0=%s c1=%s time_ok=%u rate=unknown\n",
++	    (unsigned long long)pair, times[0], times[1], dt,
++	    desired[0], desired[1], state[0], state[1], hint[0], hint[1], counter[0], counter[1], (unsigned)*time_ok);
++	if (count < 0 || (size_t)count >= sizeof(line)) {
++		IOLog("VENUS CPUSTAT: pair log budget exceeded; stop\n");
++		return false;
++	}
++	IOLog("%s", line);
++	return true;
++}
++
++static void
++venus_cpu_stats(const ml_topology_info_t *topology)
++{
++	int enabled = 0, venus = 0;
++	PE_parse_boot_argn("venuscpustats", &enabled, sizeof(enabled));
++	PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	if (enabled != 1 || venus != 1) {
++		return;
++	}
++	if (!topology || (topology->num_cpus != 1u && topology->num_cpus != 2u) ||
++	    !topology->boot_cpu || topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0) {
++		IOLog("VENUS CPUSTAT: unsupported selected topology; no MMIO\n");
++		return;
++	}
++	for (unsigned i = 0; i < topology->num_cpus; i++) {
++		if (topology->cpus[i].cpu_id != i || topology->cpus[i].phys_id != i * 0x100u) {
++			IOLog("VENUS CPUSTAT: unexpected CPU/MPIDR; no MMIO\n");
++			return;
++		}
++	}
++	mach_timebase_info_data_t tb;
++	clock_timebase_info(&tb);
++	if (!tb.numer || !tb.denom) {
++		IOLog("VENUS CPUSTAT: invalid timebase; no MMIO\n");
++		return;
++	}
++	IOLog("VENUS CPUSTAT: opt-in after original PPI snapshots; additional delay_ms=60000\n");
++	IOSleep(60000);
++	uint64_t start = mach_absolute_time(), pairs = 0, invalid = 0;
++	IOLog("VENUS CPUSTAT: start=%llx tb=%u/%u selected=%u budget_s=300 pairs<=30 pair_sleep_ms=50 max_dt_ms=250\n",
++	    (unsigned long long)start, tb.numer, tb.denom, topology->num_cpus);
++	IOLog("VENUS CPUSTAT: before map/read domain0 PA=0x18591000 size=0x1000 first=0x18591100; allow32 desired+320 state+20 LUT+100[40] cycle+3c8%s\n",
++	    topology->num_cpus == 2u ? "/+3cc" : "");
++	vm_offset_t base = ml_io_map(VCS_DOMAIN_PA, VCS_DOMAIN_SIZE);
++	if (!base) {
++		IOLog("VENUS CPUSTAT: map failed; no MMIO\n");
++		return;
++	}
++	uint32_t lut[VCS_LUT_ROWS];
++	for (unsigned i = 0; i < VCS_LUT_ROWS; i++) {
++		if (!vcs_in_budget(start, tb) || !vcs_read32(base, VCS_LUT + 4u * i, topology->num_cpus, &lut[i])) {
++			IOLog("VENUS CPUSTAT: LUT incomplete row=%u; time/bounds stop\n", i);
++			return;
++		}
++	}
++	for (unsigned i = 0; i < VCS_LUT_ROWS; i += 8u) {
++		IOLog("VENUS CPUSTAT: LUT%02u PA=%#x %08x %08x %08x %08x %08x %08x %08x %08x\n",
++		    i, (unsigned)(VCS_DOMAIN_PA + VCS_LUT + 4u * i), lut[i], lut[i + 1u], lut[i + 2u], lut[i + 3u],
++		    lut[i + 4u], lut[i + 5u], lut[i + 6u], lut[i + 7u]);
++	}
++	IOLog("VENUS CPUSTAT: desired=LUT index not actual; LUT src0=unknown; state_khz=indicator; cN=before/after/mod32 only; wrap/reset/idle semantics unverified, effective_Hz=unknown\n");
++	const char *reason = "pair-limit";
++	for (unsigned attempt = 0; attempt < VCS_MAX_PAIRS; attempt++) {
++		if (!vcs_in_budget(start, tb, VCS_PAIR_MAX_NS)) {
++			reason = "time-budget-or-clock";
++			break;
++		}
++		vcs_snapshot before = {}, after = {};
++		bool first_ok = vcs_snapshot_read(base, topology->num_cpus, start, tb, &before);
++		bool after_ok = false, time_ok = false;
++		if (first_ok && vcs_in_budget(start, tb, VCS_PAIR_MAX_NS)) {
++			IOSleep(50);
++			after_ok = vcs_snapshot_read(base, topology->num_cpus, start, tb, &after);
++		}
++		vcs_add_sat(&pairs, 1u);
++		if (!vcs_pair_log(pairs, topology->num_cpus, before, after, tb, &time_ok)) {
++			reason = "log-budget";
++			break;
++		}
++		if (!time_ok) {
++			vcs_add_sat(&invalid, 1u);
++		}
++		if (!first_ok || !after_ok) {
++			reason = "incomplete-time-or-bounds";
++			break;
++		}
++		if (attempt + 1u < VCS_MAX_PAIRS) {
++			if (!vcs_in_budget(start, tb, 10000000000ull)) {
++				reason = "time-budget-or-clock";
++				break;
++			}
++			/* Relative sleep from this completed pair: never catch up. */
++			IOSleep(10000);
++		}
++	}
++	IOLog("VENUS CPUSTAT: done pairs=%llu invalid=%llu reason=%s at=%llx\n",
++	    (unsigned long long)pairs, (unsigned long long)invalid, reason, (unsigned long long)mach_absolute_time());
++}
++
++#ifndef VENUS_CPU_STATS_HOST_TEST
+ extern "C" void sweet_secondary_entry(void);
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
+ extern "C" uint64_t sweet_cpu_timer_count(unsigned int cpu);
+@@ -186,6 +458,7 @@
+ 			    pass, i, topology->cpus[i].phys_id, sweet_cpu_timer_count(i));
+ 		}
+ 	}
++	venus_cpu_stats(topology);
+ 	thread_terminate(current_thread());
+ }
+ 
+@@ -279,4 +552,5 @@
+ {
+ 	return cpuName;
+ }
++#endif /* !VENUS_CPU_STATS_HOST_TEST */
+ #endif /* SWEET */
