@@ -27,6 +27,15 @@
   和 0160 原生 HFI 性能/带宽消息构造器已通过 CI build，分别为 run
   `41319301023`、`41322779790`。两次整体 workflow 的 validate 仍有此前
   0137 解析问题，不能称全流程绿灯。没有新增 GPU 初始化入口或硬件加速验收。
+- **0161–0162 整体 CI 已全通过**：commit `0ede3a3b`、run `41326406670`，
+  build、所有补丁检查和 Linux validate 均成功。0161 加入实际内核编译；0162
+  升到 API v3，强制在固件上传后执行原生配置、IRQ 和精确 DDR ACK，再核读回
+  后解除 CM3 reset。主机测试及组合补丁回放通过，但没有初始化调用者或硬件
+  owner，GPU 仍关闭。0137 规范化为平衡上下文后，最终 UFS 源码字节未变，
+  此前的 Linux validate 失败已消除。资料 194 文件已校验备份。
+- 八核镜像已离线准备并由主控独立解包核验，复用精确 CI158 内核，参数为
+  `cpumask=0xff`、无 `cpus`、`venusxcall=0`。工具有 253 个定向检查；实际
+  部署门控仍为 false，缺 A78、X1 双读日志和用户交互验收，不得提前部署。
 - 实际 DT、bin0、provider 和 Recovery 捕获已共 224 文件逐项校验备份至
   `backup/native-performance-20261101/complete-capture-v2/`；A78 的 10 个部署
   回执也已备份。新快照不包含尚未取得的 A78 运行日志。

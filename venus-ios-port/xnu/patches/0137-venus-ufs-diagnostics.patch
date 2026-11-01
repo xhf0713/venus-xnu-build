@@ -1,8 +1,6 @@
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
-@@ -368,6 +368,17 @@
- 	if (buf_map(bp, &vaddr)) {
- 		error = EIO;
+@@ -433,6 +433,17 @@
  		goto done;
  	}
  
@@ -18,3 +16,5 @@
 +	}
 +
  	lck_mtx_lock(&sweet_ufs_lock);
+ 	for (uint32_t done = 0; done < count;) {
+ 		uint64_t pos = off + done;

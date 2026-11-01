@@ -1765,3 +1765,42 @@ is now backed up and independently rehashed:224 files/1113462 bytes. The
 GPU plan corrects its stale node-name address and cached-clock wording,
 records the raw-LP firmware boundary, and separates a future GMU handshake
 from the existing Apollo Mesa/CoreAnimation bridge's still-needed A660 port.
+
+
+### 0161/0162 native phases integrate and the full CI workflow passes
+
+CI commit0ede3a3b3512624981a91e4290ac04dc23d33eda/run41326406670 completed
+with both build and Linux validate success. The source-only161 seal3b44bf68
+is unchanged. Main integration adds only its standard BSD object registration;
+power C/H remain byte-identical to that seal. Integrated161 patch SHA
+f76e90baf021172dc9d52881d378f2ba3e421716d7eaa8873d1befb67e0dc0f4.
+Sealed162 patch stays aa765988337d38c643c356b11076083ed92d1cd1624eaceb0dc2f85dd19cea33.
+All12 final core files,2 power files and unchanged160 vote files match the
+independently replayed combination with zero fuzz/offset. There is no boot
+caller, real hardware lease, GPU execution or renderer acceptance.
+
+161 includes real source-ordered CX/local-clock/native-register/PDC-RSCC
+control logic, actual-operation callbacks and strict one-shot retention. Its
+final new ASan/UBSan and TSan suites each pass18083 checks. Independent review
+closed refusal/reentry and exact DDR request issues; the no-scope error path
+only latches atomic stop/effect evidence.162 API3 requires after-upload native
+configuration and exact AB0/IB1761718kBps ACK, then independently checks MMIO
+under the same held token before reset release. Its two targeted sanitizer
+runs each pass175190 assertions. All are host models, not hardware grants.
+The genuine rail/clock/SMMU/IRQ/platform backends are still being implemented.
+
+0137 originally had five context lines before its insertion and only one
+after. Main normalized it to standard three/three context. Old/new zero-fuzz
+replays through160 yield exactly the same27648-byte sweet_ufs.c SHA
+7e543ca1fb777635de594c1af17caa046d1051cf742a6c2e177d92ffef289b5d.
+Linux CI validate now passes, independently confirming the format-only repair.
+This does not change or reuse any frozen158 device artifact/action.
+
+All8 host preparation is complete, still gated off. Main independently unpacked
+the vendor header/gzip/CPIO/payload, nine kernel segments/entry, full original
+ADT/DTB/RAM and all573 command bytes. Onlymaskff selects8, no cpus token,
+XCALL0, GPUOBS1; all other profile controls match the reviewed baseline.
+Image SHA2da2b58a06efb4fea4e87c40b051f0a7b95a0b68be086ff5e33b8b9d614fc58e.
+The253 directed helper checks and42 frozen files are host evidence only.
+Real A78/X1 readback and generic owner/user UI acceptance files are absent;
+actual gate status is false. No all8 device action or acceptance was created.

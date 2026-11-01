@@ -1,0 +1,597 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -117,6 +117,7 @@
+ bsd/dev/venus_gpu/venus_gpu_fw.c	standard
+ bsd/dev/venus_gpu/venus_hfi_v2.c	standard
+ bsd/dev/venus_gpu/venus_sha256.c	standard
++bsd/dev/venus_gpu/venus_gmu_power.c	standard
+ bsd/dev/venus_gpu_votes/venus_gmu_votes.c	standard
+ bsd/dev/venus_fts_events.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_power.c
+@@ -0,0 +1,435 @@
++#include "venus_gmu_power.h"
++#include <dev/venus_gpu/venus_sha256.h>
++_Static_assert(__atomic_always_lock_free(4,0), "one-shot lifecycle requires32-bit atomics");
++enum { RMW=1, WRITE, CHECK, POLL, DELAY, SAVE_FORCE, RESTORE_FORCE, READ_HUB, KICK };
++#define GPU UINT64_C(0x03d00000)
++#define CC UINT64_C(0x03d90000)
++#define GCC UINT64_C(0x00100000)
++#define W(x) (GPU+(uint64_t)(x)*4u)
++static const uint8_t approved_fw[32]={0x6b,0xb9,0x36,0x0a,0x16,0x01,0x25,0x3a,0x86,0xee,0x3a,0xe1,0xb9,0xb9,0x16,0xf5,0xf1,0x83,0x2a,0x72,0xd5,0x5e,0x9b,0x85,0x73,0x56,0x7f,0x17,0x40,0xc9,0x4e,0x2b};
++static bool equal(const void *a,const void *b,size_t n)
++{const uint8_t *x=a,*y=b;for(size_t i=0;i<n;++i)if(x[i]!=y[i])return false;return true;}
++static bool nonzero(const void *a,size_t n)
++{const uint8_t *p=a;for(size_t i=0;i<n;++i)if(p[i])return true;return false;}
++static bool identity(const struct v161_identity *a,const struct v161_identity *b)
++{return a->p2_session==b->p2_session&&a->epoch==b->epoch&&a->run_nonce==b->run_nonce&&equal(a->boot_id,b->boot_id,16)&&equal(a->observation_digest,b->observation_digest,32);}
++void v161_acd_packet(struct v161_packet *p)
++{
++    static const char text[]="{class: gpu, res: acd, val: 1}";
++    if(!p)return;
++    for(size_t i=0;i<8;++i)p->words[i]=0;
++    uint8_t *b=(uint8_t *)p->words;
++    for(size_t i=0;i<sizeof(text);++i)b[i]=(uint8_t)text[i];
++    p->bytes=32;
++}
++static enum vg2_result request_stop(struct v161_session *s,enum vg2_result r)
++{uint32_t fresh=0;(void)__atomic_compare_exchange_n(&s->stop,&fresh,(uint32_t)r+1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
++ return (enum vg2_result)(__atomic_load_n(&s->stop,__ATOMIC_ACQUIRE)-1u);}
++static enum vg2_result stopped(const struct v161_session *s)
++{uint32_t code=__atomic_load_n(&s->stop,__ATOMIC_ACQUIRE);return code?(enum vg2_result)(code-1u):VG2_OK;}
++static enum vg2_result stop_without_scope(struct v161_session *s,enum vg2_result r,struct vg2_pre_reset_receipt *o)
++{r=request_stop(s,r);if(o)o->status=__atomic_load_n(&s->effects,__ATOMIC_ACQUIRE)?VG2_PRE_RESET_UNKNOWN:VG2_PRE_RESET_NO_EFFECT;return r;}
++static enum vg2_result failure(struct v161_session *s,enum vg2_result r)
++{r=request_stop(s,r);s->state=V161_FAILED;s->failure=r;s->unknown_hardware_state=s->retained_resources||s->write_attempted;return r;}
++static enum vg2_result now(struct v161_session *s)
++{
++    uint64_t t;
++    enum vg2_result stop=stopped(s);if(stop!=VG2_OK)return stop;
++    if(!s->io.monotonic_us(s->io.context,&t)||t<s->last_us)return VG2_CLOCK;
++    s->last_us=t;
++    if(t>=s->deadline_us||(s->outer_deadline_us&&t>=s->outer_deadline_us))return VG2_TIMEOUT;
++    return VG2_OK;
++}
++static uint64_t limit(const struct v161_session *s)
++{return s->outer_deadline_us&&s->outer_deadline_us<s->deadline_us?s->outer_deadline_us:s->deadline_us;}
++static bool read32(struct v161_session *s,uint64_t pa,uint32_t *v)
++{return s->scope&&now(s)==VG2_OK&&s->io.read32(s->io.context,s->scope,pa,v,limit(s))&&now(s)==VG2_OK;}
++static bool write32(struct v161_session *s,uint64_t pa,uint32_t v)
++{
++    if(!s->scope||now(s)!=VG2_OK)return false;
++    s->write_attempted=true;s->retained_resources=true;
++    __atomic_store_n(&s->effects,1,__ATOMIC_RELEASE);
++    if(!s->io.write32(s->io.context,s->scope,pa,v,limit(s)))return false;
++    return now(s)==VG2_OK&&s->io.publish(s->io.context,s->scope,limit(s))&&now(s)==VG2_OK;
++}
++static enum vg2_result io_error(struct v161_session *s)
++{enum vg2_result r=now(s);return r==VG2_OK?VG2_IO:r;}
++static bool resource(const struct vgr_resource *r)
++{return r->state==VGR_OBSERVED&&r->rpmh_address&&!(r->rpmh_address&3u)&&r->slave_id==3;}
++static bool has_level(const struct vgr_resource *r,uint32_t level)
++{if(r->level_count>VGR_MAX_ARC_LEVELS)return false;for(size_t i=0;i<r->level_count;++i)if(r->levels[i]==level)return true;return false;}
++enum vg2_result v161_bind(struct v161_session *s,bool enabled,const struct v161_binding *b,const struct v161_io *io,uint32_t budget)
++{
++    if(!s)return VG2_ARGUMENT;
++    uint32_t zero=0;if(!__atomic_compare_exchange_n(&s->lifecycle,&zero,1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return VG2_STATE;
++    enum vg2_result r=VG2_MISSING;
++    if(!enabled){s->state=V161_OFF;r=VG2_DISABLED;goto done;}
++    if(!b||!io||!io->acquire_scope||!io->release_scope||!io->monotonic_us||!io->read32||!io->write32||!io->publish||
++        !b->resources||!b->live_resources||!b->owner_root||!b->memory||!b->shared_owner||b->shared_owner!=(const void *)b->owner_root||
++        !b->identity.p2_session||!b->identity.epoch||!b->identity.run_nonce||
++        !nonzero(b->identity.boot_id,16)||!nonzero(b->identity.observation_digest,32))goto done;
++    if(b->resources->magic!=0x0c0330dbu||b->resources->version!=1||
++        !resource(&b->resources->resources[1])||!resource(&b->resources->resources[2])||!resource(&b->resources->resources[3]))goto done;
++    if(!equal(b->memory->firmware_sha256,approved_fw,32)||!b->memory->firmware.structurally_valid||
++        b->memory->hfi_iova!=b->hfi_iova||b->memory->log_iova!=b->log_iova||
++        (b->hfi_iova&4095u)||(b->log_iova&4095u)||(b->hfi_interrupt_mask&6u)!=6u){r=VG2_POLICY;goto done;}
++    if(!budget||budget>5000000u){r=VG2_RANGE;goto done;}
++    uint64_t t;if(!io->monotonic_us(io->context,&t)||t>UINT64_MAX-budget){r=VG2_CLOCK;goto done;}
++    s->binding=*b;s->io=*io;s->last_us=t;s->deadline_us=t+budget;
++    v161_acd_packet(&s->acd);s->state=V161_QMP_SUBMIT;r=VG2_OK;
++done:
++    if(r!=VG2_OK&&r!=VG2_DISABLED)failure(s,r);
++    __atomic_store_n(&s->lifecycle,r==VG2_OK?2u:(r==VG2_DISABLED?3u:4u),__ATOMIC_RELEASE);return r;
++}
++static void add(struct v161_session *s,uint32_t kind,uint64_t pa,uint32_t mask,uint32_t value,uint32_t us,uint32_t slot)
++{if(s->op_count<V161_MAX_OPS)s->ops[s->op_count++]=(struct v161_op){pa,mask,value,kind,us,slot};else s->op_count=V161_MAX_OPS+1u;}
++static void reset_ops(struct v161_session *s)
++{s->op_count=0;s->op_index=0;s->op_started_us=0;s->not_before_us=0;}
++static void rcg(struct v161_session *s,uint32_t offset,uint32_t cfg,uint32_t slot)
++{
++    add(s,SAVE_FORCE,CC+offset,2,2,0,slot);
++    add(s,POLL,CC+offset,0x80000000u,0,500,0);
++    add(s,RMW,CC+offset+4u,0x10371fu,cfg,0,0);
++    add(s,KICK,CC+offset,1,1,0,0);
++    add(s,POLL,CC+offset,1,0,500,0);
++    add(s,RESTORE_FORCE,CC+offset,2,0,0,slot);
++}
++static void leaf(struct v161_session *s,uint64_t pa,uint32_t policy)
++{
++    add(s,RMW,pa,1,1,0,0);
++    /*0=HALT;1=10us delay;2=SKIP;3=HALT with native HWCG bypass. */
++    if(policy==1)add(s,DELAY,0,0,0,10,0);
++    else if(policy!=2)add(s,POLL,pa,0x80000000u,0,200,policy==3?8u:9u);
++}
++static void prepare_ops(struct v161_session *s)
++{
++    reset_ops(s);
++    /* Current CX GDSC has no reset/domain/collapse-vote properties. Its
++     * provider probe must already have configured wait8 and SW control. */
++    add(s,CHECK,CC+0x106c,0xf006u,0x8000u,0,7);
++    add(s,RMW,CC+0x106c,1,0,0,0);
++    add(s,DELAY,0,0,0,1,0);
++    add(s,POLL,CC+0x1540,0x80000000u,0x80000000u,500,0);
++    add(s,DELAY,0,0,0,2,0);
++    add(s,READ_HUB,CC+0x11bc,15,0,0,0);
++    /* Native caller passes200000, helper divides by1000: annotation200.
++     * This is not a measured frequency or a clock/voltage control register. */
++    add(s,WRITE,UINT64_C(0x00634f18),0xffffffffu,200,0,7);
++    /* Program only GPU branch votes, never GCC PLL controls/enable bit0. */
++    add(s,RMW,GCC+0x52000,(1u<<15)|(1u<<16),(1u<<15)|(1u<<16),0,0);
++    add(s,DELAY,0,0,0,10,0);
++    rcg(s,0x1120,0x100602,0);
++    /* Hub config is filled only after the actual read-only divider is read. */
++    rcg(s,0x117c,0,1);
++    leaf(s,CC+0x1098,0);leaf(s,CC+0x109c,0);
++    leaf(s,GCC+0x71154,2);leaf(s,GCC+0x7100c,3);
++    leaf(s,CC+0x1078,1);leaf(s,CC+0x1204,0);
++    add(s,CHECK,W(0x1f800),0xffffffffu,1,0,0);
++}
++static void native_ops(struct v161_session *s)
++{
++    reset_ops(s);
++#define SET(word,value) add(s,WRITE,W(word),0xffffffffu,(value),0,7)
++    SET(0x1f8f1,1);SET(0x1f8f0,1);SET(0x1f9cc,1);
++    /* FW_INIT is exclusively cleared by162 after final critical checks. */
++    SET(0x1f801,2);SET(0x1f985,s->binding.hfi_iova);SET(0x1f984,1);
++    SET(0x23b11,0x80a008a0u);SET(0x1f82d,0x4052);
++    SET(0x3c45,0);SET(0x1f901,0);SET(0x1f982,0x06060100u);
++    SET(0x1f900,s->binding.log_iova);SET(0x1f40f,1);SET(0x1f400,1);SET(0x1f401,1);
++    SET(0x1f8c0,0x09c40400);SET(0x1f8c1,0x000a1680);
++    add(s,RMW,W(0x1f8c0),3,3,0,7);SET(0x1f8c2,0x000a1680);
++    add(s,RMW,W(0x1f8c0),5,5,0,7);
++    add(s,RMW,W(0x1f8e8),0xf11,0xf11,0,7);
++    add(s,CHECK,W(0x1c400+0xff8),0xffffffffu,s->binding.memory->expected_core_version,0,5);
++    add(s,CHECK,W(0x1c400+0xffc),0xffffffffu,s->binding.memory->expected_hfi_version,0,6);
++#undef SET
++}
++static void post_ops(struct v161_session *s)
++{
++    reset_ops(s);
++    /* pdc_in_aop=true: no host PDC seq RAM, no PDC TCS programming. */
++    add(s,WRITE,UINT64_C(0x0b290000)+0x1148u*4u,0xffffffffu,0,0,7);
++    add(s,WRITE,UINT64_C(0x0b290000)+0x1140u*4u,0xffffffffu,0x80000001u,0,7);
++    static const uint32_t words[][3]={
++        {4,0x01000000,0x01000000},{0xb,1,0xffffffffu},
++        {0xe,0,0xffffffffu},{0xd,0,0xffffffffu},
++        {0x10,0,0xffffffffu},{0xf,0,0xffffffffu},
++        {0x12,0x80000000u,0xffffffffu},{0x11,0,0xffffffffu},
++        {0x100,0,0xffffffffu},{8,0x4520,0xffffffffu},
++        {9,0x4510,0xffffffffu},{0xa,0x4514,0xffffffffu},
++        {0x180,0xeaaae5a0u,0xffffffffu},{0x181,0xe1a1ebabu,0xffffffffu},
++        {0x182,0xa2e0a581u,0xffffffffu},{0x183,0xecac82e2u,0xffffffffu},
++        {0x184,0x0020edadu,0xffffffffu}};
++    for(size_t i=0;i<sizeof(words)/sizeof(words[0]);++i)
++        add(s,WRITE,UINT64_C(0x03de0000)+(uint64_t)words[i][0]*4u,words[i][2],words[i][1],0,7);
++}
++static enum vg2_result execute(struct v161_session *s)
++{
++    if(s->op_count>V161_MAX_OPS)return VG2_LIMIT;
++    if(s->op_index==s->op_count)return VG2_OK;
++    struct v161_op *op=&s->ops[s->op_index];
++    if(!s->op_started_us)s->op_started_us=s->last_us;
++    uint32_t value=0,desired=op->value;
++    if(op->kind==DELAY){
++        if(!s->not_before_us){if(s->last_us>UINT64_MAX-op->timeout_us)return VG2_CLOCK;s->not_before_us=s->last_us+op->timeout_us;}
++        if(s->last_us<s->not_before_us)return VG2_AGAIN;
++    }else{
++        if(op->kind!=WRITE&&!read32(s,op->pa,&value))return io_error(s);
++        if(op->kind==READ_HUB){
++            if((value&15u)!=s->dependencies.hub_div_raw)return VG2_STALE;
++            s->hub_div=(value&15u)+1u;
++            if(s->hub_div==1)s->hub_config=0x100603;
++            else if(s->hub_div==2&&s->dependencies.cx_level>=256)s->hub_config=0x100503;
++            else return VG2_MISSING;
++            for(uint32_t i=s->op_index+1;i<s->op_count;++i)
++                if(s->ops[i].kind==RMW){
++                    if(s->ops[i].pa==CC+0x1180)s->ops[i].value=s->hub_config;
++                    if(s->ops[i].pa==GCC+0x52000)s->ops[i].mask=s->ops[i].value=(1u<<16)|(s->hub_div==2?(1u<<15):0u);
++                }
++        }else if(op->kind==POLL){
++            bool hwcg=op->slot==8u&&(value&2u);
++            bool clk_on=(op->slot==8u||op->slot==9u)&&((value&0x70000000u)==0x20000000u);
++            if(!hwcg&&!clk_on&&(value&op->mask)!=op->value){
++                if(s->last_us-s->op_started_us>=op->timeout_us)return VG2_TIMEOUT;
++                return VG2_AGAIN;
++            }
++        }else if(op->kind==CHECK){
++            if((value&op->mask)!=op->value)return VG2_POLICY;
++            if(op->slot<7)s->observed[op->slot]=value;
++        }else{
++            if(op->kind==SAVE_FORCE){if(value&1u)return VG2_STATE;s->saved_force[op->slot]=value&2u;}
++            if(op->kind==RESTORE_FORCE)desired=s->saved_force[op->slot];
++            uint32_t final=op->kind==WRITE?desired:(value&~op->mask)|(desired&op->mask);
++            if(op->kind==WRITE||value!=final){
++                if(!write32(s,op->pa,final))return io_error(s);
++                if(op->kind!=KICK&&!read32(s,op->pa,&value))return io_error(s);
++            }
++            if(op->kind!=KICK&&(value&op->mask)!=(final&op->mask))return VG2_IO;
++        }
++    }
++    ++s->op_index;s->op_started_us=0;s->not_before_us=0;return VG2_AGAIN;
++}
++static bool valid_delivery(struct v161_session *s,const struct v161_delivery *d,uint64_t cookie)
++{return identity(&d->identity,&s->binding.identity)&&d->owner==s->binding.shared_owner&&d->cookie==cookie&&cookie&&
++    d->acknowledged_at_us>=s->submitted_at_us&&d->acknowledged_at_us<=s->last_us;}
++static enum vg2_result prepare_locked(struct v161_session *s)
++{
++    enum vg2_result r;struct v161_delivery d={0};
++    switch(s->state){
++    case V161_QMP_SUBMIT:
++        if(!s->io.qmp_submit||!s->io.qmp_poll)return VG2_MISSING;
++        s->submitted_at_us=s->last_us;
++        s->write_attempted=true;s->retained_resources=true;
++        __atomic_store_n(&s->effects,1,__ATOMIC_RELEASE);
++        r=s->io.qmp_submit(s->io.context,s->scope,&s->acd,&s->qmp_cookie,limit(s));
++        if(r!=VG2_OK)return r==VG2_AGAIN&&s->qmp_cookie?VG2_IO:r;
++        s->retained_resources=true;if(!s->qmp_cookie)return VG2_IO;
++        s->state=V161_QMP_WAIT;return VG2_AGAIN;
++    case V161_QMP_WAIT:
++        r=s->io.qmp_poll(s->io.context,s->scope,s->qmp_cookie,&d,limit(s));
++        if(r!=VG2_OK)return r;
++        if(now(s)!=VG2_OK)return io_error(s);
++        if(!valid_delivery(s,&d,s->qmp_cookie)||d.bytes!=32||d.mailbox_length_after_ack)return VG2_STALE;
++        s->state=V161_DEPENDENCIES;return VG2_AGAIN;
++    case V161_DEPENDENCIES:
++        if(!s->io.dependencies)return VG2_MISSING;
++        r=s->io.dependencies(s->io.context,s->scope,&s->binding,&s->dependencies,limit(s));
++        if(r!=VG2_OK)return r;
++        if(now(s)!=VG2_OK)return io_error(s);
++        if(!identity(&s->dependencies.identity,&s->binding.identity)||s->dependencies.owner!=s->binding.shared_owner||
++            !s->dependencies.retained_parent_ref||s->dependencies.retained_parent_ref==s->scope||s->dependencies.retained_parent_ref==s->parent_scope||
++            s->dependencies.sampled_at_us<s->submitted_at_us||s->dependencies.sampled_at_us>s->last_us||
++            s->dependencies.gpll0_main_hz!=600000000||s->dependencies.gpll0_div_hz!=300000000||
++            s->dependencies.cx_level<64||s->dependencies.mx_level<64||s->dependencies.hub_div_raw>1||
++            (s->dependencies.hub_div_raw==1&&s->dependencies.cx_level<256)||
++            !has_level(&s->binding.resources->resources[1],s->dependencies.cx_level)||
++            !has_level(&s->binding.resources->resources[2],s->dependencies.mx_level))return VG2_MISSING;
++        s->retained_resources=true;prepare_ops(s);s->state=V161_PREPARE;return VG2_AGAIN;
++    case V161_PREPARE:
++        r=execute(s);if(r==VG2_OK){s->prepared_at_us=s->last_us;s->state=V161_PREPARED;}return r;
++    case V161_PREPARED:return VG2_OK;
++    default:return VG2_STATE;
++    }
++}
++static enum vg2_result prereset_locked(struct v161_session *s,const struct v161_upload *u)
++{
++    enum vg2_result r;
++    if(s->state==V161_BEFORE_RESET_READY)return VG2_STATE; /* never reissue a fresh receipt */
++    if(s->state==V161_PREPARED){
++        if(!u||!identity(&u->identity,&s->binding.identity)||!equal(u->firmware_sha256,approved_fw,32)||
++            u->firmware_file_bytes!=55256||u->uploaded_payload_bytes!=55016||u->record_count!=15||
++            u->uploaded_at_us<s->prepared_at_us||u->cache_visible_at_us<u->uploaded_at_us||
++            u->cache_visible_at_us>s->last_us||!nonzero(u->native_plan_digest,32)||!nonzero(u->ddr_plan_digest,32))return VG2_STALE;
++        s->upload=*u;native_ops(s);s->state=V161_NATIVE_CONFIG;
++    }else if(!u||!identity(&u->identity,&s->upload.identity)||
++        u->uploaded_at_us!=s->upload.uploaded_at_us||u->cache_visible_at_us!=s->upload.cache_visible_at_us||
++        u->firmware_file_bytes!=s->upload.firmware_file_bytes||u->uploaded_payload_bytes!=s->upload.uploaded_payload_bytes||
++        u->record_count!=s->upload.record_count||!equal(u->firmware_sha256,s->upload.firmware_sha256,32)||
++        !equal(u->native_plan_digest,s->upload.native_plan_digest,32)||!equal(u->ddr_plan_digest,s->upload.ddr_plan_digest,32))return VG2_STALE;
++    if(s->state==V161_NATIVE_CONFIG){
++        r=execute(s);if(r!=VG2_OK)return r;
++        s->receipt.native_config_at_us=s->last_us;s->state=V161_IRQ;return VG2_AGAIN;
++    }
++    if(s->state==V161_IRQ){
++        if(!s->io.irq_prepare_polling)return VG2_MISSING;
++        r=s->io.irq_prepare_polling(s->io.context,s->scope,&s->binding.identity,
++            s->binding.hfi_interrupt_mask,s->binding.ao_interrupt_mask,&s->irq,limit(s));if(r!=VG2_OK)return r;
++        if(now(s)!=VG2_OK)return io_error(s);
++        if(!identity(&s->irq.identity,&s->binding.identity)||!s->irq.retained_owner_ref||
++            s->irq.retained_owner_ref==s->scope||s->irq.retained_owner_ref==s->parent_scope||
++            s->irq.observed_at_us<s->receipt.native_config_at_us||s->irq.observed_at_us>s->last_us||
++            s->irq.hfi_mask!=s->binding.hfi_interrupt_mask||s->irq.ao_mask!=s->binding.ao_interrupt_mask||
++            s->irq.hfi_faults||s->irq.ao_faults)return VG2_POLICY;
++        s->state=V161_DDR_SUBMIT;return VG2_AGAIN;
++    }
++    if(s->state==V161_DDR_SUBMIT){
++        if(!s->io.ddr_submit||!s->io.ddr_poll)return VG2_MISSING;
++        s->submitted_at_us=s->last_us;
++        s->write_attempted=true;s->retained_resources=true;
++        __atomic_store_n(&s->effects,1,__ATOMIC_RELEASE);
++        r=s->io.ddr_submit(s->io.context,s->scope,&s->binding,0,V161_DDR_MIN_KBPS,&s->ddr_cookie,limit(s));
++        if(r!=VG2_OK)return r==VG2_AGAIN&&s->ddr_cookie?VG2_IO:r;if(!s->ddr_cookie)return VG2_IO;
++        s->state=V161_DDR_WAIT;return VG2_AGAIN;
++    }
++    if(s->state==V161_DDR_WAIT){
++        struct v161_delivery d={0};r=s->io.ddr_poll(s->io.context,s->scope,s->ddr_cookie,&d,limit(s));if(r!=VG2_OK)return r;
++        if(now(s)!=VG2_OK)return io_error(s);
++        if(!valid_delivery(s,&d,s->ddr_cookie)||!d.retained_ref||d.retained_ref==s->scope||d.retained_ref==s->parent_scope||
++            d.ab_kBps||d.ib_kBps!=V161_DDR_MIN_KBPS)return VG2_STALE;
++        /* Fresh critical observations after config/IRQ/real DDR ACK. */
++        static const uint32_t words[7]={0x1f800,0x1f982,0x1f985,0x1f984,0x1f900,0x1d3f8,0x1d3fc};
++        uint32_t expected[7]={1,0x06060100u,s->binding.hfi_iova,1,s->binding.log_iova,
++            s->binding.memory->expected_core_version,s->binding.memory->expected_hfi_version};
++        for(size_t i=0;i<7;++i)if(!read32(s,W(words[i]),&s->observed[i])||s->observed[i]!=expected[i])return VG2_IO;
++        struct v161_prereset_receipt *o=&s->receipt;
++        o->upload=s->upload;o->irq_owner_ref=s->irq.retained_owner_ref;o->ddr_vote_ref=d.retained_ref;
++        o->ddr_cookie=s->ddr_cookie;o->ddr_ab_kBps=0;o->ddr_min_kBps=d.ib_kBps;
++        o->ddr_acknowledged_at_us=d.acknowledged_at_us;o->receipt_at_us=s->last_us;
++        o->reset_value=s->observed[0];o->chip_value=s->observed[1];o->qtbl_addr=s->observed[2];o->qtbl_info=s->observed[3];o->log_value=s->observed[4];
++        o->core_version=s->observed[5];o->hfi_version=s->observed[6];o->hfi_interrupt_mask=s->irq.hfi_mask;o->ao_interrupt_mask=s->irq.ao_mask;
++        uint8_t canonical[28];
++        for(size_t i=0;i<7;++i)for(unsigned j=0;j<4;++j)canonical[i*4u+j]=(uint8_t)(s->observed[i]>>(8u*j));
++        if(!vg2_sha256(canonical,sizeof(canonical),o->critical_tuple_sha256))return VG2_HASH;
++        s->state=V161_BEFORE_RESET_READY;return VG2_OK;
++    }
++    return s->state==V161_BEFORE_RESET_READY?VG2_OK:VG2_STATE;
++}
++static void copy_bytes(void *dst,const void *src,size_t bytes)
++{uint8_t *d=dst;const uint8_t *p=src;for(size_t i=0;i<bytes;++i)d[i]=p[i];}
++static enum vg2_result emit_receipt(struct v161_session *s,const void *token,uint64_t id,struct vg2_pre_reset_receipt *o)
++{
++    const struct v161_prereset_receipt *p=&s->receipt;
++    o->status=VG2_PRE_RESET_COMPLETE;o->p2_session=s->binding.identity.p2_session;o->execution_token=token;
++    copy_bytes(o->boot_id,s->binding.identity.boot_id,16);copy_bytes(o->expected_firmware_sha256,p->upload.firmware_sha256,32);
++    copy_bytes(o->native_plan_digest,p->upload.native_plan_digest,32);copy_bytes(o->ddr_plan_digest,p->upload.ddr_plan_digest,32);
++    o->ownership_epoch=s->binding.identity.epoch;o->run_nonce=s->binding.identity.run_nonce;o->step_id=id;
++    o->upload_complete_at_us=p->upload.uploaded_at_us;o->cache_visible_at_us=p->upload.cache_visible_at_us;
++    o->native_config_completed_at_us=p->native_config_at_us;o->ddr_acknowledged_at_us=p->ddr_acknowledged_at_us;
++    o->receipt_at_us=s->last_us;o->irq_owner_ref=p->irq_owner_ref;o->ddr_vote_ref=p->ddr_vote_ref;o->ddr_request_cookie=p->ddr_cookie;
++    o->reset_value=p->reset_value;o->chip_value=p->chip_value;o->qtbl_addr=p->qtbl_addr;o->qtbl_info=p->qtbl_info;o->log_value=p->log_value;
++    o->core_version=p->core_version;o->hfi_version=p->hfi_version;o->ddr_min_kBps=p->ddr_min_kBps;o->ddr_ab_kBps=p->ddr_ab_kBps;
++    o->hfi_interrupt_mask=p->hfi_interrupt_mask;o->ao_interrupt_mask=p->ao_interrupt_mask;
++    return vg2_pre_reset_receipt_digest(o,o->readback_digest)?VG2_OK:VG2_HASH;
++}
++static enum vg2_result step(struct v161_session *s,uint32_t phase,const void *parent,const struct v161_upload *u,const struct vg2_fw_observation *fw,uint64_t outer,
++    const struct vg2_pre_reset_request *request,uint64_t step_id,struct vg2_pre_reset_receipt *output)
++{
++    if(!s)return VG2_STATE;
++    uint32_t life=__atomic_load_n(&s->lifecycle,__ATOMIC_ACQUIRE);
++    if(life!=2)return life==3?VG2_DISABLED:(life==4?s->failure:VG2_STATE);
++    enum vg2_result stop=stopped(s);
++    if(stop!=VG2_OK){if(output)output->status=__atomic_load_n(&s->effects,__ATOMIC_ACQUIRE)?VG2_PRE_RESET_UNKNOWN:VG2_PRE_RESET_NO_EFFECT;return stop;}
++    uint64_t entry,acquire_deadline=outer&&outer<s->deadline_us?outer:s->deadline_us;
++    if(!s->io.monotonic_us(s->io.context,&entry))return stop_without_scope(s,VG2_CLOCK,output);
++    if(entry>=acquire_deadline)return stop_without_scope(s,VG2_TIMEOUT,output);
++    uint32_t caps=V161_QMP|V161_CX|V161_CLOCKS|V161_PARENT_PIN|V161_CM3|V161_SHARED_RPMH|V161_RDPM_CX;
++    if(phase)caps|=V161_GBIF|V161_IRQ_OWNER;
++    if(phase==2)caps|=V161_PDC_RSCC;
++    const void *token=NULL;
++    enum vg2_result r=s->io.acquire_scope(s->io.context,s,&s->binding.identity,parent,caps,acquire_deadline,&token);
++    if(r!=VG2_OK){
++        /* Busy reads only immutable budget/IO and the atomic stop flag. */
++        uint64_t t;
++        if(!s->io.monotonic_us(s->io.context,&t))r=VG2_CLOCK;
++        else if(t>=s->deadline_us||(outer&&t>=outer))r=VG2_TIMEOUT;
++        else if(stopped(s)!=VG2_OK)r=stopped(s);
++        if(r!=VG2_AGAIN){r=request_stop(s,r);if(output)output->status=__atomic_load_n(&s->effects,__ATOMIC_ACQUIRE)?VG2_PRE_RESET_UNKNOWN:VG2_PRE_RESET_NO_EFFECT;}
++        return r;
++    }
++    if(!token){if(output)output->status=__atomic_load_n(&s->effects,__ATOMIC_ACQUIRE)?VG2_PRE_RESET_UNKNOWN:VG2_PRE_RESET_NO_EFFECT;return request_stop(s,VG2_MISSING);}
++    s->scope=token;s->parent_scope=parent;
++    if(s->state==V161_FAILED){r=s->failure;if(output)output->status=s->unknown_hardware_state?VG2_PRE_RESET_UNKNOWN:VG2_PRE_RESET_NO_EFFECT;goto out;}
++    if(phase){
++        if(!parent||!outer){r=VG2_MISSING;goto failed;}
++        if(phase==2&&s->state==V161_BEFORE_RESET_READY)s->outer_deadline_us=outer;
++        else if(!s->outer_deadline_us)s->outer_deadline_us=outer;
++        else if(outer>s->outer_deadline_us){r=VG2_POLICY;goto failed;}
++        else s->outer_deadline_us=outer;
++    }
++    r=now(s);if(r!=VG2_OK)goto failed;
++    if(output){
++        if(!request||!step_id||step_id<=s->pre_reset_step_id||request->p2_session!=s->binding.identity.p2_session||
++            request->ownership_epoch!=s->binding.identity.epoch||request->run_nonce!=s->binding.identity.run_nonce||
++            !equal(request->boot_id,s->binding.identity.boot_id,16)||request->chipid!=0x06060001u||
++            request->expected_core_version!=s->binding.memory->expected_core_version||request->expected_hfi_version!=s->binding.memory->expected_hfi_version||
++            request->hfi_iova!=s->binding.hfi_iova||request->hfi_bytes!=16384||request->log_iova!=s->binding.log_iova||request->log_bytes!=4096||
++            request->log_wptr_retention||request->ddr_min_kBps!=V161_DDR_MIN_KBPS||request->ddr_ab_kBps||
++            request->hfi_interrupt_mask!=s->binding.hfi_interrupt_mask||request->ao_interrupt_mask!=s->binding.ao_interrupt_mask||
++            request->clock_context!=s->io.context||request->monotonic_us!=s->io.monotonic_us){r=VG2_STALE;goto failed;}
++        s->pre_reset_step_id=step_id;
++    }
++    if(++s->steps>4096u){r=VG2_TIMEOUT;goto failed;}
++    if(!phase)r=prepare_locked(s);
++    else if(phase==1)r=prereset_locked(s,u);
++    else{
++        if(s->state!=V161_BEFORE_RESET_READY&&s->state!=V161_POST_FW&&s->state!=V161_POST_PROGRAMMED){r=VG2_STATE;goto failed;}
++        if(!fw||!equal(fw->boot_id,s->binding.identity.boot_id,16)||fw->ownership_epoch!=s->binding.identity.epoch||
++            fw->observed_at_us<s->receipt.receipt_at_us||fw->observed_at_us>s->last_us||
++            (fw->init_result&0xfffu)!=0x100u||fw->core_version!=s->binding.memory->expected_core_version||
++            fw->hfi_version!=s->binding.memory->expected_hfi_version){r=VG2_STALE;goto failed;}
++        uint32_t result,core,hfi;
++        if(!read32(s,W(0x1f81c),&result)||!read32(s,W(0x1d3f8),&core)||!read32(s,W(0x1d3fc),&hfi)){r=io_error(s);goto failed;}
++        if((result&0xfffu)!=0x100u||core!=fw->core_version||hfi!=fw->hfi_version){r=VG2_STALE;goto failed;}
++        if(s->state==V161_BEFORE_RESET_READY){s->fresh_fw=*fw;post_ops(s);s->state=V161_POST_FW;}
++        else if(fw->observed_at_us!=s->fresh_fw.observed_at_us){r=VG2_STALE;goto failed;}
++        if(s->state==V161_POST_FW){r=execute(s);if(r==VG2_OK)s->state=V161_POST_PROGRAMMED;}
++        else r=s->state==V161_POST_PROGRAMMED?VG2_OK:VG2_STATE;
++    }
++    if(r!=VG2_OK&&r!=VG2_AGAIN)goto failed;
++    if(output){
++        if(r==VG2_OK){r=emit_receipt(s,parent,step_id,output);if(r!=VG2_OK)goto failed;}
++        else output->status=s->write_attempted?VG2_PRE_RESET_PENDING:VG2_PRE_RESET_NO_EFFECT;
++    }
++    goto out;
++failed:
++    if(output)output->status=s->write_attempted?VG2_PRE_RESET_UNKNOWN:VG2_PRE_RESET_NO_EFFECT;
++    r=failure(s,r);
++out:{
++    void *ctx=s->io.context;void(*release)(void *,const void *)=s->io.release_scope;
++    s->scope=NULL;s->parent_scope=NULL;release(ctx,token);return r; /* no session access after release */
++    }
++}
++enum vg2_result v161_prepare_step(struct v161_session *s){return step(s,0,NULL,NULL,NULL,0,NULL,0,NULL);}
++enum vg2_result v161_prereset_step(struct v161_session *s,const void *token,const struct v161_upload *u,uint64_t d){return step(s,1,token,u,NULL,d,NULL,0,NULL);}
++enum vg2_result v161_postfw_step(struct v161_session *s,const void *token,const struct vg2_fw_observation *fw,uint64_t d){return step(s,2,token,NULL,fw,d,NULL,0,NULL);}
++void v161_abandon(struct v161_session *s){if(s)(void)request_stop(s,VG2_STATE);}
++enum vg2_result v161_p2_pre_reset(void *context,const void *token,const struct vg2_pre_reset_request *q,uint64_t id,struct vg2_pre_reset_receipt *out,uint64_t deadline)
++{
++    if(!out)return VG2_ARGUMENT;
++    uint8_t *b=(uint8_t *)out;for(size_t i=0;i<sizeof(*out);++i)b[i]=0;
++    out->status=VG2_PRE_RESET_NO_EFFECT;
++    if(!q)return VG2_ARGUMENT;
++    struct v161_upload u={0};
++    u.identity.p2_session=q->p2_session;u.identity.epoch=q->ownership_epoch;u.identity.run_nonce=q->run_nonce;
++    copy_bytes(u.identity.boot_id,q->boot_id,16);
++    /* Observation digest belongs to the frozen161 native binding, not to a
++     * firmware or device-generated field. Core validates the token/session. */
++    struct v161_session *s=context;
++    if(!s)return VG2_ARGUMENT;
++    if(__atomic_load_n(&s->lifecycle,__ATOMIC_ACQUIRE)!=2)return VG2_STATE;
++    copy_bytes(u.identity.observation_digest,s->binding.identity.observation_digest,32);
++    copy_bytes(u.firmware_sha256,q->expected_firmware_sha256,32);copy_bytes(u.native_plan_digest,q->native_plan_digest,32);copy_bytes(u.ddr_plan_digest,q->ddr_plan_digest,32);
++    u.uploaded_at_us=q->upload_complete_at_us;u.cache_visible_at_us=q->cache_visible_at_us;
++    u.firmware_file_bytes=q->firmware_file_bytes;u.uploaded_payload_bytes=q->uploaded_payload_bytes;u.record_count=q->record_count;
++    return step(s,1,token,&u,NULL,deadline,q,id,out);
++}
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_power.h
+@@ -0,0 +1,146 @@
++#ifndef VENUS_GMU_POWER161_H
++#define VENUS_GMU_POWER161_H
++#include <dev/venus_gpu/venus_gmu_p2.h>
++#include <dev/venus_gpu_resources.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define VENUS_GMU_POWER_XNU_DEFAULT_ENABLED 0
++#define V161_MAX_OPS 80u
++#define V161_DDR_MIN_KBPS 1761718u
++enum v161_state { V161_OFF, V161_QMP_SUBMIT, V161_QMP_WAIT, V161_DEPENDENCIES,
++    V161_PREPARE, V161_PREPARED, V161_NATIVE_CONFIG, V161_IRQ, V161_DDR_SUBMIT,
++    V161_DDR_WAIT, V161_BEFORE_RESET_READY, V161_POST_FW, V161_POST_PROGRAMMED,
++    V161_FAILED };
++enum v161_capability { V161_QMP=1u, V161_CX=2u, V161_CLOCKS=4u,
++    V161_PARENT_PIN=8u, V161_CM3=16u, V161_GBIF=32u,
++    V161_SHARED_RPMH=64u, V161_IRQ_OWNER=128u, V161_PDC_RSCC=256u,
++    V161_RDPM_CX=512u };
++struct v161_identity {
++    uint8_t boot_id[16], observation_digest[32];
++    uint64_t epoch, run_nonce;
++    const struct vg2_p2 *p2_session;
++};
++struct v161_packet { uint32_t words[8]; uint32_t bytes; };
++struct vgr_live_ref;
++struct v163_root_ref;
++struct v163_scope;
++/* Pure known message, exact30 characters + NUL + zero padding. */
++void v161_acd_packet(struct v161_packet *);
++struct v161_binding {
++    struct v161_identity identity;
++    const struct vgr_report *resources; /* immutable157 same-boot source */
++    const struct vgr_live_ref *live_resources; /* private157 producer reference */
++    const struct v163_root_ref *owner_root; /* minted by existing shared owner */
++    const struct vg2_memory_plan *memory; /* checked native FW identity/versions */
++    const void *shared_owner; /* exact owner_root identity, never new voter */
++    uint32_t hfi_iova, log_iova;
++    uint32_t hfi_interrupt_mask, ao_interrupt_mask;
++};
++struct v161_dependencies {
++    struct v161_identity identity;
++    const void *owner, *retained_parent_ref;
++    uint64_t sampled_at_us;
++    uint32_t gpll0_main_hz, gpll0_div_hz, cx_level, mx_level, hub_div_raw;
++};
++struct v161_delivery {
++    struct v161_identity identity;
++    const void *owner, *retained_ref;
++    uint64_t cookie, acknowledged_at_us;
++    uint32_t bytes, mailbox_length_after_ack, ab_kBps, ib_kBps;
++};
++struct v161_upload {
++    struct v161_identity identity;
++    uint8_t firmware_sha256[32], native_plan_digest[32], ddr_plan_digest[32];
++    uint64_t uploaded_at_us, cache_visible_at_us;
++    uint32_t firmware_file_bytes, uploaded_payload_bytes, record_count;
++};
++struct v161_irq_receipt {
++    struct v161_identity identity;
++    const void *retained_owner_ref;
++    uint64_t observed_at_us;
++    uint32_t hfi_mask, ao_mask, hfi_faults, ao_faults;
++};
++struct v161_prereset_receipt {
++    struct v161_upload upload;
++    const void *irq_owner_ref, *ddr_vote_ref;
++    uint64_t native_config_at_us, ddr_acknowledged_at_us, receipt_at_us, ddr_cookie;
++    uint32_t reset_value, chip_value, qtbl_addr, qtbl_info, log_value;
++    uint32_t core_version, hfi_version, ddr_ab_kBps, ddr_min_kBps;
++    uint32_t hfi_interrupt_mask, ao_interrupt_mask;
++    uint8_t critical_tuple_sha256[32]; /*7×LE32 reset/chip/qtbl/info/log/core/hfi */
++};
++struct v161_session;
++/* Every acquired scope is an opaque LOCK/REFERENCE covering all accesses in
++ * this whole step, exact power+P2 session identities, persistent resource pins,
++ * CPU mappings, clock-provider locks, QMP mailbox, and the existing shared
++ * apps-RSC owner also used by touch. Revocation waits until release_scope.
++ * parent!=NULL: derive a child reference from the held P2 scope; do not relock
++ * its already-held serializer or merely test an advisory boolean. No default
++ * adapter is supplied; absent owner/transport returns MISSING/AGAIN.
++ * All callbacks bounded/nonblocking and honor the supplied absolute deadline.
++ * AGAIN from submit means NOT submitted/no side effect; OK returns one fresh
++ * cookie; poll never resubmits. Unknown write/submission returns IO forever.
++ */
++struct v161_io {
++    void *context;
++    enum vg2_result (*acquire_scope)(void *, const struct v161_session *,
++        const struct v161_identity *, const void *parent, uint32_t capabilities,
++        uint64_t absolute_deadline_us, const void **scope);
++    void (*release_scope)(void *, const void *scope);
++    bool (*monotonic_us)(void *, uint64_t *);
++    bool (*read32)(void *, const void *, uint64_t, uint32_t *, uint64_t);
++    bool (*write32)(void *, const void *, uint64_t, uint32_t, uint64_t);
++    bool (*publish)(void *, const void *, uint64_t); /* posted-write visibility */
++    enum vg2_result (*qmp_submit)(void *, const void *, const struct v161_packet *, uint64_t *, uint64_t);
++    enum vg2_result (*qmp_poll)(void *, const void *, uint64_t, struct v161_delivery *, uint64_t);
++    /* Query real retained parent/rail pins. Never programs a PLL or root
++     * voltage. Only owner can issue/retain its own aggregated shared votes. */
++    enum vg2_result (*dependencies)(void *, const void *, const struct v161_binding *, struct v161_dependencies *, uint64_t);
++    enum vg2_result (*irq_prepare_polling)(void *, const void *, const struct v161_identity *, uint32_t hfi_mask, uint32_t ao_mask, struct v161_irq_receipt *, uint64_t);
++    enum vg2_result (*ddr_submit)(void *, const void *, const struct v161_binding *, uint32_t ab_kBps, uint32_t ib_kBps, uint64_t *, uint64_t);
++    enum vg2_result (*ddr_poll)(void *, const void *, uint64_t, struct v161_delivery *, uint64_t);
++};
++struct v161_op { uint64_t pa; uint32_t mask, value, kind, timeout_us, slot; };
++struct v161_session {
++    uint32_t lifecycle, stop, effects; /*lock-free: stop=(first result+1) */
++    enum v161_state state;
++    enum vg2_result failure;
++    struct v161_binding binding;
++    struct v161_io io;
++    struct v161_packet acd;
++    struct v161_dependencies dependencies;
++    struct v161_upload upload;
++    struct vg2_fw_observation fresh_fw;
++    struct v161_irq_receipt irq;
++    struct v161_prereset_receipt receipt;
++    struct v161_op ops[V161_MAX_OPS];
++    uint32_t op_count, op_index, steps, saved_force[2], hub_div, hub_config;
++    uint32_t observed[7]; /* reset/chip/qtbl/info/log/core/hfi */
++    uint64_t last_us, deadline_us, outer_deadline_us, op_started_us, not_before_us;
++    uint64_t qmp_cookie, ddr_cookie, submitted_at_us, prepared_at_us;
++    uint64_t pre_reset_step_id;
++    const void *scope, *parent_scope; /* per-step only; cleared before release */
++    bool retained_resources, write_attempted, unknown_hardware_state;
++};
++/* Exactly once: struct v161_session s={0}; no destroy/reset/reuse API. Its
++ * storage (off kernel stack), bindings and retained refs stay pinned, including
++ * after failure. Per-step tokens are never acceptable persistent refs. */
++enum vg2_result v161_bind(struct v161_session *, bool enabled,
++    const struct v161_binding *, const struct v161_io *, uint32_t total_budget_us);
++enum vg2_result v161_prepare_step(struct v161_session *);
++enum vg2_result v161_prereset_step(struct v161_session *, const void *parent_p2_scope,
++    const struct v161_upload *, uint64_t absolute_deadline_us);
++enum vg2_result v161_postfw_step(struct v161_session *, const void *parent_p2_scope,
++    const struct vg2_fw_observation *, uint64_t absolute_deadline_us);
++void v161_abandon(struct v161_session *); /* request stop; no undo or free */
++/* API3 forwarder: context is the bound161 session. A real owner's core
++ * pre_reset callback may call this inside its held P2 token. Never install
++ * a new synthetic owner to make this return success. Requires162 header/helper. */
++enum vg2_result v161_p2_pre_reset(void *context, const void *token,
++    const struct vg2_pre_reset_request *, uint64_t step_id,
++    struct vg2_pre_reset_receipt *, uint64_t deadline_us);
++#ifdef __cplusplus
++}
++#endif
++#endif
