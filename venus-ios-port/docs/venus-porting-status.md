@@ -31,23 +31,23 @@ unverified.
 | Parse memory/GIC/PSCI/UFS map | done for Recovery DTB | redacted `fdt_inventory.py` output and `venus_hw_summary.py` |
 | GPU/GMU/SMMU inventory | Recovery DTB plus KGSL runtime registration done | KGSL, GMU, GPUCC, SMMU registers/IRQs, GPU carve-out and `Adreno660v2` sysfs readback |
 | Host shim checks | done for the diagnostic artifact | Homebrew LLVM cross-build, zero C `ABS64` relocations, zero unresolved symbols, and host framebuffer render |
-| XNU build for `venus` | CI run 41159917002, commit f72d542, built patches through 0143; its build job passed | use the verified kernel and Venus ADT; the separate advisory validate job failed |
+| XNU build for `venus` | CI run 41275868469, commit 92d05fd, built patches through 0144; its build job passed | 0145 commit 8aa5d45 is submitted; full build and hardware acceptance remain pending; advisory validate is separate |
 | Diagnostic shim temporary boot | passed | `fastboot boot` returned `OKAY`; user photo shows shim loader and read-only UFS/GPT probe |
 | XNU temporary boot | **done 2026-10-30**: public arm64 SWEET kernel + binary `0136` patch boots on venus to BSD userland (`execve("/sbin/launchd")`) | screen photos transcribed in `NOTES.md` |
 | iOS root and services | journaled HFSX mount and natural keychain database creation verified on 2026-11-01 UTC after restoring the original Keychains uid | matched persistent-log readback and raw catalog metadata; the earlier migration traps are absent in this captured run |
-| iOS UI | **visible lock screen verified 2026-11-01 UTC**; user photo and advancing clock establish refreshing UI | touch does not respond; interactive desktop remains unverified |
-| Touch hardware | Recovery binds ST FTS on SE11/SPI at 0xa8c000 and produces press/release events; ABS ranges 0..1439 / 0..3199 | the current iOS image skips touch initialization; a separate Venus driver and HID geometry adaptation are in progress |
+| iOS UI | **visible lock screen verified with 0143 on 2026-11-01 UTC**; photo and advancing clock establish refreshing UI | 0144's short trial showed Apple then black; one sample was waiting for Widget descriptors, with no captured kernel or migration crash; interactive desktop remains unverified |
+| Touch hardware | Recovery binds ST FTS at 0xa8c000 and produces press/release; XNU 0144 read SPI/FIFO capabilities but did not obtain controller-ready | GPIO132 was input/pulldown/low; 0145 adds opt-in AVDD enable and bounded identity diagnostics; no XNU touch event is verified |
 
 ## Known blockers
 
 - This remains a research port. The verified UI milestone is a refreshing
   lock screen, not an interactive desktop or a daily-use ROM.
-- Patch 0135 intentionally excludes Apollo hardware initializers on Venus.
-  Its Novatek touch driver must not be enabled on the Venus ST controller;
-  the shared HID layer also needs to use the actual 1440x3200 display size.
-- Recovery confirms working resident touch firmware, but fastboot-handoff
-  clocks, pin state and power must be checked in the new XNU driver. Recovery
-  lacks CONFIG_DEVMEM and CONFIG_DEBUG_FS; its register state is not claimed.
+- Patch 0135 still excludes Apollo hardware initializers on Venus. The separate
+  ST driver is opt-in; the shared HID layer now registers the actual 1440x3200
+  geometry, but physical touch-to-UI acceptance remains pending.
+- Recovery confirms working resident firmware and uses L2C 1.8V plus GPIO132
+  AVDD. 0144 identified the missing GPIO enable; L2C's state across fastboot
+  remains unknown. Recovery lacks CONFIG_DEVMEM and CONFIG_DEBUG_FS.
 - Mi 11's Adreno 660, panel power control and remaining input/peripheral
   drivers still need their own verified implementations. The visible UI uses
   the framebuffer path; it does not establish GPU acceleration.

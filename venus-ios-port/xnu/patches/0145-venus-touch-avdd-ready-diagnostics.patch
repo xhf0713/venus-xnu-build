@@ -1,0 +1,273 @@
+--- a/bsd/dev/venus_touch.c
++++ b/bsd/dev/venus_touch.c
+@@ -3,8 +3,9 @@
+  *
+  * Venus live DT: SE11/WRAP1 S3 at 0xa8c000, CS0, mode 0,
+  * 7 MHz maximum, GPIO48..51 qup11, reset22, IRQ23 active low,
+- * 1440x3200. GPIO132 controls AVDD but is NEVER written here. PMIC
+- * regulators are not implemented: this driver needs rails left powered.
++ * 1440x3200. GPIO132 controls AVDD and is written only by explicit
++ * stage3 venustouchavdd=1 with venustouchreset=1. PMIC regulators are not
++ * implemented: L2C VDD across fastboot remains unknown, even with AVDD high.
+  *
+  * Sources: Xiaomi venus-r-oss gcc-lahaina.c, pinctrl-lahaina.c,
+  * spi-msm-geni.c, msm-geni-se.c and fts_spi; WRAP1 AHB CBCR definitions
+@@ -18,6 +19,9 @@
+  *   mux the four proven SPI pins, configure FIFO and read ID/sysinfo.
+  * venustouchstage=3: same transport, optional GPIO22 reset explicitly
+  *   selected by venustouchreset=1, resident-FW scan and bounded events.
++ * venustouchavdd=1: stage3/reset only; hold reset22 low, enable GPIO132,
++ *   settle15ms, read back the pad, then release reset. This is GPIO-only;
++ *   it does not reproduce Linux's preceding L2C VDD regulator enable.
+  * No firmware image, flash command, PMIC write or calibration exists here.
+  *
+  * venustouchdelay=20..120 seconds (default20, lets persistent log start),
+@@ -175,8 +179,8 @@
+ 
+ static struct {
+ 	vm_offset_t gcc, tlmm, se, wrap;
+-	bool started, spi_ready, fragment_held, faulted;
+-	unsigned stage, start_delay, div, poll_ms, seconds, reset;
++	bool started, spi_ready, fragment_held, faulted, reset_held, ready_timeout;
++	unsigned stage, start_delay, div, poll_ms, seconds, reset, avdd;
+ 	unsigned tx_depth, rx_depth, clk_sel;
+ 	unsigned transfers, batches, records, callback_down, callback_move;
+ 	unsigned callback_up, callback_dropped, contact_logs, raw_logs;
+@@ -325,8 +329,8 @@
+ 		printf("VENUS TOUCH: gpio%u cfg=%#x io=%#x\n", pin,
+ 		    vt_rd(vt.tlmm, VT_PIN_CFG(pin)), vt_rd(vt.tlmm, VT_PIN_IO(pin)));
+ 	}
+-	printf("VENUS TOUCH: irq23 config=%#x; PMIC rails not implemented, GPIO132 read-only\n",
+-	    vt_rd(vt.tlmm, VT_PIN_INTR(VT_IRQ_GPIO)));
++	printf("VENUS TOUCH: irq23 config=%#x; L2C VDD unknown, no PMIC writes; GPIO132 opt-in=%u\n",
++	    vt_rd(vt.tlmm, VT_PIN_INTR(VT_IRQ_GPIO)), vt.avdd);
+ }
+ 
+ static bool
+@@ -703,29 +707,126 @@
+ }
+ 
+ static bool
++vt_gpio_output_readback(unsigned pin, uint32_t expected_cfg, bool high,
++    const char *phase)
++{
++	uint32_t cfg = vt_rd(vt.tlmm, VT_PIN_CFG(pin));
++	uint32_t io = vt_rd(vt.tlmm, VT_PIN_IO(pin));
++	uint32_t cfg_mask = VT_PIN_CFG_MASK;
++	uint32_t expected_io = high ? (VT_PIN_OUT | VT_PIN_IN) : 0u;
++	if (expected_cfg & (1u << 11)) {
++		cfg_mask |= 1u << 12;
++	}
++	printf("VENUS TOUCH: %s gpio%u cfg=%#x io=%#x mux=%u oe=%u out=%u in=%u\n",
++	    phase, pin, cfg, io, (cfg & VT_PIN_FUNC_MASK) >> 2,
++	    !!(cfg & VT_PIN_OE), !!(io & VT_PIN_OUT), !!(io & VT_PIN_IN));
++	if (cfg == 0xffffffffu || io == 0xffffffffu ||
++	    (cfg & (VT_PIN_FUNC_MASK | VT_PIN_OE)) != VT_PIN_OE ||
++	    (cfg & cfg_mask) != (expected_cfg & cfg_mask) ||
++	    (io & (VT_PIN_OUT | VT_PIN_IN)) != expected_io) {
++		printf("VENUS TOUCH: gpio%u output/pad readback failed; stop\n", pin);
++		return false;
++	}
++	return true;
++}
++
++static bool
++vt_reset_assert_low(void)
++{
++	uint32_t cfg = vt_rd(vt.tlmm, VT_PIN_CFG(VT_RESET_GPIO));
++	uint32_t io = vt_rd(vt.tlmm, VT_PIN_IO(VT_RESET_GPIO));
++	uint32_t target;
++	if (cfg == 0xffffffffu || io == 0xffffffffu) {
++		printf("VENUS TOUCH: reset22 unreadable; stop\n");
++		return false;
++	}
++	target = (cfg & ~VT_PIN_CFG_MASK) | VT_PIN_OE | (3u << 6);
++	if (cfg & (1u << 11)) {
++		target |= 1u << 12;
++	}
++	/* Linux gpio_direction_output() preloads OUT before enabling the pad. */
++	vt_wr(vt.tlmm, VT_PIN_IO(VT_RESET_GPIO), io & ~VT_PIN_OUT);
++	vt_wr(vt.tlmm, VT_PIN_CFG(VT_RESET_GPIO), target);
++	if (!vt_gpio_output_readback(VT_RESET_GPIO, target, false, "reset-low")) {
++		return false;
++	}
++	vt.reset_held = true;
++	return true;
++}
++
++static bool
++vt_avdd_explicit(void)
++{
++	uint32_t cfg, io, target;
++	if (!vt.avdd) {
++		return true;
++	}
++	if (vt.avdd != 1u || vt.stage != 3u || vt.reset != 1u) {
++		return false;
++	}
++	cfg = vt_rd(vt.tlmm, VT_PIN_CFG(VT_AVDD_GPIO));
++	io = vt_rd(vt.tlmm, VT_PIN_IO(VT_AVDD_GPIO));
++	printf("VENUS TOUCH: explicit GPIO132-only AVDD enable cfg=%#x io=%#x; L2C VDD state unknown across fastboot, no PMIC write\n",
++	    cfg, io);
++	if (cfg == 0xffffffffu || io == 0xffffffffu) {
++		printf("VENUS TOUCH: AVDD132 unreadable; stop before GPIO writes\n");
++		return false;
++	}
++	if (!vt_reset_assert_low()) {
++		return false;
++	}
++	/* Live DT regulator-fixed, enable-active-high, GPIO132. No dedicated
++	 * pinconf: preserve pull/drive as Linux gpio_request/output does. */
++	target = (cfg & ~VT_PIN_FUNC_MASK) | VT_PIN_OE;
++	if (cfg & (1u << 11)) {
++		target |= 1u << 12;
++	}
++	vt_wr(vt.tlmm, VT_PIN_IO(VT_AVDD_GPIO), io | VT_PIN_OUT);
++	vt_wr(vt.tlmm, VT_PIN_CFG(VT_AVDD_GPIO), target);
++	/* Venus Linux powercycle holds reset low for5ms +10ms after AVDD.
++	 * Its earlier VDD enable is NOT implemented or assumed proven here. */
++	vt_sleep(15);
++	if (!vt_gpio_output_readback(VT_AVDD_GPIO, target, true, "AVDD-settle15ms")) {
++		return false;
++	}
++	printf("VENUS TOUCH: GPIO132 enable pad high; this does not verify L2C or all rails\n");
++	return true;
++}
++
++static bool
+ vt_reset_explicit(void)
+ {
+-	uint32_t cfg, io, target;
++	uint32_t cfg, io;
+ 	uint64_t deadline;
+ 	uint8_t event[8];
+ 	if (vt.stage != 3u || vt.reset != 1u) {
+ 		return true;
+ 	}
++	if (!vt.reset_held) {
++		printf("VENUS TOUCH: explicit stage3 GPIO22 reset, low10ms then high\n");
++		if (!vt_reset_assert_low()) {
++			return false;
++		}
++		vt_sleep(10);
++	} else {
++		printf("VENUS TOUCH: GPIO22 held low through AVDD settle15ms; releasing reset\n");
++	}
+ 	cfg = vt_rd(vt.tlmm, VT_PIN_CFG(VT_RESET_GPIO));
+ 	io = vt_rd(vt.tlmm, VT_PIN_IO(VT_RESET_GPIO));
+-	if (cfg == 0xffffffffu) {
+-		return false;
+-	}
+-	target = (cfg & ~VT_PIN_CFG_MASK) | VT_PIN_OE | (3u << 6);
+-	if (cfg & (1u << 11)) {
+-		target |= 1u << 12;
+-	}
+-	printf("VENUS TOUCH: explicit stage3 GPIO22 reset, low10ms then high; no power rail writes\n");
+-	vt_wr(vt.tlmm, VT_PIN_IO(VT_RESET_GPIO), io & ~VT_PIN_OUT);
+-	vt_wr(vt.tlmm, VT_PIN_CFG(VT_RESET_GPIO), target);
+-	vt_sleep(10);
++	if (cfg == 0xffffffffu || io == 0xffffffffu ||
++	    (cfg & VT_PIN_CFG_MASK) != (VT_PIN_OE | (3u << 6)) ||
++	    (io & (VT_PIN_OUT | VT_PIN_IN)) != 0u ||
++	    ((cfg & (1u << 11)) && !(cfg & (1u << 12)))) {
++		printf("VENUS TOUCH: reset22 changed or unreadable before release cfg=%#x io=%#x; stop\n",
++		    cfg, io);
++		return false;
++	}
+ 	vt_wr(vt.tlmm, VT_PIN_IO(VT_RESET_GPIO), io | VT_PIN_OUT);
+ 	vt_sleep(10);
++	if (!vt_gpio_output_readback(VT_RESET_GPIO, cfg, true, "reset-high10ms")) {
++		return false;
++	}
++	vt.reset_held = false;
+ 	clock_interval_to_deadline(1500, NSEC_PER_MSEC, &deadline);
+ 	for (unsigned attempt = 0; attempt < 100u; ++attempt) {
+ 		if (!vt_st_fifo(event, 1u)) {
+@@ -743,17 +844,16 @@
+ 		}
+ 		vt_sleep(10);
+ 	}
++	vt.ready_timeout = true;
+ 	printf("VENUS TOUCH: controller-ready timeout after explicit reset\n");
+ 	return false;
+ }
+ 
+ static bool
+-vt_probe_identity(void)
++vt_probe_chip_id(void)
+ {
+ 	static const uint8_t id_command[] = {0xfb, 0x20, 0x00, 0x00, 0x00};
+-	static const uint8_t sys_command[] = {0xa7, 0x00, 0x00};
+ 	uint8_t second_id[2];
+-	uint16_t fw, cfg;
+ 	printf("VENUS TOUCH: stage2 before ST read-only FB chip ID\n");
+ 	if (!vt_st_read(id_command, sizeof(id_command), vt.id, sizeof(vt.id))) {
+ 		return false;
+@@ -767,6 +867,17 @@
+ 	    (vt.id[0] == 0xff && vt.id[1] == 0xff));
+ 	printf("VENUS TOUCH: actual ID bytes=%02x %02x le16=%04x repeat=%02x %02x stable_nonempty=%u (no compiled-ID gate)\n",
+ 	    vt.id[0], vt.id[1], vt_le16(vt.id), second_id[0], second_id[1], vt.id_valid);
++	return true;
++}
++
++static bool
++vt_probe_identity(void)
++{
++	static const uint8_t sys_command[] = {0xa7, 0x00, 0x00};
++	uint16_t fw, cfg;
++	if (!vt_probe_chip_id()) {
++		return false;
++	}
+ 	printf("VENUS TOUCH: stage2 before ST read-only A7 cached sysinfo (no reload)\n");
+ 	if (!vt_st_read(sys_command, sizeof(sys_command), vt.sysinfo, sizeof(vt.sysinfo))) {
+ 		return false;
+@@ -984,7 +1095,7 @@
+ 		goto out;
+ 	}
+ 	/* Do not drive SPI into a controller whose observed enable is low. */
+-	if (vt_power_visibly_off(VT_AVDD_GPIO)) {
++	if (!vt.avdd && vt_power_visibly_off(VT_AVDD_GPIO)) {
+ 		printf("VENUS TOUCH: GPIO132 AVDD-enable is visibly low; cannot reproduce power, stop without changing it\n");
+ 		goto out;
+ 	}
+@@ -997,10 +1108,17 @@
+ 		goto out;
+ 	}
+ 	if (!vt_enable_clocks() || !vt_map_and_read_se() ||
+-	    !vt_mux_spi() || !vt_spi_setup()) {
++	    !vt_avdd_explicit() || !vt_mux_spi() || !vt_spi_setup()) {
+ 		goto out;
+ 	}
+-	if (!vt_reset_explicit() || !vt_probe_identity()) {
++	if (!vt_reset_explicit()) {
++		if (vt.ready_timeout && !vt.faulted) {
++			printf("VENUS TOUCH: ready timeout: two bounded read-only FB ID probes, then stop without scanning\n");
++			(void)vt_probe_chip_id();
++		}
++		goto out;
++	}
++	if (!vt_probe_identity()) {
+ 		goto out;
+ 	}
+ 	if (vt.stage == 3u) {
+@@ -1046,16 +1164,19 @@
+ 	vt.poll_ms = 8u;
+ 	vt.seconds = 600u;
+ 	vt.reset = 0u;
++	vt.avdd = 0u;
+ 	(void)PE_parse_boot_argn("venustouchstage", &vt.stage, sizeof(vt.stage));
+ 	(void)PE_parse_boot_argn("venustouchdelay", &vt.start_delay, sizeof(vt.start_delay));
+ 	(void)PE_parse_boot_argn("venustouchdiv", &vt.div, sizeof(vt.div));
+ 	(void)PE_parse_boot_argn("venustouchpoll", &vt.poll_ms, sizeof(vt.poll_ms));
+ 	(void)PE_parse_boot_argn("venustouchseconds", &vt.seconds, sizeof(vt.seconds));
+ 	(void)PE_parse_boot_argn("venustouchreset", &vt.reset, sizeof(vt.reset));
++	(void)PE_parse_boot_argn("venustouchavdd", &vt.avdd, sizeof(vt.avdd));
+ 	if (vt.stage < 1u || vt.stage > 3u || vt.start_delay < 20u ||
+ 	    vt.start_delay > 120u || vt.div < 3u || vt.div > 64u ||
+ 	    vt.poll_ms < 4u || vt.poll_ms > 100u || vt.seconds < 30u ||
+-	    vt.seconds > 3600u || vt.reset > 1u || (vt.reset && vt.stage != 3u)) {
++	    vt.seconds > 3600u || vt.reset > 1u || (vt.reset && vt.stage != 3u) ||
++	    vt.avdd > 1u || (vt.avdd && (vt.stage != 3u || vt.reset != 1u))) {
+ 		printf("VENUS TOUCH: invalid/out-of-stage boot argument; worker not started\n");
+ 		return;
+ 	}

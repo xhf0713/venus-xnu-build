@@ -4,7 +4,29 @@
 > 工作目录：`/Users/xhf/Documents/ChatGPT/小米手机刷机IOS/venus-ios-port/`
 > 迁移环境：macOS 主机（无 Linux 机器），手机 = Xiaomi Mi 11 (venus, SM8350/Snapdragon 888)。
 
-## 当前状态（2026-11-01 UTC 04:28，锁屏可刷新，触控未接通）
+## 当前状态（2026-11-01 UTC 05:45，0144 已取证，0145 已提交）
+
+- 0143 的可刷新锁屏仍是已验证里程碑，完整成功前后根卷和照片在
+  `backup/first-lockscreen-20261101/`。触控、可操作桌面仍未验收。
+- 0144 的 CI build 成功，已于 05:24:33 UTC 启动。用户看到 Apple 后黑屏，
+  未见锁屏。两次持久日志读回一致，未捕获 kernel panic 或旧迁移崩溃；
+  SpringBoard 唯一样本等待 ChronoServices 小组件描述符。本轮实际运行
+  少于 206 秒，尚不足取得第二次采样，不能据此定性持续 UI 回归。
+- 0144 成功读到 GENI SPI 协议、FIFO16x32 并完成总线命令，但 GPIO132
+  为 cfg1/io0（输入下拉低，未使能 AVDD）；100 次轮询未见 controller-ready，
+  仅打印的前三个 FIFO 样本为全零。reset 失败短路了后续 ID/sysinfo 查询。
+  完整证据在 `backup/touch144-20261101/` 与 `/tmp/venus-touch144/`。
+- 0145 新增显式 `venustouchavdd=1`，只允许 stage3+reset：保持 reset 低、
+  GPIO132 预载 OUT 后开 OE、等待15ms并回读，然后释放 reset。ready 超时
+  只做有界 ID 诊断，禁止扫描；无 PMIC、L3C 或触控固件写入。L2C 在 XNU
+  启动后的状态仍未知。145 补丁 replay、主机检查及真实 XNU 单文件编译通过。
+  CI commit `8aa5d45` 已推 main，完整构建/实机结果待验。
+- 当前手机在 root ADB Recovery，最近供电状态证据在
+  `/tmp/venus-touch144/runtime-41275868469/native-power/`。下一步工具在
+  `/tmp/venus-touch145/`，打包保留锁屏版 ADT/root 文件，仅替换内核和诊断参数。
+  下一轮保留约7分钟并采样 chronod，再判定 UI/触控。不要重跑根卷 apply。
+
+## 前一阶段（2026-11-01 UTC 04:28，锁屏可刷新，触控未接通）
 
 - 修复 Keychains uid 与 journal 后的首启已在 04:23 UTC 发出。用户照片
   明确显示 iOS 锁屏，随后确认时钟会变化、触摸无反应。**尚未进入可操作

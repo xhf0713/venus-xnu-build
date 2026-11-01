@@ -1313,3 +1313,24 @@ next step. `fault=0` establishes only command completion, not slave response.
 Native Recovery regulator sysfs reports L2C enabled at1.8V plus GPIO132 fixed
 regulator enabled, while L3C is disabled with zero users. These are Recovery
 state/cached framework results, not proof of PMIC rail state during XNU boot.
+
+### Opt-in GPIO132 power correction 0145 prepared
+
+0144 runtime evidence ties the missing active-high AVDD enable to actual
+GPIO132 cfg1/io0. The native two-regulator path uses L2C 1.8V then GPIO132;
+L3C is disabled with zero native users and is not added. Patch0145 explicitly
+requires stage3/reset/avdd opt-ins, holds GPIO22 low, preloads GPIO132 OUT
+before OE, retains the native pin pull/drive fields, waits15ms and checks
+configuration plus pad state before reset release. It still does not prove
+L2C's state across fastboot and does not write PMIC or touch firmware.
+
+Ready timeout now permits only two bounded chip-ID reads when transport has
+not faulted; failure cannot enter scanning. Independent review closed the
+reset-release unreadable/changed-register checks. Final source SHA-256 is
+db8c7f7214cecb07d1d16e4b03564c8f657c0752e4a8767ef139c0ee00572cea.
+All145 patches replay locally, geometry/parser assertions remain passing,
+and34 MMIO contract scenarios pass ASan/UBSan in C11. The exact source also
+compiles against actual generated XNU arm64 headers. These are host checks.
+CI commit8aa5d45ee862c45014d5b3fad70f71192194b141 is pushed; run41278161209
+is in progress. Future packaging retains the successful ADT/root files while
+changing diagnostic targets to include chronod. Hardware acceptance pending.
