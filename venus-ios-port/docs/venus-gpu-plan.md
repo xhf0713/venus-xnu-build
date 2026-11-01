@@ -136,15 +136,16 @@ owner, firmware execution and renderer are not yet accepted.
 The 0163 transport keeps the existing touch driver's apps-RSC serializer and
 requires its actual completion plus a private, stable cmd-db snapshot. Its
 QMP channel handshake and fresh request cookies are separate from immutable
-resource data. The 0164 provider currently observes fixed GPLL0 rates and the
-CX→MX→MXC ARC chain; it returns MISSING with no retained power capabilities.
+resource data. The original 0164 provider observes fixed GPLL0 rates and the
+CX→MX→MXC ARC chain without granting retained power capabilities; 0167 adds
+the actual ACTIVE bootstrap producer behind its authenticated source query.
 These dormant sources passed full-kernel build, every-patch checks and Linux
 validation in CI run41332186914. Neither component has been invoked on the phone.
 
 Parent rails/XO/GPLL0 must be held before local GMU/HUB clocks are prepared.
 Requiring an already enabled HUB at that earlier dependency stage creates a
 bootstrap cycle. SMMU and firmware execution still require the actual later
-HUB and bus owner. A future retained ACTIVE proxy follows the source-derived
+HUB and bus owner. The retained ACTIVE proxy follows the source-derived
 384-level policy and must explicitly record transition from unknown old Apps
 votes; it must not claim that this proves old requests cannot decrease. Sleep
 and wake votes, deep sleep and resume are separate unimplemented ownership.
@@ -156,5 +157,15 @@ inherited valid route. Exclusive NS initialization uses only the specified NS
 TLB commands once, with bounded sync and no retry after an unknown outcome.
 Current missing retained providers still prevent all of its hardware access.
 The diagnostic only reports 164 source observations and MISSING/held0; it has
-not run on the phone. Future firmware source data is passed in the ADT rather
-than committed into source or written onto the existing root volume.
+not run on the phone. The 0167 ACTIVE producer and 0168 checked ADT firmware
+source passed full CI run41337791651. Neither has an actual GMU startup caller
+yet. Firmware is passed as ADT data rather than committed into source or
+written onto the existing root volume.
+
+The current XNU-managed RAM starts at 4 GiB. Review found that 0165's initial
+below-4-GiB allocator/table restriction cannot supply that RAM. The 0169
+incremental source now allows owned physical addresses up to the architectural
+table bound, then checks actual observed SMMU IAS/OAS before any controller
+write. The GMU IOVA limit remains 32 bits. High-memory and insufficient-width
+host witnesses pass; this correction has not yet been integrated or run on
+the device. The 0166 read-only image never invokes the allocator.

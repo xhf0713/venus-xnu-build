@@ -1861,3 +1861,51 @@ is separate from the still-pending158 A78/X1/all8 device sequence. New167
 ACTIVE proxy,168 ADT firmware source and169 real platform broker remain source
 work in temporary directories, not running GPU support. No root replacement
 or replay of consumed158 actions occurred.
+
+### 0166 prepared image, 0167/0168 integration and the high-memory defect
+
+The166 host trial is sealed at /tmp/venus-gmu-readonly166/device-trial,
+seal d7e4199349feb6d5842fccac613b49df85bf1973765052a735e17c816d68b021.
+Main rehashed47 frozen files and independently inflated the downloaded kernel
+member, recomputed ZIP CRC460814138, parsed actual UUID51d308b3-8b55-3f68-9668-cb6f038f0c32,
+LC_UNIXTHREAD entry,9 loadable segments and18 executable definitions. Vendor
+header/DTB match both143 and the separate verified Lineage recovery source;
+all original3191568 ADT bytes, root files and RAM bounds remain identical.
+Image24768512B SHA ccd6f1cabbd5b17ffe7e5ec7d28ab5f12fe000b725923a0c901f576c9a7e9e7a,
+command545B without truncation. All three write gates are absent and rejected
+if nonzero. Nine new reader groups pass with actual lowercase ok/missing log
+names. The log's snapshot SHA and MXC table remain kernel-reported source
+facts, not independently recomputed raw RAM by the reader.50 files/70201395B
+are rehashed under backup/gmu-readonly166-20261101/prepared. There is no actual
+Recovery identity, deployment intent or runtime/owner acceptance.
+
+Root168/152 created-file validation and CIeb19ef81325fd00a2ee9bdd82873f279ebb2fbce,
+run41337791651 passed complete build, every-patch checks and Linux validation.
+167's304-file seal was rehashed and all11 candidate outputs match zero-fuzz/
+offset replay. Final167 patch1137774f84ab080b120f5ae26583cfe1dd6f980e9bf7dbda46cbfde08eedc20c
+keeps the existing serializer and native XO/DDR semantics; actual same-owner
+ACTIVE31 production is implemented, still default off and without a caller.
+The old-Apps-unknown to DT proxy384 conversion is explicit policy, not a
+nondrop guarantee. SLEEP/WAKE remain unknown/unowned, with no unvote path.
+Independent final review found no blocker.8 actual TUs and20 new producer/
+9 HUB cases are host evidence; none are device results.
+
+168's C/H match their34-file source seal exactly; main only adds one BSD
+object registration, final patch6ded9c4d484b87e16cdb55fbc1eab618035a0634c15a099f8fec91cd6efffd6f.
+The checked fixed55256B raw-LP firmware source stays out of git; the provider
+only returns its private copied/hashed/parsed ADT bytes. The host helper adds
+one new node to a new ADT, preserving all original data.11 sanitizer cases,
+one actual BSD TU,10 helper cases and independent raw-byte restoration pass.
+No firmware authentication, COW-overlay identity or execution is inferred.
+167/integration/review backup346 files/6320817B and separate168 backup39 files/
+3571360B are verified; the old frozen166 image remains unchanged.
+
+Main found a real165 integration defect before hardware execution: the actual
+XNU ADT starts managed RAM at0x100000000, but the allocator and table checks
+limited PA below4GiB.169 temporary incremental source removes only that PA
+restriction, keeping32-bit IOVA and enforcing observed SMMU IAS/OAS before
+the first controller write. Actual vm_resident max_pnum0 semantics and native
+GMU's64-bit coherent DMA mask were checked.10 new high-memory/fault witnesses
+pass;32-bit IAS and OAS each reject with zero writes. This source correction
+is not yet integrated or device-tested.169 real platform and170 native
+configuration-bus/GDSC probe remain in progress; no GPU run has occurred.
