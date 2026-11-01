@@ -1804,3 +1804,31 @@ Image SHA2da2b58a06efb4fea4e87c40b051f0a7b95a0b68be086ff5e33b8b9d614fc58e.
 The253 directed helper checks and42 frozen files are host evidence only.
 Real A78/X1 readback and generic owner/user UI acceptance files are absent;
 actual gate status is false. No all8 device action or acceptance was created.
+
+### 0163/0164 transport and read-only provider integration
+
+The main owner independently replayed163 from the root162 series with zero
+fuzz/offset and matched all9 sealed candidate files. Patch SHA
+9229a9a0906b6b818efbe7fb06c153f254b20363a6247ecab20be0a88dae61d9
+retains the original touch MMIO sequence and the existing rh_lock. New source
+references require actual touch completion and the two-pass private157 source.
+Twenty protocol model cases, ten old/new touch traces, nine actual-producer
+owner cases under ASan/UBSan and TSan, and five actual BSD TUs passed before
+integration. These tests use synthetic registers, not hardware receipts.
+
+The164 narrow revision removes pre-prepare HUB from the bootstrap mask, now31
+(GPLL0/XO/CX/MX/MXC), while later165 still requires all127 capabilities. Its
+two C sources are unchanged from the original seal. Main added only two BSD
+object registrations to the source-only patch, giving integrated patch SHA
+b28b8e52a36ef3935b4388b1f56d1252c2b020301bf1a3bbf3fc33e752c2d249.
+All three files match the revised seal; actual dependency query deliberately
+returns MISSING/held0. Root and CI repository validation both pass164 patches
+and137 created files. CI79ddb1af94ce322568edb2602b489d1db04745db,
+run41332186914 completed with full build, every-patch and Linux validate success.
+
+Both164 seals were independently rehashed (195 original and54 revision files).
+The163 candidate and receipt hashes were also independently verified. Ignored
+backup/gmu-transports164-20261101 contains488 rehashed files/8258834 bytes,
+including pinned source and independent integration results. No new caller,
+firmware operation or GPU runtime acceptance occurred. FASTBOOT and ADB remain
+absent on this check; the A78 image was not redeployed or recovered.

@@ -1,0 +1,501 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -121,6 +121,8 @@
+ bsd/dev/venus_gpu/venus_gmu_transport_common.c	standard
+ bsd/dev/venus_gpu/venus_gmu_transport_qmp.c	standard
+ bsd/dev/venus_gpu/venus_gmu_transport_rsc.c	standard
++bsd/dev/venus_gpu/venus_gmu_dependencies.c	standard
++bsd/dev/venus_gpu/venus_gmu_dependencies_xnu.c	standard
+ bsd/dev/venus_gpu_votes/venus_gmu_votes.c	standard
+ bsd/dev/venus_fts_events.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_dependencies.c
+@@ -0,0 +1,189 @@
++/*164 pure native-format decoding/steady aggregate proposals. No I/O or grant.
++ * Exact7ede gcc-lahaina.c, clk-alpha-pll.c, rpmh-regulator.c/core.c;
++ * current DT293dfa: CX -> MX -> MXC, both dropout levels -1. */
++#include "venus_gmu_dependencies.h"
++#define BIT(n) (UINT32_C(1) << (n))
++#define RAIL_MASK 7u
++static void zero(void *p, size_t n)
++{ uint8_t *b=p; for(size_t i=0;i<n;i++)b[i]=0; }
++static bool same(const uint8_t *a,const uint8_t *b,size_t n)
++{ for(size_t i=0;i<n;i++)if(a[i]!=b[i])return false;return true; }
++static uint16_t u16(const uint8_t *p)
++{ return (uint16_t)((uint16_t)p[0]|(uint16_t)((uint16_t)p[1]<<8)); }
++static uint32_t u32(const uint8_t *p)
++{ return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24); }
++static bool span(size_t n,uint32_t at,uint32_t bytes)
++{ return at<=n&&bytes<=n-at; }
++static bool overlap(uint32_t a,uint32_t an,uint32_t b,uint32_t bn)
++{ return an&&bn&&(a<=b?b-a<an:a-b<bn); }
++enum vg2_result
++v164_pll_decode(const struct v164_pll_raw *r,uint32_t xo,struct v164_pll_decoded *out)
++{
++    if(!out)return VG2_ARGUMENT;
++    zero(out,sizeof(*out));
++    if(!r||!xo)return VG2_ARGUMENT;
++    uint32_t mode=r->words[0],l=r->words[1],user=r->words[2],op=r->words[3],alpha=r->words[4];
++    if((user>>8&15u)!=1u||(alpha&0xffff0000u))return VG2_POLICY;
++    if(mode&(BIT(7)|BIT(21)|BIT(22)|BIT(28)))return VG2_AGAIN;
++    uint64_t integral=(uint64_t)xo*l,fraction=((uint64_t)xo*alpha)>>16;
++    if(integral>UINT64_MAX-fraction||integral+fraction>UINT32_MAX)return VG2_LIMIT;
++    uint32_t rate=(uint32_t)(integral+fraction);
++    out->main_hz=rate;out->div_hz=rate/2u;out->reference_nominal_hz=xo;
++    out->output_enabled=(mode&BIT(0))&&(op&1u);
++    out->locked=(mode&BIT(31))!=0;out->vote_mode=(user&BIT(21))!=0;
++    out->apps_vote_observed=(r->words[5]&1u)!=0;
++    return VG2_OK;
++}
++bool v164_pll_stable(const struct v164_pll_raw *a,const struct v164_pll_raw *b)
++{
++    if(!a||!b)return false;
++    /* Ignore unrelated branch/client votes; compare every rate/config word. */
++    for(unsigned i=0;i<5;i++)if(a->words[i]!=b->words[i])return false;
++    return ((a->words[5]^b->words[5])&1u)==0&&
++        ((a->words[6]^b->words[6])&(BIT(15)|BIT(16)))==0;
++}
++static enum vg2_result table_decode(const uint8_t *p,uint32_t n,uint32_t addr,
++    struct v164_arc_table *out)
++{
++    if(!n||(n&1u)||n>2u*V164_ARC_LEVELS)return VG2_POLICY;
++    if(!addr||(addr&3u)||((addr>>16)&7u)!=3u)return VG2_RANGE;
++    bool padding=false,positive=false;
++    for(unsigned i=0;i<n/2u;i++){
++        uint16_t level=u16(p+2u*i);
++        if(padding){if(level)return VG2_FORMAT;continue;}
++        if(i&&!level){padding=true;continue;}
++        if(out->count&&level<out->level[out->count-1u])return VG2_FORMAT;
++        out->level[out->count++]=level;positive|=level!=0;
++    }
++    if(!positive)return VG2_FORMAT;
++    out->address=addr;return VG2_OK;
++}
++enum vg2_result v164_arc_from_resource(const struct vgr_resource *r,struct v164_arc_table *out)
++{
++    if(!out)return VG2_ARGUMENT;zero(out,sizeof(*out));
++    if(!r)return VG2_ARGUMENT;
++    if(r->state!=VGR_OBSERVED||r->slave_id!=3u||!r->matches)return VG2_MISSING;
++    enum vg2_result result=table_decode(r->aux,r->aux_bytes,r->rpmh_address,out);
++    if(result!=VG2_OK)zero(out,sizeof(*out));return result;
++}
++enum vg2_result v164_mxc_decode(const uint8_t *p,size_t n,struct v164_arc_table *out)
++{
++    if(!out)return VG2_ARGUMENT;zero(out,sizeof(*out));
++    if(!p||n<VGR_HEADER_BYTES||n>VGR_DB_BYTES)return VG2_ARGUMENT;
++    if(u32(p)!=1u||u32(p+4)!=0x0c0330dbu||u32(p+140))return VG2_FORMAT;
++    uint32_t start[8]={0},bytes[8]={0},aux[8]={0},total=0;
++    uint16_t count[8]={0},slave[8]={0},version[8]={0};bool ended=false,found=false;
++    uint32_t old_addr=0,old_priority[2]={0},old_data=0,old_length=0;uint16_t old_version=0;
++    enum vg2_result result=VG2_OK;
++    for(unsigned s=0;s<8;s++){
++        uint32_t h=8u+16u*s;slave[s]=u16(p+h);count[s]=u16(p+h+6);
++        if(!slave[s]){for(unsigned i=0;i<16;i++)if(p[h+i])return VG2_FORMAT;ended=true;continue;}
++        if(ended||slave[s]<3||slave[s]>5)return VG2_FORMAT;
++        for(unsigned i=10;i<16;i++)if(p[h+i])return VG2_FORMAT;
++        if(count[s]>VGR_MAX_ENTRIES-total)return VG2_LIMIT;total+=count[s];
++        start[s]=VGR_HEADER_BYTES+u16(p+h+2);bytes[s]=(uint32_t)count[s]*24u;
++        aux[s]=VGR_HEADER_BYTES+u16(p+h+4);version[s]=u16(p+h+8);
++        if((start[s]&3u)||!span(n,start[s],bytes[s])||!span(n,aux[s],0))return VG2_RANGE;
++        for(unsigned j=0;j<s;j++)if(overlap(start[j],bytes[j],start[s],bytes[s]))return VG2_FORMAT;
++    }
++    static const uint8_t name[8]={'m','x','c','.','l','v','l',0};
++    for(unsigned s=0;s<8;s++)for(unsigned i=0;i<count[s];i++){
++        uint32_t e=start[s]+24u*i,length=u16(p+e+20),data=aux[s]+u16(p+e+22);
++        if(!span(n,data,length))return VG2_RANGE;
++        if(overlap(data,length,0,VGR_HEADER_BYTES))return VG2_FORMAT;
++        for(unsigned j=0;j<8;j++)if(overlap(data,length,start[j],bytes[j]))return VG2_FORMAT;
++        if(!same(p+e,name,8))continue;
++        uint32_t addr=u32(p+e+16),a=u32(p+e+8),b=u32(p+e+12);
++        if(slave[s]!=3u)return VG2_FORMAT;
++        if(found){
++            if(addr!=old_addr||a!=old_priority[0]||b!=old_priority[1]||version[s]!=old_version||
++                length!=old_length||!same(p+data,p+old_data,length))return VG2_FORMAT;
++        }else{
++            found=true;old_addr=addr;old_priority[0]=a;old_priority[1]=b;old_version=version[s];
++            old_data=data;old_length=length;
++        }
++    }
++    if(!found)return VG2_MISSING;
++    result=table_decode(p+old_data,old_length,old_addr,out);
++    if(result!=VG2_OK)zero(out,sizeof(*out));return result;
++}
++static enum vg2_result valid_tables(const struct v164_arc_table t[V164_RAILS])
++{
++    if(!t)return VG2_ARGUMENT;
++    for(unsigned r=0;r<V164_RAILS;r++){
++        if(!t[r].count||t[r].count>V164_ARC_LEVELS||!t[r].address||
++            (t[r].address&3u)||((t[r].address>>16)&7u)!=3u)return VG2_FORMAT;
++        bool positive=false;
++        for(unsigned i=0;i<t[r].count;i++){
++            if(i&&(!t[r].level[i]||t[r].level[i]<t[r].level[i-1]))return VG2_FORMAT;
++            positive|=t[r].level[i]!=0;
++        }
++        if(!positive)return VG2_FORMAT;
++        for(unsigned p=0;p<r;p++)if(t[p].address==t[r].address)return VG2_FORMAT;
++    }
++    return VG2_OK;
++}
++static bool select_level(const struct v164_arc_table *t,uint32_t min,uint32_t *index)
++{
++    for(uint32_t i=0;i<t->count;i++)if(t->level[i]>=min){*index=i;return true;}
++    return false;
++}
++enum vg2_result v164_aggregate(const struct v164_arc_table t[V164_RAILS],
++    const struct v164_client *clients,size_t count,struct v164_aggregate *out)
++{
++    if(!out)return VG2_ARGUMENT;zero(out,sizeof(*out));
++    if((!clients&&count)||count>V164_MAX_CLIENTS)return VG2_ARGUMENT;
++    enum vg2_result result=valid_tables(t);if(result!=VG2_OK)return result;
++    uint32_t max[2][V164_RAILS]={{0}},valid[2]={0},enabled[2]={0};
++    for(size_t c=0;c<count;c++){
++        const struct v164_client *x=clients+c;
++        if(!x->key||!x->sets||(x->sets&~3u)||(x->valid_rails&~RAIL_MASK)||
++            (x->enabled_rails&~x->valid_rails))return VG2_ARGUMENT;
++        for(size_t p=0;p<c;p++)if(clients[p].key==x->key)return VG2_ARGUMENT;
++        for(unsigned r=0;r<V164_RAILS;r++){
++            if(!(x->valid_rails&BIT(r)))continue;
++            uint32_t index=0;
++            if(x->min_level[r]>UINT16_MAX||!select_level(t+r,x->min_level[r],&index))return VG2_RANGE;
++            for(unsigned set=0;set<2;set++)if(x->sets&BIT(set)){
++                if(index>max[set][r])max[set][r]=index;
++                valid[set]|=BIT(r);enabled[set]|=x->enabled_rails&BIT(r);
++            }
++        }
++    }
++    struct v164_aggregate a={0};
++    for(unsigned set=0;set<2;set++)for(unsigned r=0;r<V164_RAILS;r++){
++        if(!(valid[set]&BIT(r)))continue;
++        uint32_t index=max[set][r];
++        /* Native max(level) and max(pseudo-enable), THEN mask level if all off.
++         * A disabled client's high cached level still matters if a peer is on. */
++        if(!t[r].level[0]&&!(enabled[set]&BIT(r)))index=0;
++        a.selector[set][r]=index;a.level[set][r]=t[r].level[index];a.valid_rails[set]|=BIT(r);
++        if(r+1u<V164_RAILS&&a.level[set][r]){
++            uint32_t parent=0;
++            /* CurrentDT dropout int=-1. Never unsigned-wrap an off level. */
++            if(!select_level(t+r+1,a.level[set][r]-1u,&parent))return VG2_RANGE;
++            if(parent>max[set][r+1])max[set][r+1]=parent;
++            valid[set]|=BIT(r+1);enabled[set]|=BIT(r+1);
++        }
++    }
++    *out=a;return VG2_OK;
++}
++enum vg2_result v164_bootstrap_plan(const struct v164_arc_table t[V164_RAILS],
++    const struct v164_client *known,size_t n,uint32_t unknown,struct v164_plan *out)
++{
++    if(!out)return VG2_ARGUMENT;zero(out,sizeof(*out));
++    if((!known&&n)||n>=V164_MAX_CLIENTS)return VG2_ARGUMENT;
++    struct v164_client clients[V164_MAX_CLIENTS];
++    for(size_t i=0;i<n;i++)clients[i]=known[i];
++    uint32_t key=UINT32_MAX;
++    for(size_t i=0;i<n;i++)if(known[i].key==key)return VG2_ARGUMENT;
++    clients[n]=(struct v164_client){.key=key,.sets=3,.min_level={384,384,384},
++        .valid_rails=RAIL_MASK,.enabled_rails=RAIL_MASK};
++    enum vg2_result r=v164_aggregate(t,clients,n+1,&out->desired);
++    if(r!=VG2_OK){zero(out,sizeof(*out));return r;}
++    out->ordered_rail[0]=V164_RAIL_MXC;out->ordered_rail[1]=V164_RAIL_MX;
++    out->ordered_rail[2]=V164_RAIL_CX;out->proxy_min_level=384;
++    out->unknown_clients=unknown;out->requires_floor_handoff=true;
++    /* Pure desired votes cannot authorize a write, even with count==0. */
++    return unknown?VG2_MISSING:VG2_OK;
++}
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_dependencies.h
+@@ -0,0 +1,100 @@
++#ifndef VENUS_GMU_DEPENDENCIES164_H
++#define VENUS_GMU_DEPENDENCIES164_H
++#include "venus_gmu_power.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define V164_XNU_DEFAULT_ENABLED 0
++#define V164_ARC_LEVELS 16u
++#define V164_MAX_CLIENTS 32u
++#define V164_XO_NOMINAL_HZ 19200000u
++#define V164_GPLL0_NOMINAL_HZ 600000000u
++#define V164_GPLL0_DIV_NOMINAL_HZ 300000000u
++#define V164_PLL_WORDS 7u
++struct v163_scope;
++struct v164_ref; /* private boot-local observation; not itself a hardware grant */
++enum v164_capability { V164_GPLL0=1u, V164_XO=2u, V164_CX=4u,
++    V164_MX=8u, V164_MXC=16u, V164_GMU_HUB=32u, V164_SMMU_BUS=64u };
++#define V164_161_REQUIRED (V164_GPLL0|V164_XO|V164_CX|V164_MX|V164_MXC)
++enum v164_missing { V164_NO_HLOS_FLOOR_HANDOFF=1u,
++    V164_NO_ROOT_CLOCK_OWNER=2u, V164_NO_HUB_OWNER=4u,
++    V164_NO_SMMU_BUS_OWNER=8u };
++/* MODE, L, USER_CTL, OPMODE, ALPHA, GPLL0 vote (52018), GPU leaf vote
++ * (52000). Raw vote words are evidence only. They do not create a vote owner. */
++struct v164_pll_raw { uint32_t words[V164_PLL_WORDS]; };
++struct v164_pll_decoded {
++    uint32_t main_hz, div_hz, reference_nominal_hz;
++    bool output_enabled, locked, vote_mode, apps_vote_observed;
++};
++struct v164_arc_table { uint16_t level[V164_ARC_LEVELS]; uint32_t count, address; };
++enum v164_rail { V164_RAIL_CX, V164_RAIL_MX, V164_RAIL_MXC, V164_RAILS };
++struct v164_client {
++    uint32_t key, sets, min_level[V164_RAILS]; /* sets: active=1, sleep=2 */
++    uint32_t valid_rails, enabled_rails; /* cached level / pseudo-enable bits */
++};
++struct v164_aggregate {
++    uint32_t selector[2][V164_RAILS], level[2][V164_RAILS];
++    uint32_t valid_rails[2];
++};
++/* Pure proposals are data only. Unknown inherited-client state remains
++ * explicit; this interface neither submits votes nor authorizes a pin. */
++struct v164_plan {
++    struct v164_aggregate desired;
++    uint32_t ordered_rail[V164_RAILS]; /* MXC, MX, CX for raising/bootstrap */
++    uint32_t proxy_min_level, unknown_clients;
++    bool requires_floor_handoff;
++};
++struct v164_observation {
++    struct v161_identity identity;
++    struct v164_pll_raw first, second;
++    struct v164_pll_decoded pll;
++    struct v164_arc_table rails[V164_RAILS];
++    uint64_t sampled_at_us;
++    uint32_t missing, held_capabilities; /* this revision always holds zero */
++};
++struct v164_dependency_view {
++    const struct v164_ref *reference;
++    const struct v163_root_ref *owner;
++    const struct v161_identity *identity;
++    uint64_t sampled_at_us;
++    uint32_t held_capabilities, missing;
++};
++enum vg2_result v164_pll_decode(const struct v164_pll_raw *, uint32_t nominal_xo_hz,
++    struct v164_pll_decoded *);
++bool v164_pll_stable(const struct v164_pll_raw *, const struct v164_pll_raw *);
++enum vg2_result v164_arc_from_resource(const struct vgr_resource *, struct v164_arc_table *);
++/* Input is the exact immutable157 snapshot. Strict narrow mxc.lvl lookup;
++ * duplicate agreement, entry/aux boundaries, ARC table and source checked. */
++enum vg2_result v164_mxc_decode(const uint8_t *, size_t, struct v164_arc_table *);
++enum vg2_result v164_aggregate(const struct v164_arc_table [V164_RAILS],
++    const struct v164_client *, size_t, struct v164_aggregate *);
++enum vg2_result v164_bootstrap_plan(const struct v164_arc_table [V164_RAILS],
++    const struct v164_client *, size_t, uint32_t unknown_client_count, struct v164_plan *);
++/* Actual XNU observer, no boot caller. Requires exact venus=1 and
++ * venusgmudependencies=1, genuine held163 scope, private live snapshot and
++ * whole-call deadline. Maps only two GCC16KiB windows; performs14 reads,
++ * no MMIO writes. Storage/mappings remain retained even on error.
++ * OK publishes evidence, NEVER rail/clock readiness or a retained HW pin. */
++enum vg2_result v164_xnu_observe(bool enabled, const struct v163_scope *,
++    const struct v161_session *, const struct v161_identity *,
++    const struct vgr_live_ref *, uint64_t deadline_us, const struct v164_ref **);
++enum vg2_result v164_observation_query(const struct v164_ref *, const struct v163_scope *,
++    const struct v161_session *, const struct v161_identity *, const struct vgr_live_ref *,
++    struct v164_observation *, uint64_t deadline_us);
++/*165/composite broker gate: OK would require genuine retained provider pins
++ * covering every requested capability under this entire163 execution scope.
++ * No production floor/clock-owner producer exists in this read-only revision:
++ * valid observations therefore return MISSING, held_capabilities=0.
++ * Neither caller booleans, tables, cached observations nor token addresses
++ * can mint those pins. There is no public setter/constructor/release/undo. */
++enum vg2_result v164_dependencies_query(const struct v164_ref *, const struct v163_scope *,
++    const struct v161_session *, const struct v161_identity *, const struct vgr_live_ref *,
++    uint32_t required_capabilities, struct v164_dependency_view *, uint64_t deadline_us);
++/* Thin161 callback: context is the genuine164 reference, scope is canonical163.
++ * Returns MISSING until the missing retained providers are implemented. */
++enum vg2_result v164_v161_dependencies(void *context, const void *scope,
++    const struct v161_binding *, struct v161_dependencies *, uint64_t deadline_us);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_dependencies_xnu.c
+@@ -0,0 +1,192 @@
++/*164 real source-private read-only producer. No automatic entry, no write API.
++ * An observed enabled clock is not a retained clock/voltage-owner reference. */
++#include "venus_gmu_dependencies.h"
++#include "venus_gmu_transports.h"
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(VENUS_DEPENDENCIES_HOST_TEST)
++#ifdef VENUS_DEPENDENCIES_HOST_TEST
++#include "venus_dependencies_test_shim.h"
++#else
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++extern vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
++#endif
++#define WINDOW_BYTES 0x4000u /* actual XNU SWEET CPU VM page */
++#define GCC_PA UINT64_C(0x00100000)
++#define GCC_VOTES_PA UINT64_C(0x00150000)
++#define LOCAL_BUDGET_US 100000u
++#define MISSING_ALL (V164_NO_HLOS_FLOOR_HANDOFF|V164_NO_ROOT_CLOCK_OWNER|V164_NO_HUB_OWNER|V164_NO_SMMU_BUS_OWNER)
++struct v164_ref { uint32_t source_private; };
++static struct {
++    unsigned state; /* NEW0 -> COLLECTING1 -> immutable READY2/FAILED3 */
++    enum vg2_result failure;
++    const struct v163_root_ref *owner;
++    const struct v161_session *session;
++    const struct vgr_live_ref *live;
++    const struct vgr_report *resources;
++    vm_offset_t gcc, votes;
++    struct v164_observation observation;
++} registry;
++static const struct v164_ref private_ref={164u};
++static void zero(void *p,size_t n)
++{ uint8_t *b=p;for(size_t i=0;i<n;i++)b[i]=0; }
++static bool equal(const uint8_t *a,const uint8_t *b,size_t n)
++{ for(size_t i=0;i<n;i++)if(a[i]!=b[i])return false;return true; }
++static bool identity_equal(const struct v161_identity *a,const struct v161_identity *b)
++{
++    return a&&b&&a->epoch==b->epoch&&a->run_nonce==b->run_nonce&&a->p2_session==b->p2_session&&
++        equal(a->boot_id,b->boot_id,16)&&equal(a->observation_digest,b->observation_digest,32);
++}
++static bool now(uint64_t *us)
++{
++    uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);*us=ns/1000u;return ns!=0;
++}
++static enum vg2_result tick(uint64_t end,uint64_t *previous)
++{
++    uint64_t current=0;
++    if(!now(&current)||current<*previous)return VG2_CLOCK;
++    *previous=current;return current>=end?VG2_TIMEOUT:VG2_OK;
++}
++static uint32_t read_word(vm_offset_t base,uint32_t offset)
++{
++#ifdef VENUS_DEPENDENCIES_HOST_TEST
++    return v164_test_read(base,offset);
++#else
++    uint32_t value=*(const volatile uint32_t *)(base+offset);
++    __asm__ volatile("dmb oshld" ::: "memory");return value;
++#endif
++}
++static enum vg2_result collect(struct v164_pll_raw *raw,uint64_t end,uint64_t *previous)
++{
++    static const uint32_t offsets[V164_PLL_WORDS]={0,4,0x0c,0x38,0x40,0x2018,0x2000};
++    for(unsigned i=0;i<V164_PLL_WORDS;i++){
++        enum vg2_result r=tick(end,previous);if(r!=VG2_OK)return r;
++        raw->words[i]=read_word(i<5?registry.gcc:registry.votes,offsets[i]);
++    }
++    return tick(end,previous);
++}
++static enum vg2_result fail(enum vg2_result r)
++{
++    registry.failure=r;__atomic_store_n(&registry.state,3u,__ATOMIC_RELEASE);return r;
++}
++static enum vg2_result borrow(const struct v163_scope *scope,const struct v161_session *session,
++    const struct v161_identity *identity,const struct vgr_live_ref *live,
++    struct v163_scope_view *view,uint64_t end)
++{
++    if(!scope||!session||!identity||!live||!view)return VG2_ARGUMENT;
++    enum vg2_result r=v163_scope_query(scope,session,identity,live,view,end);
++    if(r!=VG2_OK)return r;
++    if(!view->root||view->live_resources!=live||!view->resources||
++        !identity_equal(identity,view->identity))return VG2_STALE;
++    return VG2_OK;
++}
++enum vg2_result v164_xnu_observe(bool enabled,const struct v163_scope *scope,
++    const struct v161_session *session,const struct v161_identity *identity,
++    const struct vgr_live_ref *live,uint64_t end,const struct v164_ref **out)
++{
++    if(!out)return VG2_ARGUMENT;*out=NULL;
++    unsigned venus=0,on=V164_XNU_DEFAULT_ENABLED;
++    if(!enabled)return VG2_DISABLED;
++    (void)PE_parse_boot_argn("venus",&venus,sizeof(venus));
++    (void)PE_parse_boot_argn("venusgmudependencies",&on,sizeof(on));
++    if(venus!=1||on!=1)return VG2_DISABLED;
++    uint64_t previous=0;enum vg2_result r=tick(end,&previous);
++    if(r!=VG2_OK)return r;
++    uint64_t local=previous>UINT64_MAX-LOCAL_BUDGET_US?UINT64_MAX:previous+LOCAL_BUDGET_US;
++    if(end>local)end=local;
++    struct v163_scope_view view={0};r=borrow(scope,session,identity,live,&view,end);
++    if(r!=VG2_OK)return r;
++    unsigned state=__atomic_load_n(&registry.state,__ATOMIC_ACQUIRE);
++    if(state==2u){
++        if(view.root!=registry.owner||live!=registry.live||view.resources!=registry.resources||
++            !identity_equal(identity,&registry.observation.identity))return VG2_STALE;
++        *out=&private_ref;return VG2_OK; /* same immutable evidence, no new reads */
++    }
++    if(state==3u)return registry.failure;
++    unsigned expected=0;
++    if(!__atomic_compare_exchange_n(&registry.state,&expected,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return VG2_AGAIN;
++    registry.owner=view.root;registry.session=session;registry.live=live;registry.resources=view.resources;
++    registry.observation.identity=*identity;registry.observation.missing=MISSING_ALL;
++    const struct vgr_report *resources=NULL;const uint8_t *snapshot=NULL;size_t bytes=0;
++    if(venus_gpu_resources_live_view(live,&resources,&snapshot,&bytes)!=VGR_OK||
++        resources!=view.resources||!snapshot||bytes!=VGR_DB_BYTES)return fail(VG2_STALE);
++    r=v164_arc_from_resource(&resources->resources[1],&registry.observation.rails[V164_RAIL_CX]);
++    if(r!=VG2_OK)return fail(r);
++    r=v164_arc_from_resource(&resources->resources[2],&registry.observation.rails[V164_RAIL_MX]);
++    if(r!=VG2_OK)return fail(r);
++    r=v164_mxc_decode(snapshot,bytes,&registry.observation.rails[V164_RAIL_MXC]);
++    if(r!=VG2_OK)return fail(r);
++    struct v164_aggregate table_check;
++    r=v164_aggregate(registry.observation.rails,NULL,0,&table_check);if(r!=VG2_OK)return fail(r);
++    r=tick(end,&previous);if(r!=VG2_OK)return fail(r);
++    /* Map READ only. Allocation is not a promised hard realtime operation;
++     * recheck deadline after each map before performing any Device read. */
++    registry.gcc=ml_io_map_with_prot((vm_offset_t)GCC_PA,WINDOW_BYTES,VM_PROT_READ);
++    if(!registry.gcc)return fail(VG2_IO);
++    r=tick(end,&previous);if(r!=VG2_OK)return fail(r);
++    registry.votes=ml_io_map_with_prot((vm_offset_t)GCC_VOTES_PA,WINDOW_BYTES,VM_PROT_READ);
++    if(!registry.votes)return fail(VG2_IO);
++    r=collect(&registry.observation.first,end,&previous);if(r!=VG2_OK)return fail(r);
++    r=collect(&registry.observation.second,end,&previous);if(r!=VG2_OK)return fail(r);
++    if(!v164_pll_stable(&registry.observation.first,&registry.observation.second))return fail(VG2_STALE);
++    r=v164_pll_decode(&registry.observation.second,V164_XO_NOMINAL_HZ,&registry.observation.pll);
++    /* A transitional register tuple does not trigger an automatic retry. */
++    if(r!=VG2_OK)return fail(r==VG2_AGAIN?VG2_STALE:r);
++    if(!registry.observation.pll.output_enabled||!registry.observation.pll.locked||
++        registry.observation.pll.main_hz!=V164_GPLL0_NOMINAL_HZ||
++        registry.observation.pll.div_hz!=V164_GPLL0_DIV_NOMINAL_HZ)return fail(VG2_MISSING);
++    r=tick(end,&previous);if(r!=VG2_OK)return fail(r);
++    registry.observation.sampled_at_us=previous;
++    /* No GPIO/GDSC/HUB/SMMU read, no inferred floor, no new vote ownership. */
++    __atomic_store_n(&registry.state,2u,__ATOMIC_RELEASE);*out=&private_ref;return VG2_OK;
++}
++static enum vg2_result query(const struct v164_ref *ref,const struct v163_scope *scope,
++    const struct v161_session *session,const struct v161_identity *id,const struct vgr_live_ref *live,
++    struct v163_scope_view *view,uint64_t end)
++{
++    if(ref!=&private_ref)return VG2_ARGUMENT;
++    if(__atomic_load_n(&registry.state,__ATOMIC_ACQUIRE)!=2u)return VG2_MISSING;
++    enum vg2_result r=borrow(scope,session,id,live,view,end);if(r!=VG2_OK)return r;
++    if(view->root!=registry.owner||live!=registry.live||view->resources!=registry.resources||
++        !identity_equal(id,&registry.observation.identity))return VG2_STALE;
++    return VG2_OK;
++}
++enum vg2_result v164_observation_query(const struct v164_ref *ref,const struct v163_scope *scope,
++    const struct v161_session *session,const struct v161_identity *id,const struct vgr_live_ref *live,
++    struct v164_observation *out,uint64_t end)
++{
++    if(!out)return VG2_ARGUMENT;zero(out,sizeof(*out));
++    struct v163_scope_view view={0};enum vg2_result r=query(ref,scope,session,id,live,&view,end);
++    if(r==VG2_OK)*out=registry.observation;return r;
++}
++enum vg2_result v164_dependencies_query(const struct v164_ref *ref,const struct v163_scope *scope,
++    const struct v161_session *session,const struct v161_identity *id,const struct vgr_live_ref *live,
++    uint32_t required,struct v164_dependency_view *out,uint64_t end)
++{
++    if(!out)return VG2_ARGUMENT;zero(out,sizeof(*out));
++    if(!required||(required&~127u))return VG2_ARGUMENT;
++    struct v163_scope_view view={0};enum vg2_result r=query(ref,scope,session,id,live,&view,end);
++    if(r!=VG2_OK)return r;
++    *out=(struct v164_dependency_view){.reference=ref,.owner=view.root,
++        .identity=&registry.observation.identity,.sampled_at_us=registry.observation.sampled_at_us,
++        .held_capabilities=0,.missing=registry.observation.missing};
++    /* Deliberate integration boundary: this revision has no floor/clock owner
++     * minting path, so no cached value can promote observation into a lease. */
++    return VG2_MISSING;
++}
++enum vg2_result v164_v161_dependencies(void *context,const void *scope,
++    const struct v161_binding *binding,struct v161_dependencies *out,uint64_t end)
++{
++    if(!out)return VG2_ARGUMENT;zero(out,sizeof(*out));
++    if(!binding)return VG2_ARGUMENT;
++    struct v164_dependency_view view={0};
++    if(context!=&private_ref)return VG2_ARGUMENT;
++    if(__atomic_load_n(&registry.state,__ATOMIC_ACQUIRE)!=2u)return VG2_MISSING;
++    if(binding->owner_root!=registry.owner||binding->shared_owner!=registry.owner||
++        binding->resources!=registry.resources)return VG2_STALE;
++    return v164_dependencies_query(context,scope,registry.session,
++        &binding->identity,binding->live_resources,V164_161_REQUIRED,&view,end);
++}
++#endif

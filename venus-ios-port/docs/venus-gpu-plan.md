@@ -132,3 +132,19 @@ would only be a boot shim plus software rendering. The current hardware
 acceptance remains G0. Default-off GMU/HFI protocol and native vote
 constructors have passed host validation and CI compilation; the live resource
 owner, firmware execution and renderer are not yet accepted.
+
+The 0163 transport keeps the existing touch driver's apps-RSC serializer and
+requires its actual completion plus a private, stable cmd-db snapshot. Its
+QMP channel handshake and fresh request cookies are separate from immutable
+resource data. The 0164 provider currently observes fixed GPLL0 rates and the
+CX→MX→MXC ARC chain; it returns MISSING with no retained power capabilities.
+These dormant sources passed full-kernel build, every-patch checks and Linux
+validation in CI run41332186914. Neither component has been invoked on the phone.
+
+Parent rails/XO/GPLL0 must be held before local GMU/HUB clocks are prepared.
+Requiring an already enabled HUB at that earlier dependency stage creates a
+bootstrap cycle. SMMU and firmware execution still require the actual later
+HUB and bus owner. A future retained ACTIVE proxy follows the source-derived
+384-level policy and must explicitly record transition from unknown old Apps
+votes; it must not claim that this proves old requests cannot decrease. Sleep
+and wake votes, deep sleep and resume are separate unimplemented ownership.

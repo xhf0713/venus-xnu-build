@@ -33,6 +33,16 @@
   后解除 CM3 reset。主机测试及组合补丁回放通过，但没有初始化调用者或硬件
   owner，GPU 仍关闭。0137 规范化为平衡上下文后，最终 UFS 源码字节未变，
   此前的 Linux validate 失败已消除。资料 194 文件已校验备份。
+- **0163–0164 完整 CI 已通过**：commit `79ddb1af`、run `41332186914`，
+  build、所有补丁检查和 Linux validate 均成功。163 提供真实 QMP 与现有 `rh_lock` 下的 ACTIVE
+  ARC/BCM 传输；原触控十类读写 trace 相同，真实完成后才发布私有凭据。
+  164 只读 GPLL0 与 CX→MX→MXC 资源，依赖查询仍为 `MISSING/held=0`。
+  bootstrap 要求仅 GPLL0/XO/CX/MX/MXC，GMU/HUB 和 SMMU 总线留到后续阶段，
+  避免初始化依赖循环。全部候选源码回放逐字节一致；164 额外仅注册两个 BSD
+  object，尚无调用入口。488 个源码、回执和整合文件已校验备份。
+- 当前 FASTBOOT/ADB 只读枚举均为空。手机最后一次已知操作仍为上述 A78 启动；
+  屏幕反馈、Recovery 回读、X1 和八核试验均未完成。SMMU 适配、只读入口和实际
+  供电持有正在独立实现，未调用、未上机，不得以主机测试替代 GPU 验收。
 - 八核镜像已离线准备并由主控独立解包核验，复用精确 CI158 内核，参数为
   `cpumask=0xff`、无 `cpus`、`venusxcall=0`。工具有 253 个定向检查；实际
   部署门控仍为 false，缺 A78、X1 双读日志和用户交互验收，不得提前部署。

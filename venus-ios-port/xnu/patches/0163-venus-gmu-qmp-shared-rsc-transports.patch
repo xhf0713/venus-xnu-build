@@ -1,0 +1,949 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -118,6 +118,9 @@
+ bsd/dev/venus_gpu/venus_hfi_v2.c	standard
+ bsd/dev/venus_gpu/venus_sha256.c	standard
+ bsd/dev/venus_gpu/venus_gmu_power.c	standard
++bsd/dev/venus_gpu/venus_gmu_transport_common.c	standard
++bsd/dev/venus_gpu/venus_gmu_transport_qmp.c	standard
++bsd/dev/venus_gpu/venus_gmu_transport_rsc.c	standard
+ bsd/dev/venus_gpu_votes/venus_gmu_votes.c	standard
+ bsd/dev/venus_fts_events.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -460,6 +460,9 @@
+ 	struct vr_tcs_snapshot tcs[RH_NORMAL_N];
+ };
+ static bool vr_attempted;
++/* Boot-local producer: published only by the real successful L2C path. */
++static unsigned vr_touch_complete;
++
+ /* Venus live GICv3 DT and apps-RSC drv2 interrupt: SPI5 => INTID37.
+  * Keep the already enabled RSC completion source observable; prevent CPU
+  * delivery of an NS-visible interrupt at the existing GIC mask instead.
+@@ -778,6 +781,9 @@
+ 	uint32_t current_irq_enable = rh_read(rh_tcs, RH_IRQ_EN);
+ 	if (current_irq_enable != irq_enable || !vr_ns_irq_quiet(false)) { error = EIO; goto out; }
+ 	rh_poisoned = false;
++	/* All three fresh ACKs, restore and final IRQ/GIC checks completed.
++	 * No further RSC write follows this publication. rh_lock is still held. */
++	__atomic_store_n(&vr_touch_complete, 1u, __ATOMIC_RELEASE);
+ 	printf("VENUS RPMH: ldoc2 ACTIVE votes ACKed 1800mV/HPM7/enable1; voltage and touch still require hardware evidence\n");
+ 	error = 0;
+ out:
+@@ -785,4 +791,288 @@
+ 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+ 	return error;
+ }
++/*163: sole existing apps-DRV owner extension. Everything above, including
++ * actual L2C writes/locks/error behavior, is retained. No init caller here. */
++#include <dev/venus_gpu/venus_gmu_transport_internal.h>
++#include <dev/venus_gpu/venus_sha256.h>
++#include <dev/venus_gpu_votes/venus_gmu_votes.h>
++#ifndef VENUS_RPMH_HOST_TEST
++#include <kern/thread.h>
++#endif
++struct v163_root_ref { uint64_t epoch; };
++struct v163_scope {
++    const struct v163_root_ref *root;
++    const struct v163_scope *parent;
++    uintptr_t thread;
++    uint64_t serial, end_us;
++    unsigned children;
++    bool active, derived;
++};
++static struct {
++    unsigned lifecycle, stop;
++    struct v163_root_ref root;
++    const struct v161_session *session;
++    const struct vgr_live_ref *source;
++    const struct v163_scope *active;
++    struct v163_scope scopes[V163_MAX_SCOPES];
++    unsigned used;
++    vm_offset_t msgram, ipcc;
++    struct v163_engine engine;
++    struct vgv_plan source_plan;
++} rh_gpu;
++static uintptr_t rh_gpu_thread(void)
++{
++#ifdef VENUS_RPMH_HOST_TEST
++    return venus_rpmh_test_current_thread();
++#else
++    return (uintptr_t)current_thread();
++#endif
++}
++static bool rh_gpu_clock(void *unused,uint64_t *us)
++{
++    uint64_t ns=0;(void)unused;
++    if(!us)return false;
++    absolutetime_to_nanoseconds(mach_absolute_time(),&ns);*us=ns/1000u;return true;
++}
++static bool rh_gpu_identity(const struct v161_identity *a,const struct v161_identity *b)
++{
++    return a&&b&&a->epoch==b->epoch&&a->run_nonce==b->run_nonce&&a->p2_session==b->p2_session&&
++        !memcmp(a->boot_id,b->boot_id,sizeof(a->boot_id))&&
++        !memcmp(a->observation_digest,b->observation_digest,sizeof(a->observation_digest));
++}
++static bool rh_gpu_scope_known(const struct v163_scope *s)
++{
++    uintptr_t address=(uintptr_t)s,base=(uintptr_t)rh_gpu.scopes;
++    return address>=base&&address-base<sizeof(rh_gpu.scopes)&&
++        (address-base)%sizeof(rh_gpu.scopes[0])==0;
++}
++static bool rh_gpu_owned(const void *token)
++{
++    const struct v163_scope *s=token;
++    if(!rh_gpu_scope_known(s)||!__atomic_load_n(&s->active,__ATOMIC_ACQUIRE)||
++        s->thread!=rh_gpu_thread()||s->root!=&rh_gpu.root||!s->serial||
++        !__atomic_load_n(&rh_lock,__ATOMIC_ACQUIRE))return false;
++    if(s->parent) {
++        if(s->parent!=rh_gpu.active||!__atomic_load_n(&s->parent->active,__ATOMIC_ACQUIRE)||!s->parent->children)return false;
++    } else if(s!=rh_gpu.active)return false;
++    return true;
++}
++static bool rh_gpu_guard(const void *token,uint64_t end)
++{
++    const struct v163_scope *s=token;uint64_t now;
++    return rh_gpu_owned(token)&&!__atomic_load_n(&rh_gpu.stop,__ATOMIC_ACQUIRE)&&!rh_poisoned&&
++        end&&end<=s->end_us&&rh_gpu_clock(NULL,&now)&&now>=rh_gpu.engine.last_us&&now<end;
++}
++static enum vg2_result rh_gpu_enter(const struct v163_scope *scope,uint64_t end)
++{
++    uint64_t now;
++    if(!rh_gpu_owned(scope))return VG2_STATE;
++    if(rh_poisoned||rh_gpu.engine.poisoned)return VG2_IO;
++    if(__atomic_load_n(&rh_gpu.stop,__ATOMIC_ACQUIRE))return VG2_STATE;
++    if(!end||end>scope->end_us)return VG2_STATE;
++    if(!rh_gpu_clock(NULL,&now)||now<rh_gpu.engine.last_us) {
++        v163_fail(&rh_gpu.engine,VG2_CLOCK);
++        if(rh_gpu.engine.poisoned)rh_poisoned=true;
++        return VG2_CLOCK;
++    }
++    if(now>=end) {
++        v163_fail(&rh_gpu.engine,VG2_TIMEOUT);
++        if(rh_gpu.engine.poisoned)rh_poisoned=true;
++        return VG2_TIMEOUT;
++    }
++    rh_gpu.engine.last_us=now;
++    return VG2_OK;
++}
++static vm_offset_t rh_gpu_base(uint64_t pa)
++{
++    if(pa>=V163_MSGRAM_PA&&pa-V163_MSGRAM_PA<V163_MSGRAM_BYTES)
++        return rh_gpu.msgram+(vm_offset_t)(pa-V163_MSGRAM_PA);
++    if(pa>=V163_IPCC_PA&&pa-V163_IPCC_PA<0x1000u)
++        return rh_gpu.ipcc+(vm_offset_t)(pa-V163_IPCC_PA);
++    if(pa>=RH_TCS_PA&&pa-RH_TCS_PA<RH_TCS_SIZE)return rh_tcs+(vm_offset_t)(pa-RH_TCS_PA);
++    if(pa==RH_RSC_PA||pa==RH_RSC_PA+4u||pa==RH_RSC_PA+12u)return rh_rsc+(vm_offset_t)(pa-RH_RSC_PA);
++    if(pa>=VR_GICD_PA&&pa-VR_GICD_PA<VR_GICD_SIZE)return vr_gicd+(vm_offset_t)(pa-VR_GICD_PA);
++    return 0;
++}
++static bool rh_gpu_read32(void *unused,const void *token,uint64_t pa,uint32_t *value,uint64_t end)
++{
++    vm_offset_t address;(void)unused;
++    if(!value||(pa&3u)||!rh_gpu_guard(token,end)||(address=rh_gpu_base(pa))==0)return false;
++    /* No generic exported read API; this callback is private to pinned engines. */
++    *value=rh_read(address,0);return rh_gpu_guard(token,end);
++}
++static bool rh_gpu_writable(uint64_t pa,uint32_t value)
++{
++    struct v163_engine *e=&rh_gpu.engine;
++    if(pa==V163_IPCC_PA+0x0cu)return value==0u;
++    if(pa>=V163_MSGRAM_PA&&pa-V163_MSGRAM_PA<V163_MSGRAM_BYTES) {
++        uint32_t off=(uint32_t)(pa-V163_MSGRAM_PA);
++        return off==16u||off==24u||(off>=36u&&off<=56u)||
++            (e->local_offset>=64u&&(off==e->local_offset||
++            (off>=e->local_offset+4u&&off-e->local_offset-4u<V163_QMP_WIRE_BYTES)));
++    }
++    if(pa==V163_TCS_PA+RH_IRQ_CLEAR) {
++        for(unsigned i=0;i<V163_RSC_TXNS;++i)
++            if(e->rsc[i].state!=V163_R_DONE&&e->rsc[i].state!=V163_R_NEW&&
++                e->rsc[i].cookie&&e->rsc[i].ack_us&&value==(1u<<e->rsc[i].chosen))return true;
++        return false;
++    }
++    if(pa>=V163_TCS_PA&&pa-V163_TCS_PA<2u*V163_TCS_STRIDE) {
++        uint32_t off=(uint32_t)(pa-V163_TCS_PA),slot=off/V163_TCS_STRIDE,reg=off%V163_TCS_STRIDE;
++        for(unsigned i=0;i<V163_RSC_TXNS;++i) {
++            struct v163_rsc_tx *t=&e->rsc[i];
++            if(!t->cookie||t->chosen!=slot||t->state==V163_R_DONE)continue;
++            if(reg==RH_CONTROL)return value==0u||value==RH_AMC_EN||value==(RH_AMC_EN|RH_TRIGGER);
++            if(reg==RH_ENABLE)return value==0u||value==((1u<<t->count)-1u);
++            for(unsigned c=0;c<t->count;++c) {
++                uint32_t word=reg-c*V163_CMD_STRIDE;
++                if(word<RH_MSGID||word>RH_DATA||(word-RH_MSGID)%4u)continue;
++                unsigned index=(word-RH_MSGID)/4u;
++                uint32_t expected=index==0u?(8u|(1u<<16)|((t->wait_mask&(1u<<c))?(1u<<8):0u)):
++                    index==1u?t->addr[c]:t->data[c];
++                if(value==expected||(t->ack_us&&value==t->saved[c][index]))return true;
++            }
++        }
++    }
++    return false; /* No GIC, IRQ_ENABLE, WAIT, SLEEP/WAKE, PLL or voltage MMIO. */
++}
++static bool rh_gpu_write32(void *unused,const void *token,uint64_t pa,uint32_t value,uint64_t end)
++{
++    vm_offset_t address;(void)unused;
++    if((pa&3u)||!rh_gpu_guard(token,end)||!rh_gpu_writable(pa,value)||(address=rh_gpu_base(pa))==0)return false;
++    rh_write(address,0,value);return rh_gpu_guard(token,end);
++}
++enum vg2_result v163_xnu_register(bool enabled,const struct v161_session *session,
++    const struct v161_identity *identity,const struct vgr_live_ref *source,
++    const struct v163_root_ref **root)
++{
++    unsigned venus=0,gate=0;const struct vgr_report *report=NULL;const uint8_t *snapshot=NULL;
++    size_t bytes=0;uint8_t digest[32];enum vg2_result result=VG2_MISSING;uint64_t now,reg_end;
++    if(root)*root=NULL;
++    PE_parse_boot_argn("venus",&venus,sizeof(venus));PE_parse_boot_argn("venusgmutransports",&gate,sizeof(gate));
++    if(!enabled||venus!=1u||gate!=1u)return VG2_DISABLED;
++    if(!session||!identity||!identity->p2_session||!identity->epoch||!identity->run_nonce||!root)return VG2_ARGUMENT;
++    unsigned boot_nonzero=0;
++    for(unsigned i=0;i<sizeof(identity->boot_id);++i)boot_nonzero|=identity->boot_id[i];
++    if(!boot_nonzero)return VG2_ARGUMENT;
++    if(__atomic_exchange_n(&rh_lock,1u,__ATOMIC_ACQUIRE))return VG2_AGAIN;
++    if(__atomic_load_n(&rh_gpu.lifecycle,__ATOMIC_RELAXED)) {result=VG2_STATE;goto out;}
++    if(!__atomic_load_n(&vr_touch_complete,__ATOMIC_ACQUIRE)||rh_poisoned||!rh_tcs||!rh_rsc||!vr_gicd)goto out;
++    if(venus_gpu_resources_live_view(source,&report,&snapshot,&bytes)!=VGR_OK||bytes!=VGR_DB_BYTES)goto out;
++    __atomic_store_n(&rh_gpu.lifecycle,1u,__ATOMIC_RELAXED); /* one-shot, even map/validation failure */
++    if(!rh_gpu_clock(NULL,&now)||now>UINT64_MAX-500000u) {result=VG2_CLOCK;goto out;}
++    reg_end=now+500000u;
++    if(!vg2_sha256(snapshot,bytes,digest)) {result=VG2_HASH;goto out;}
++    if(!rh_gpu_clock(NULL,&now)||now>=reg_end) {result=VG2_TIMEOUT;goto out;}
++    if(memcmp(digest,identity->observation_digest,32)) {result=VG2_HASH;goto out;}
++    struct vgv_input input={report,venus_gmu_votes_native_profile(),NULL,2u};
++    if(venus_gmu_votes_build(&input,&rh_gpu.source_plan,NULL)!=VGV_OK) {result=VG2_FORMAT;goto out;}
++    rh_gpu.source=source;rh_gpu.session=session;rh_gpu.root.epoch=identity->epoch;
++    rh_gpu.msgram=ml_io_map(V163_MSGRAM_PA,V163_MSGRAM_BYTES);
++    rh_gpu.ipcc=ml_io_map(V163_IPCC_PA,0x1000u);
++    if(!rh_gpu.msgram||!rh_gpu.ipcc) {result=VG2_IO;goto out;}
++    if(!rh_gpu_clock(NULL,&now)||now>=reg_end) {result=VG2_TIMEOUT;goto out;}
++    struct v163_engine *e=&rh_gpu.engine;
++    e->resources=report;e->identity=*identity;e->root=&rh_gpu.root;e->ncpt=rh_ncpt;e->next_cookie=1u;
++    e->rsc_id=rh_read(rh_rsc,0);e->rsc_solver=rh_read(rh_rsc,4);e->rsc_config=rh_read(rh_rsc,12);
++    unsigned major=(e->rsc_id>>16)&255u,count=(e->rsc_config>>(6u*RH_DRV))&63u;
++    if((major!=1u&&major!=2u)||e->rsc_solver==UINT32_MAX||e->rsc_config==UINT32_MAX||
++        count<RH_NORMAL_N||count>RH_TCS_SIZE/RH_TCS_STRIDE||
++        ((e->rsc_config>>27)&31u)!=e->ncpt) {result=VG2_FORMAT;goto out;}
++    e->io=(struct v163_reg_io){NULL,rh_gpu_clock,rh_gpu_read32,rh_gpu_write32};
++    /* Native CPU bcm-voter sorts by VCD. Stable ties preserve target array order. */
++    unsigned order[3]={4u,5u,6u};
++    for(unsigned i=1;i<3u;++i)for(unsigned j=i;j>0u&&
++        report->resources[order[j]].bcm_vcd<report->resources[order[j-1u]].bcm_vcd;--j) {
++        unsigned swap=order[j];order[j]=order[j-1u];order[j-1u]=swap;
++    }
++    struct vgv_bcm bcm[3];
++    for(unsigned i=0;i<3u;++i) {
++        const struct vgr_resource *r=&report->resources[order[i]];
++        bcm[i]=(struct vgv_bcm){r->rpmh_address,r->bcm_unit,r->bcm_width,r->bcm_vcd,
++            order[i]==4u?16u:order[i]==5u?4u:0u,order[i]==6u};
++        e->ddr_resource_index[i]=order[i];
++    }
++    if(venus_gmu_bcm_ib_votes(bcm,3u,V161_DDR_MIN_KBPS,e->ddr_data,&e->ddr_wait_mask)!=VGV_OK) {
++        result=VG2_FORMAT;goto out;
++    }
++    if(!rh_gpu_clock(NULL,&now)||now>=reg_end) {result=VG2_TIMEOUT;goto out;}
++    __atomic_store_n(&rh_gpu.lifecycle,2u,__ATOMIC_RELEASE);*root=&rh_gpu.root;result=VG2_OK;
++out:
++    __atomic_store_n(&rh_lock,0u,__ATOMIC_RELEASE);return result;
++}
++enum vg2_result v163_scope_acquire(const struct v163_root_ref *root,
++    const struct v161_session *session,const struct v161_identity *identity,const void *parent,
++    uint64_t end,const struct v163_scope **scope)
++{
++    uint64_t now;bool locked=false;enum vg2_result result=VG2_STATE;
++    if(scope)*scope=NULL;
++    if(!scope||root!=&rh_gpu.root||__atomic_load_n(&rh_gpu.lifecycle,__ATOMIC_ACQUIRE)!=2u||session!=rh_gpu.session||
++        !rh_gpu_identity(identity,&rh_gpu.engine.identity)||!end)return VG2_STATE;
++    if(!rh_gpu_clock(NULL,&now)||now>=end)return VG2_TIMEOUT;
++    if(parent) {
++        if(!rh_gpu_guard(parent,end)||parent!=rh_gpu.active||rh_gpu.active->children||rh_gpu.active->derived)return VG2_STATE;
++    } else {
++        if(__atomic_exchange_n(&rh_lock,1u,__ATOMIC_ACQUIRE))return VG2_AGAIN;
++        locked=true;
++        if(rh_poisoned||rh_gpu.engine.poisoned) {result=VG2_IO;goto out;}
++        if(rh_gpu.active||__atomic_load_n(&rh_gpu.stop,__ATOMIC_ACQUIRE))goto out;
++    }
++    if(rh_gpu.used>=V163_MAX_SCOPES) {result=VG2_LIMIT;goto out;}
++    struct v163_scope *s=&rh_gpu.scopes[rh_gpu.used++];
++    s->root=root;s->parent=parent;s->thread=rh_gpu_thread();s->serial=rh_gpu.used;
++    s->end_us=end;s->children=0u;s->derived=false;
++    __atomic_store_n(&s->active,true,__ATOMIC_RELEASE);
++    if(parent) {((struct v163_scope *)parent)->children++;((struct v163_scope *)parent)->derived=true;}
++    else rh_gpu.active=s;
++    *scope=s;return VG2_OK;
++out:
++    if(locked)__atomic_store_n(&rh_lock,0u,__ATOMIC_RELEASE);
++    return result;
++}
++enum vg2_result v163_scope_release(const struct v163_scope *scope)
++{
++    struct v163_scope *s=(struct v163_scope *)scope;
++    if(!rh_gpu_scope_known(s)||!__atomic_load_n(&s->active,__ATOMIC_ACQUIRE)||s->thread!=rh_gpu_thread()||s->root!=&rh_gpu.root)return VG2_STATE;
++    if(s->children)return VG2_STATE; /* cannot revoke before derived child exits */
++    if(s->parent) {
++        if(s->parent!=rh_gpu.active||!s->parent->children)return VG2_STATE;
++        ((struct v163_scope *)s->parent)->children--;__atomic_store_n(&s->active,false,__ATOMIC_RELEASE);return VG2_OK;
++    }
++    if(scope!=rh_gpu.active)return VG2_STATE;
++    __atomic_store_n(&s->active,false,__ATOMIC_RELEASE);rh_gpu.active=NULL;__atomic_store_n(&rh_lock,0u,__ATOMIC_RELEASE);return VG2_OK;
++}
++enum vg2_result v163_scope_query(const struct v163_scope *scope,
++    const struct v161_session *session,const struct v161_identity *identity,const struct vgr_live_ref *source,
++    struct v163_scope_view *view,uint64_t end)
++{
++    const struct vgr_report *report=NULL;const uint8_t *snapshot=NULL;size_t bytes=0;
++    if(view)*view=(struct v163_scope_view){0};
++    if(!view)return VG2_ARGUMENT;
++    enum vg2_result result=rh_gpu_enter(scope,end);if(result!=VG2_OK)return result;
++    if(session!=rh_gpu.session||!rh_gpu_identity(identity,&rh_gpu.engine.identity)||source!=rh_gpu.source||
++        venus_gpu_resources_live_view(source,&report,&snapshot,&bytes)!=VGR_OK||
++        report!=rh_gpu.engine.resources||bytes!=VGR_DB_BYTES)return VG2_STALE;
++    *view=(struct v163_scope_view){&rh_gpu.root,source,report,&rh_gpu.engine.identity};
++    return VG2_OK;
++}
++void v163_abandon(const struct v163_root_ref *root)
++{if(root==&rh_gpu.root)__atomic_store_n(&rh_gpu.stop,1u,__ATOMIC_RELEASE);}
++static enum vg2_result rh_gpu_result(enum vg2_result result)
++{if(rh_gpu.engine.poisoned)rh_poisoned=true;return result;}
++enum vg2_result v163_qmp_open_step(const struct v163_scope *scope,uint64_t end)
++{enum vg2_result guard=rh_gpu_enter(scope,end);if(guard!=VG2_OK)return guard;return rh_gpu_result(v163_qmp_open_impl(&rh_gpu.engine,scope,end));}
++enum vg2_result v163_qmp_submit(const struct v163_scope *scope,const struct v161_packet *packet,uint64_t *cookie,uint64_t end)
++{if(cookie)*cookie=0;enum vg2_result guard=rh_gpu_enter(scope,end);if(guard!=VG2_OK)return guard;return rh_gpu_result(v163_qmp_submit_impl(&rh_gpu.engine,scope,packet,cookie,end));}
++enum vg2_result v163_qmp_poll(const struct v163_scope *scope,uint64_t cookie,struct v161_delivery *delivery,uint64_t end)
++{if(delivery)*delivery=(struct v161_delivery){0};enum vg2_result guard=rh_gpu_enter(scope,end);if(guard!=VG2_OK)return guard;return rh_gpu_result(v163_qmp_poll_impl(&rh_gpu.engine,scope,cookie,delivery,end));}
++enum vg2_result v163_ddr_submit(const struct v163_scope *scope,uint32_t ab,uint32_t ib,uint64_t *cookie,uint64_t end)
++{if(cookie)*cookie=0;enum vg2_result guard=rh_gpu_enter(scope,end);if(guard!=VG2_OK)return guard;if(ab||ib!=V161_DDR_MIN_KBPS)return VG2_POLICY;return rh_gpu_result(v163_rsc_submit_impl(&rh_gpu.engine,scope,true,cookie,end));}
++enum vg2_result v163_ddr_poll(const struct v163_scope *scope,uint64_t cookie,struct v161_delivery *delivery,uint64_t end)
++{if(delivery)*delivery=(struct v161_delivery){0};enum vg2_result guard=rh_gpu_enter(scope,end);if(guard!=VG2_OK)return guard;return rh_gpu_result(v163_rsc_poll_impl(&rh_gpu.engine,scope,true,cookie,delivery,end));}
++enum vg2_result v163_arc_submit(const struct v163_scope *scope,enum v163_arc_command command,uint64_t *cookie,uint64_t end)
++{if(cookie)*cookie=0;enum vg2_result guard=rh_gpu_enter(scope,end);if(guard!=VG2_OK)return guard;if(command!=V163_ARC_XO_ON)return VG2_MISSING;return rh_gpu_result(v163_rsc_submit_impl(&rh_gpu.engine,scope,false,cookie,end));}
++enum vg2_result v163_arc_poll(const struct v163_scope *scope,uint64_t cookie,struct v161_delivery *delivery,uint64_t end)
++{if(delivery)*delivery=(struct v161_delivery){0};enum vg2_result guard=rh_gpu_enter(scope,end);if(guard!=VG2_OK)return guard;return rh_gpu_result(v163_rsc_poll_impl(&rh_gpu.engine,scope,false,cookie,delivery,end));}
++
+ #endif /* ARM64_BOARD_CONFIG_SWEET || VENUS_RPMH_HOST_TEST */
+--- a/bsd/dev/venus_gpu_resources.c
++++ b/bsd/dev/venus_gpu_resources.c
+@@ -177,6 +177,24 @@
+ static uint8_t vgr_snapshot[VGR_DB_BYTES];
+ static struct vgr_report vgr_observation;
+ static unsigned vgr_attempted;
++
++struct vgr_live_ref { uint32_t generation; };
++static const struct vgr_live_ref vgr_private_ref = { 1u };
++static unsigned vgr_live_ready;
++const struct vgr_live_ref *venus_gpu_resources_live_ref(void)
++{ return __atomic_load_n(&vgr_live_ready, __ATOMIC_ACQUIRE) == 1u ? &vgr_private_ref : NULL; }
++enum vgr_result venus_gpu_resources_live_view(const struct vgr_live_ref *ref,
++    const struct vgr_report **report, const uint8_t **snapshot, size_t *bytes)
++{
++    if (report) *report = NULL;
++    if (snapshot) *snapshot = NULL;
++    if (bytes) *bytes = 0;
++    if (!report || !snapshot || !bytes) return VGR_ARGUMENT;
++    if (ref != &vgr_private_ref || !venus_gpu_resources_live_ref()) return VGR_SOURCE;
++    *report = &vgr_observation; *snapshot = vgr_snapshot; *bytes = sizeof(vgr_snapshot);
++    return VGR_OK;
++}
++
+ static bool vgr_clock_ok(uint64_t start, uint64_t *previous)
+ {
+     uint64_t now = mach_absolute_time(), ns = 0;
+@@ -286,6 +304,9 @@
+     }
+     printf("VENUS GPUOBS: done reads=%u headers=%u entries=%u observed=%u missing=%u invalid=%u; observation only, GPU disabled\n",
+         reads, vgr_observation.slave_headers, vgr_observation.entries_seen, observed, missing, invalid);
++    if (observed == VGR_RESOURCE_COUNT && !missing && !invalid) {
++        __atomic_store_n(&vgr_live_ready, 1u, __ATOMIC_RELEASE);
++    }
+ }
+ #endif /* !DECODER_ONLY */
+ #endif /* SWEET or host/decoder validation */
+--- a/bsd/dev/venus_gpu_resources.h
++++ b/bsd/dev/venus_gpu_resources.h
+@@ -49,6 +49,14 @@
+ const char *venus_gpu_resources_result_name(enum vgr_result result);
+ void venus_gpu_resources_init(void); /* exact venus=1 venusgpuobs=1 only; one attempt */
+ 
++/* Boot-local source witness, minted only after the actual two-pass snapshot
++ * decoded with all eight resources observed. No caller-populated report
++ * can create this reference. Const storage stays retained for this boot. */
++struct vgr_live_ref;
++const struct vgr_live_ref *venus_gpu_resources_live_ref(void);
++enum vgr_result venus_gpu_resources_live_view(const struct vgr_live_ref *,
++    const struct vgr_report **report, const uint8_t **snapshot, size_t *bytes);
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_transports.h
+@@ -0,0 +1,83 @@
++#ifndef VENUS_GMU_TRANSPORTS163_H
++#define VENUS_GMU_TRANSPORTS163_H
++#include "venus_gmu_power.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define V163_XNU_DEFAULT_ENABLED 0
++#define V163_QMP_WIRE_BYTES 32u
++#define V163_QMP_STACK_CAPACITY 36u
++struct vgr_live_ref;
++struct v163_root_ref;
++struct v163_scope;
++struct v164_ref;
++struct v163_scope_view {
++    const struct v163_root_ref *root;
++    const struct vgr_live_ref *live_resources;
++    const struct vgr_report *resources;
++    const struct v161_identity *identity;
++};
++
++/* No boot/init caller is supplied. Registration additionally requires exact
++ * venus=1 venusgmutransports=1, the private real-touch completion producer,
++ * and157's genuine boot-local two-pass snapshot reference. It does not grant
++ * PLL/root-voltage/GDSC/SMMU/global interrupt ownership or create those pins.
++ * Root/session storage and every delivered/unknown resource stay retained.
++ */
++enum vg2_result v163_xnu_register(bool enabled, const struct v161_session *,
++    const struct v161_identity *, const struct vgr_live_ref *,
++    const struct v163_root_ref **root);
++
++/* Actual same-owner serialization: acquires existing sweet_rpmh rh_lock.
++ * The composite platform owner must hold every OTHER provider pin as well.
++ * For a P2 step it may return this actual scope as the opaque P2 parent token;
++ * a nested161 call derives a child from that exact active scope/current thread
++ * without recursively taking rh_lock. An unrelated/old/copied token fails.
++ * Scope addresses are never reused in this one-shot boot/session.
++ */
++enum vg2_result v163_scope_acquire(const struct v163_root_ref *,
++    const struct v161_session *, const struct v161_identity *, const void *parent,
++    uint64_t absolute_deadline_us, const struct v163_scope **scope);
++enum vg2_result v163_scope_release(const struct v163_scope *);
++/* Read-only borrow inside a genuine held transport scope. This authenticates
++ * this owner's source/identity relationship, never a PLL/rail/SMMU grant.
++ * A provider must retain its own independently established resource pins. */
++enum vg2_result v163_scope_query(const struct v163_scope *,
++    const struct v161_session *, const struct v161_identity *, const struct vgr_live_ref *,
++    struct v163_scope_view *, uint64_t deadline_us);
++void v163_abandon(const struct v163_root_ref *); /* deferred stop; no undo/unmap */
++
++/* Separate root-init handshake, because handshake writes are side effects.
++ * AGAIN here records protocol progress; it is NOT qmp_submit's no-submit case.
++ * All native peer/channel fields and firmware-provided mailbox ranges checked.
++ */
++enum vg2_result v163_qmp_open_step(const struct v163_scope *, uint64_t deadline_us);
++
++/* Submit OK means one actual32B publication+doorbell and a new nonzero cookie.
++ * AGAIN means no write/submission occurred in this call. Unknown writes,
++ * timeout/clock failure poison this boot; never resubmit/undo. Poll accepts
++ * only its original cookie and cannot turn an inherited length0 into an ACK.
++ */
++enum vg2_result v163_qmp_submit(const struct v163_scope *,
++    const struct v161_packet *, uint64_t *cookie, uint64_t deadline_us);
++enum vg2_result v163_qmp_poll(const struct v163_scope *, uint64_t cookie,
++    struct v161_delivery *, uint64_t deadline_us);
++enum vg2_result v163_ddr_submit(const struct v163_scope *, uint32_t ab_kBps,
++    uint32_t ib_kBps, uint64_t *cookie, uint64_t deadline_us);
++enum vg2_result v163_ddr_poll(const struct v163_scope *, uint64_t cookie,
++    struct v161_delivery *, uint64_t deadline_us);
++
++/* Native clk-rpmh's bi_tcxo ACTIVE-on command is the one source-authorized
++ * ARC clock request here. It is not a CX/MX/GFX voltage-policy interface.
++ * Missing actual aggregate/root-floor authority must remain MISSING; neither
++ * DT nominal values nor a transport scope creates a retained voltage pin.
++ */
++enum v163_arc_command { V163_ARC_XO_ON };
++enum vg2_result v163_arc_submit(const struct v163_scope *, enum v163_arc_command,
++    uint64_t *cookie, uint64_t deadline_us);
++enum vg2_result v163_arc_poll(const struct v163_scope *, uint64_t cookie,
++    struct v161_delivery *, uint64_t deadline_us);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_transport_internal.h
+@@ -0,0 +1,71 @@
++#ifndef VENUS_GMU_TRANSPORT_INTERNAL163_H
++#define VENUS_GMU_TRANSPORT_INTERNAL163_H
++#include "venus_gmu_transports.h"
++#define V163_MSGRAM_PA UINT64_C(0x0c300000)
++#define V163_MSGRAM_BYTES 0x400u
++#define V163_IPCC_PA UINT64_C(0x00408000)
++#define V163_GICD_PA UINT64_C(0x17a00000)
++#define V163_RSC_PA UINT64_C(0x18220000)
++#define V163_TCS_PA UINT64_C(0x18220d00)
++#define V163_TCS_STRIDE 0x2a0u
++#define V163_CMD_STRIDE 0x14u
++#define V163_MAX_ACCESS 1024u
++#define V163_MAX_STEPS 4096u
++#define V163_POWER_STEPS_LIMIT 4096u /* exact161 run_step guard; source pin checked */
++/* P2 root+one derived child per step, independent161 steps, QMP/core steps,
++ * then small terminal-call margin. Never reuse a token address within boot. */
++#define V163_MAX_SCOPES (2u*VG2_P2_MAX_STEPS+V163_POWER_STEPS_LIMIT+V163_MAX_STEPS+32u)
++#define V163_RSC_TXNS 2u
++/* Internal protocol engine only. These structs confer NO production authority.
++ * The sole production adapter is inside sweet_rpmh and checks its private
++ * root/scope registry, current thread and held original rh_lock on EVERY access.
++ * Host fixtures explicitly supply a fake register model, never platform grants.
++ */
++struct v163_reg_io {
++    void *context;
++    bool (*now_us)(void *, uint64_t *);
++    bool (*read32)(void *, const void *, uint64_t, uint32_t *, uint64_t);
++    bool (*write32)(void *, const void *, uint64_t, uint32_t, uint64_t);
++};
++enum v163_qmp_state { V163_Q_NEW, V163_Q_LINK_WAIT, V163_Q_CHANNEL_WAIT,
++    V163_Q_READY, V163_Q_TX_WAIT, V163_Q_DONE };
++enum v163_rsc_state { V163_R_NEW, V163_R_WAIT, V163_R_CLEAR_WAIT, V163_R_DONE };
++struct v163_rsc_tx {
++    enum v163_rsc_state state;
++    uint32_t count, wait_mask, chosen, saved_control, irq_enable;
++    uint32_t addr[3], data[3], saved[3][3]; /* msgid/addr/data */
++    uint64_t cookie, end_us, ack_us;
++};
++struct v163_engine {
++    struct v163_reg_io io;
++    const void *scope;
++    const struct vgr_report *resources;
++    struct v161_identity identity;
++    const struct v163_root_ref *root;
++    uint64_t last_us, call_end_us, next_cookie;
++    uint32_t accesses, steps, ncpt, ddr_data[3], ddr_wait_mask, ddr_resource_index[3];
++    uint32_t rsc_id, rsc_solver, rsc_config;
++    bool touched, poisoned;
++    enum vg2_result error;
++    enum v163_qmp_state qmp_state;
++    uint32_t peer_offset, peer_size, local_offset, local_size;
++    uint64_t qmp_open_end_us, qmp_tx_end_us, qmp_cookie, qmp_ack_us;
++    struct v163_rsc_tx rsc[V163_RSC_TXNS];
++};
++enum vg2_result v163_begin(struct v163_engine *, const void *, uint64_t);
++bool v163_read(struct v163_engine *, uint64_t, uint32_t *);
++bool v163_write(struct v163_engine *, uint64_t, uint32_t);
++bool v163_sync(struct v163_engine *, uint64_t, uint32_t);
++bool v163_now(struct v163_engine *, uint64_t *);
++enum vg2_result v163_fail(struct v163_engine *, enum vg2_result);
++bool v163_irq_quiet(struct v163_engine *, bool qmp);
++enum vg2_result v163_qmp_open_impl(struct v163_engine *, const void *, uint64_t);
++enum vg2_result v163_qmp_submit_impl(struct v163_engine *, const void *,
++    const struct v161_packet *, uint64_t *, uint64_t);
++enum vg2_result v163_qmp_poll_impl(struct v163_engine *, const void *, uint64_t,
++    struct v161_delivery *, uint64_t);
++enum vg2_result v163_rsc_submit_impl(struct v163_engine *, const void *, bool ddr,
++    uint64_t *, uint64_t);
++enum vg2_result v163_rsc_poll_impl(struct v163_engine *, const void *, bool ddr,
++    uint64_t, struct v161_delivery *, uint64_t);
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_transport_common.c
+@@ -0,0 +1,68 @@
++/* Exact DT293dfa + Lineage7ede transport bounds; no default register backend. */
++#include "venus_gmu_transport_internal.h"
++enum vg2_result v163_fail(struct v163_engine *e, enum vg2_result result)
++{
++    e->error = result;
++    if (e->touched) e->poisoned = true;
++    return result;
++}
++bool v163_now(struct v163_engine *e, uint64_t *now)
++{
++    if (++e->accesses > V163_MAX_ACCESS) { v163_fail(e, VG2_LIMIT); return false; }
++    if (!e->io.now_us || !e->io.now_us(e->io.context, now) || *now < e->last_us) {
++        v163_fail(e, VG2_CLOCK); return false;
++    }
++    e->last_us = *now;
++    if (*now >= e->call_end_us) { v163_fail(e, VG2_TIMEOUT); return false; }
++    return true;
++}
++enum vg2_result v163_begin(struct v163_engine *e, const void *scope, uint64_t end)
++{
++    uint64_t now;
++    if (!e || !scope || !end || !e->io.read32 || !e->io.write32 || !e->io.now_us) return VG2_ARGUMENT;
++    if (e->poisoned) return VG2_IO;
++    if (++e->steps > V163_MAX_STEPS) return v163_fail(e, VG2_LIMIT);
++    e->scope = scope; e->call_end_us = end; e->accesses = 0; e->error = VG2_OK;
++    return v163_now(e, &now) ? VG2_OK : e->error;
++}
++bool v163_read(struct v163_engine *e, uint64_t pa, uint32_t *value)
++{
++    uint64_t now;
++    if (!v163_now(e, &now)) return false;
++    if ((pa & 3u) || !e->io.read32(e->io.context, e->scope, pa, value, e->call_end_us)) {
++        v163_fail(e, VG2_IO); return false;
++    }
++    return true;
++}
++bool v163_write(struct v163_engine *e, uint64_t pa, uint32_t value)
++{
++    uint64_t now;
++    if (!v163_now(e, &now)) return false;
++    e->touched = true; /* before the call: even false can mean a write landed */
++    if ((pa & 3u) || !e->io.write32(e->io.context, e->scope, pa, value, e->call_end_us)) {
++        v163_fail(e, VG2_IO); return false;
++    }
++    return true;
++}
++bool v163_sync(struct v163_engine *e, uint64_t pa, uint32_t value)
++{
++    uint32_t got;
++    if (!v163_write(e, pa, value) || !v163_read(e, pa, &got)) return false;
++    if (got != value) { v163_fail(e, VG2_IO); return false; }
++    return true;
++}
++bool v163_irq_quiet(struct v163_engine *e, bool qmp)
++{
++    uint32_t ctl, typer, iidr, enabled, active;
++    uint32_t word = qmp ? 8u : 1u; /* IPCC INTID261 / RSC INTID37, both bit5 */
++    if (!v163_read(e, V163_GICD_PA, &ctl) || !v163_read(e, V163_GICD_PA+4u, &typer) ||
++        !v163_read(e, V163_GICD_PA+8u, &iidr) ||
++        !v163_read(e, V163_GICD_PA+0x100u+word*4u, &enabled) ||
++        !v163_read(e, V163_GICD_PA+0x300u+word*4u, &active)) return false;
++    if (ctl == UINT32_MAX || (ctl & 0x80000000u) || typer == UINT32_MAX ||
++        iidr == UINT32_MAX || (typer & 31u) < word || enabled == UINT32_MAX ||
++        active == UINT32_MAX || ((enabled | active) & (1u << 5))) {
++        v163_fail(e, VG2_POLICY); return false;
++    }
++    return true;
++}
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_transport_qmp.c
+@@ -0,0 +1,161 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Lineage7ede msm_qmp.c channel_desc/mbox_desc, init_mcore_state,
++ * qmp_startup/qmp_rx_worker/qmp_send_data; qcom_ipcc.c packedID0, SEND+0xc.
++ * Endpoint ranges/IRQ are fixed by actual DT293dfa. No RX queue draining,
++ * IPCC enable programming, GIC writes, retry, timeout-clear or fake ACK. */
++#include "venus_gmu_transport_internal.h"
++enum { Q_MAGIC=0x4d41494c, Q_UP=0x0000ffff, Q_DOWN=0xffff0000u };
++static bool q_desc(struct v163_engine *e, uint32_t d[16])
++{
++    for (unsigned i=0;i<16u;++i)
++        if (!v163_read(e,V163_MSGRAM_PA+4u*i,&d[i])) return false;
++    if (d[0]!=Q_MAGIC || d[1]!=1u || d[2]!=0u) {
++        v163_fail(e,VG2_FORMAT);return false;
++    }
++    return true;
++}
++static bool q_span(uint32_t off,uint32_t size,uint32_t minimum)
++{ return off>=64u && !(off&3u) && !(size&3u) && size>=minimum &&
++    off<=V163_MSGRAM_BYTES && size<=V163_MSGRAM_BYTES-off; }
++static bool q_ranges(struct v163_engine *e,const uint32_t d[16],bool initial)
++{
++    /* ucore words3..8, mcore9..14. All offsets are firmware values, not DT guesses. */
++    uint32_t ps=d[7],po=d[8],ls=d[13],lo=d[14];
++    if (!q_span(po,ps,4u)||!q_span(lo,ls,4u+V163_QMP_WIRE_BYTES)||
++        (po<=lo ? lo-po<ps : po-lo<ls)) {v163_fail(e,VG2_RANGE);return false;}
++    if (initial) {e->peer_offset=po;e->peer_size=ps;e->local_offset=lo;e->local_size=ls;}
++    else if(po!=e->peer_offset||ps!=e->peer_size||lo!=e->local_offset||ls!=e->local_size) {
++        v163_fail(e,VG2_STALE);return false;
++    }
++    return true;
++}
++static bool q_ring(struct v163_engine *e)
++{
++    uint64_t now;
++    /* Native send_irq orders published RAM before IPCC SEND. Production write32
++     * performs prior store ordering+posted visibility; packed client0/signal0. */
++    return v163_irq_quiet(e,true)&&v163_write(e,V163_IPCC_PA+0x0cu,0u)&&v163_now(e,&now);
++}
++static bool q_state_word(uint32_t value)
++{return value==Q_UP||value==Q_DOWN;}
++static bool q_states(struct v163_engine *e,const uint32_t d[16])
++{
++    /* Firmware owns peer state. Local fields may be uninitialized before
++     * native init_mcore_state overwrites them; a peer-channel ACK can likewise
++     * remain zero until our first channel-open ACK. They are NOT layout ids. */
++    if(!q_state_word(d[3])||!q_state_word(d[5])) {v163_fail(e,VG2_FORMAT);return false;}
++    if(e->qmp_state!=V163_Q_NEW)
++        for(unsigned i=9;i<=12u;++i)
++            if(!q_state_word(d[i])) {v163_fail(e,VG2_FORMAT);return false;}
++    return true;
++}
++static bool q_ready(struct v163_engine *e,uint32_t d[16])
++{
++    if(!q_desc(e,d)||!q_ranges(e,d,false)||!q_states(e,d))return false;
++    if(d[3]!=Q_UP||d[4]!=Q_UP||d[5]!=Q_UP||d[6]!=Q_UP||
++       d[9]!=Q_UP||d[10]!=Q_UP||d[11]!=Q_UP||d[12]!=Q_UP) {
++        v163_fail(e,VG2_STATE);return false;
++    }
++    return true;
++}
++enum vg2_result v163_qmp_open_impl(struct v163_engine *e,const void *scope,uint64_t end)
++{
++    uint32_t d[16],peerlen,locallen;uint64_t now;
++    enum vg2_result r=v163_begin(e,scope,end);if(r!=VG2_OK)return r;
++    if(e->qmp_state>=V163_Q_READY)return VG2_OK;
++    if(!q_desc(e,d)||!q_states(e,d)||!q_ranges(e,d,e->qmp_state==V163_Q_NEW))return e->error;
++    if(!v163_now(e,&now))return e->error;
++    if(e->qmp_open_end_us&&now>=e->qmp_open_end_us)return v163_fail(e,VG2_TIMEOUT);
++    if(!v163_read(e,V163_MSGRAM_PA+e->peer_offset,&peerlen)||
++       !v163_read(e,V163_MSGRAM_PA+e->local_offset,&locallen))return e->error;
++    if(e->qmp_state==V163_Q_NEW) {
++        /* This check is not ownership: caller must already hold the real owner
++         * scope. It prevents destroying somebody else's in-flight payload. */
++        if(peerlen||locallen||d[3]!=Q_UP)return VG2_AGAIN;
++        if(now>UINT64_MAX-UINT64_C(5000000))return v163_fail(e,VG2_RANGE);
++        e->qmp_open_end_us=now+UINT64_C(5000000);
++        if(end<e->qmp_open_end_us)e->qmp_open_end_us=end;
++        if(!v163_irq_quiet(e,true)||!v163_sync(e,V163_MSGRAM_PA+16u,Q_UP))return e->error;
++        const uint32_t values[6]={Q_UP,Q_DOWN,Q_DOWN,Q_DOWN,e->local_size,e->local_offset};
++        for(unsigned i=0;i<6u;++i)
++            if(!v163_sync(e,V163_MSGRAM_PA+36u+4u*i,values[i]))return e->error;
++        e->qmp_state=V163_Q_LINK_WAIT;
++        return q_ring(e)?VG2_AGAIN:e->error;
++    }
++    if(peerlen||locallen)return v163_fail(e,VG2_STATE);
++    if(d[3]!=Q_UP||d[9]!=Q_UP)return v163_fail(e,VG2_STATE);
++    if(e->qmp_state==V163_Q_LINK_WAIT) {
++        if(d[10]!=Q_UP)return VG2_AGAIN; /* native init wrote DOWN first */
++        if(!v163_sync(e,V163_MSGRAM_PA+44u,Q_UP))return e->error;
++        if(d[5]==Q_UP&&!v163_sync(e,V163_MSGRAM_PA+24u,Q_UP))return e->error;
++        e->qmp_state=V163_Q_CHANNEL_WAIT;
++        return q_ring(e)?VG2_AGAIN:e->error;
++    }
++    if(d[5]==Q_UP&&d[6]!=Q_UP) {
++        if(!v163_sync(e,V163_MSGRAM_PA+24u,Q_UP)||!q_ring(e))return e->error;
++        return VG2_AGAIN;
++    }
++    if(d[5]!=Q_UP||d[6]!=Q_UP||d[11]!=Q_UP||d[12]!=Q_UP)return VG2_AGAIN;
++    if(!q_ready(e,d))return e->error;
++    if(!v163_now(e,&now))return e->error;
++    e->qmp_state=V163_Q_READY;return VG2_OK;
++}
++static bool q_packet(const struct v161_packet *p)
++{
++    static const uint8_t native[32]="{class: gpu, res: acd, val: 1}";
++    if(!p||p->bytes!=32u)return false;
++    for(unsigned i=0;i<8u;++i) {
++        uint32_t expected=(uint32_t)native[4u*i]|((uint32_t)native[4u*i+1u]<<8)|
++            ((uint32_t)native[4u*i+2u]<<16)|((uint32_t)native[4u*i+3u]<<24);
++        if(p->words[i]!=expected)return false;
++    }
++    return true;
++}
++enum vg2_result v163_qmp_submit_impl(struct v163_engine *e,const void *scope,
++    const struct v161_packet *packet,uint64_t *cookie,uint64_t end)
++{
++    uint32_t d[16],len,peerlen;uint64_t now;
++    if(cookie)*cookie=0;
++    if(!e||!cookie||!q_packet(packet))return VG2_ARGUMENT;
++    enum vg2_result r=v163_begin(e,scope,end);if(r!=VG2_OK)return r;
++    if(e->qmp_state!=V163_Q_READY||e->qmp_cookie)return VG2_MISSING;
++    if(!q_ready(e,d)||!v163_irq_quiet(e,true))return e->error;
++    if(!v163_read(e,V163_MSGRAM_PA+e->local_offset,&len)||
++        !v163_read(e,V163_MSGRAM_PA+e->peer_offset,&peerlen))return e->error;
++    if(len||peerlen)return VG2_AGAIN; /* no write in this submit call */
++    if(!v163_now(e,&now))return e->error;
++    if(now>UINT64_MAX-UINT64_C(1000000)||!e->next_cookie||e->next_cookie==UINT64_MAX)
++        return v163_fail(e,VG2_LIMIT);
++    e->qmp_tx_end_us=now+UINT64_C(1000000);
++    if(end<e->qmp_tx_end_us)e->qmp_tx_end_us=end;
++    e->qmp_cookie=e->next_cookie++;
++    for(unsigned i=0;i<8u;++i)
++        if(!v163_write(e,V163_MSGRAM_PA+e->local_offset+4u+4u*i,packet->words[i]))return e->error;
++    /* Require OUR 32 publication before sending: an old length0 is never ACK. */
++    if(!v163_sync(e,V163_MSGRAM_PA+e->local_offset,32u))return e->error;
++    e->qmp_state=V163_Q_TX_WAIT;
++    if(!q_ring(e))return e->error;
++    *cookie=e->qmp_cookie;return VG2_OK;
++}
++enum vg2_result v163_qmp_poll_impl(struct v163_engine *e,const void *scope,uint64_t cookie,
++    struct v161_delivery *delivery,uint64_t end)
++{
++    uint32_t d[16],len;uint64_t now;
++    if(delivery)*delivery=(struct v161_delivery){0};
++    if(!e||!delivery||!cookie)return VG2_ARGUMENT;
++    if(cookie!=e->qmp_cookie||e->qmp_state<V163_Q_TX_WAIT)return VG2_STALE;
++    enum vg2_result r=v163_begin(e,scope,end);if(r!=VG2_OK)return r;
++    if(!q_ready(e,d)||!v163_irq_quiet(e,true)||!v163_now(e,&now))return e->error;
++    if(e->qmp_state!=V163_Q_DONE) {
++        if(now>=e->qmp_tx_end_us)return v163_fail(e,VG2_TIMEOUT);
++        if(!v163_read(e,V163_MSGRAM_PA+e->local_offset,&len))return e->error;
++        if(len==32u)return VG2_AGAIN;
++        if(len)return v163_fail(e,VG2_FORMAT);
++        if(!v163_now(e,&now))return e->error;
++        e->qmp_ack_us=now;e->qmp_state=V163_Q_DONE;
++    }
++    *delivery=(struct v161_delivery){.identity=e->identity,.owner=e->root,
++        .retained_ref=&e->qmp_cookie,.cookie=cookie,.acknowledged_at_us=e->qmp_ack_us,
++        .bytes=32u,.mailbox_length_after_ack=0u};
++    return VG2_OK;
++}
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_transport_rsc.c
+@@ -0,0 +1,174 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Exact7ede rpmh-rsc.c __tcs_buffer_write/__tcs_set_trigger/tcs_tx_done,
++ * rpmh.c rpmh_write_batch and clk-rpmh.c lahaina bi_tcxo. Uses the existing
++ * Venus polling/GIC inheritance restrictions, with actual same-owner lease.
++ * No generic resource API, WAIT-register programming, IRQ_ENABLE/GIC write,
++ * shared-PLL/root-voltage policy, timeout reset/retry, or split DDR requests. */
++#include "venus_gmu_transport_internal.h"
++enum { R_IRQ_ENABLE=0,R_IRQ_STATUS=4,R_IRQ_CLEAR=8,R_WAIT=0x10,
++    R_CONTROL=0x14,R_STATUS=0x18,R_ENABLE=0x1c,R_MSGID=0x30,R_ADDR=0x34,
++    R_DATA=0x38,R_CMD_STATUS=0x3c,R_AMC=1u<<16,R_TRIGGER=1u<<24,
++    R_ISSUED=1u<<8,R_COMPLETE=1u<<16 };
++struct r_snapshot {
++    uint32_t irq_enable,irq_status;
++    struct {uint32_t control,idle,enable,wait,addr[16];} tcs[8];
++};
++static bool r_identity(struct v163_engine *e)
++{
++    uint32_t id,solver,config;
++    if(!v163_read(e,V163_RSC_PA,&id)||!v163_read(e,V163_RSC_PA+4u,&solver)||
++        !v163_read(e,V163_RSC_PA+12u,&config))return false;
++    if(id!=e->rsc_id||solver!=e->rsc_solver||config!=e->rsc_config) {
++        v163_fail(e,VG2_STALE);return false;
++    }
++    return true; /* identity stability, never independent ownership proof */
++}
++static bool r_snapshot(struct v163_engine *e,struct r_snapshot *s)
++{
++    if(!r_identity(e)||!v163_read(e,V163_TCS_PA+R_IRQ_ENABLE,&s->irq_enable)||
++       !v163_read(e,V163_TCS_PA+R_IRQ_STATUS,&s->irq_status))return false;
++    /* Preserve unrelated/hidden-source bits just as the proven L2C owner does.
++     * Only the chosen ACTIVE bit participates in this request's fresh ACK. */
++    if(s->irq_enable==UINT32_MAX||s->irq_status==UINT32_MAX) {v163_fail(e,VG2_FORMAT);return false;}
++    for(unsigned t=0;t<8u;++t) {
++        uint64_t b=V163_TCS_PA+t*V163_TCS_STRIDE;
++        if(!v163_read(e,b+R_CONTROL,&s->tcs[t].control)||!v163_read(e,b+R_STATUS,&s->tcs[t].idle)||
++           !v163_read(e,b+R_ENABLE,&s->tcs[t].enable)||!v163_read(e,b+R_WAIT,&s->tcs[t].wait))return false;
++        if(s->tcs[t].control==UINT32_MAX||s->tcs[t].idle==UINT32_MAX||
++            (s->tcs[t].enable&~((1u<<e->ncpt)-1u))||s->tcs[t].wait==UINT32_MAX) {
++            v163_fail(e,VG2_FORMAT);return false;
++        }
++        for(unsigned c=0;c<e->ncpt;++c)
++            if(!v163_read(e,b+R_ADDR+c*V163_CMD_STRIDE,&s->tcs[t].addr[c]))return false;
++    }
++    return true;
++}
++static bool r_equal(const struct r_snapshot *a,const struct r_snapshot *b)
++{
++    const uint8_t *x=(const uint8_t *)a,*y=(const uint8_t *)b;
++    for(size_t i=0;i<sizeof(*a);++i)if(x[i]!=y[i])return false;
++    return true;
++}
++static bool r_live(struct v163_engine *e,const struct v163_rsc_tx *t,bool before_trigger)
++{
++    uint32_t irq_en,irq;
++    if(!r_identity(e)||!v163_irq_quiet(e,false)||!v163_read(e,V163_TCS_PA+R_IRQ_ENABLE,&irq_en)||
++       !v163_read(e,V163_TCS_PA+R_IRQ_STATUS,&irq))return false;
++    if(irq_en!=t->irq_enable||irq==UINT32_MAX||(before_trigger&&(irq&(1u<<t->chosen)))) {
++        v163_fail(e,VG2_POLICY);return false;
++    }
++    return true;
++}
++enum vg2_result v163_rsc_submit_impl(struct v163_engine *e,const void *scope,bool ddr,
++    uint64_t *cookie,uint64_t end)
++{
++    struct r_snapshot a={0},b={0};int chosen=-1;uint64_t now;
++    unsigned index=ddr?1u:0u;
++    if(cookie)*cookie=0;
++    if(!e||!cookie)return VG2_ARGUMENT;
++    enum vg2_result result=v163_begin(e,scope,end);if(result!=VG2_OK)return result;
++    if(e->qmp_state!=V163_Q_DONE)return VG2_MISSING;
++    if(e->ncpt<3u||e->ncpt>16u)return v163_fail(e,VG2_FORMAT);
++    struct v163_rsc_tx *t=&e->rsc[index];
++    if(t->state!=V163_R_NEW||t->cookie)return VG2_STATE;
++    for(unsigned i=0;i<V163_RSC_TXNS;++i)
++        if(e->rsc[i].state==V163_R_WAIT||e->rsc[i].state==V163_R_CLEAR_WAIT)return VG2_AGAIN;
++    if(ddr) {
++        t->count=3u;t->wait_mask=e->ddr_wait_mask;
++        for(unsigned i=0;i<3u;++i) {
++            unsigned resource=e->ddr_resource_index[i];
++            if(resource<4u||resource>6u)return v163_fail(e,VG2_FORMAT);
++            for(unsigned j=0;j<i;++j)
++                if(resource==e->ddr_resource_index[j])return v163_fail(e,VG2_FORMAT);
++            t->addr[i]=e->resources->resources[resource].rpmh_address;t->data[i]=e->ddr_data[i];
++        }
++        /* Commit boundaries are exactly the per-command native RR/wait mask. */
++        for(unsigned i=0;i<3u;++i)
++            if(((t->data[i]>>30)&1u)!=((t->wait_mask>>i)&1u))return v163_fail(e,VG2_FORMAT);
++        if(!(t->wait_mask&4u)||(t->wait_mask&~7u))return v163_fail(e,VG2_FORMAT);
++    } else {t->count=1u;t->wait_mask=1u;t->addr[0]=e->resources->resources[3].rpmh_address;t->data[0]=3u;}
++    if(!r_snapshot(e,&a)||!r_snapshot(e,&b))return e->error;
++    if(!r_equal(&a,&b))return VG2_AGAIN;
++    for(unsigned slot=0;slot<8u;++slot) {
++        for(unsigned c=0;c<e->ncpt;++c)if(a.tcs[slot].enable&(1u<<c))
++            for(unsigned k=0;k<t->count;++k)if(a.tcs[slot].addr[c]==t->addr[k])return VG2_POLICY;
++        if(slot>=2u)continue; /* inherited sleep/wake payload never modified */
++        if(!a.tcs[slot].idle||(a.tcs[slot].control&~R_AMC))return VG2_AGAIN;
++        if(chosen<0&&!a.tcs[slot].enable&&!a.tcs[slot].wait&&
++            (a.irq_enable&(1u<<slot))&&!(a.irq_status&(1u<<slot)))chosen=(int)slot;
++    }
++    if(chosen<0)return VG2_AGAIN;
++    t->chosen=(unsigned)chosen;t->saved_control=a.tcs[chosen].control;t->irq_enable=a.irq_enable;
++    uint64_t base=V163_TCS_PA+t->chosen*V163_TCS_STRIDE;
++    for(unsigned i=0;i<t->count;++i)for(unsigned word=0;word<3u;++word)
++        if(!v163_read(e,base+R_MSGID+i*V163_CMD_STRIDE+4u*word,&t->saved[i][word]))return e->error;
++    if(!r_live(e,t,true)||!v163_now(e,&now))return e->error;
++    if(now>UINT64_MAX-UINT64_C(1000000)||!e->next_cookie||e->next_cookie==UINT64_MAX)
++        return v163_fail(e,VG2_LIMIT);
++    t->end_us=now+UINT64_C(1000000);if(end<t->end_us)t->end_us=end;
++    t->cookie=e->next_cookie++;
++    if(!v163_sync(e,base+R_CONTROL,t->saved_control&~R_TRIGGER)||
++       !v163_sync(e,base+R_CONTROL,0u))return e->error;
++    for(unsigned i=0;i<t->count;++i) {
++        uint32_t msgid=8u|(1u<<16)|((t->wait_mask&(1u<<i))?(1u<<8):0u);
++        uint64_t cmd=base+i*V163_CMD_STRIDE;
++        if(!v163_sync(e,cmd+R_MSGID,msgid)||!v163_sync(e,cmd+R_ADDR,t->addr[i])||
++           !v163_sync(e,cmd+R_DATA,t->data[i]))return e->error;
++    }
++    /* Native __tcs_buffer_write never programs R_WAIT; preflight required0. */
++    if(!v163_sync(e,base+R_ENABLE,(1u<<t->count)-1u)||
++       !v163_sync(e,base+R_CONTROL,R_AMC)||!r_live(e,t,true))return e->error;
++    t->state=V163_R_WAIT;
++    if(!v163_write(e,base+R_CONTROL,R_AMC|R_TRIGGER)||!v163_now(e,&now))return e->error;
++    *cookie=t->cookie;return VG2_OK;
++}
++enum vg2_result v163_rsc_poll_impl(struct v163_engine *e,const void *scope,bool ddr,
++    uint64_t cookie,struct v161_delivery *delivery,uint64_t end)
++{
++    uint32_t irq,idle,control,enable,wait;uint64_t now;
++    struct v163_rsc_tx *t;
++    if(delivery)*delivery=(struct v161_delivery){0};
++    if(!e||!delivery||!cookie)return VG2_ARGUMENT;
++    t=&e->rsc[ddr?1u:0u];
++    if(cookie!=t->cookie||t->state==V163_R_NEW)return VG2_STALE;
++    enum vg2_result result=v163_begin(e,scope,end);if(result!=VG2_OK)return result;
++    uint64_t base=V163_TCS_PA+t->chosen*V163_TCS_STRIDE;
++    if(!r_live(e,t,false)||!v163_now(e,&now))return e->error;
++    if(t->state!=V163_R_DONE&&now>=t->end_us)return v163_fail(e,VG2_TIMEOUT);
++    if(t->state==V163_R_WAIT) {
++        bool complete=true;
++        if(!v163_read(e,V163_TCS_PA+R_IRQ_STATUS,&irq)||!v163_read(e,base+R_STATUS,&idle))return e->error;
++        for(unsigned i=0;i<t->count;++i) {
++            uint32_t status,need=R_ISSUED|((t->wait_mask&(1u<<i))?R_COMPLETE:0u);
++            if(!v163_read(e,base+R_CMD_STATUS+i*V163_CMD_STRIDE,&status))return e->error;
++            if(status==UINT32_MAX)return v163_fail(e,VG2_IO);
++            complete&=(status&need)==need;
++        }
++        if(irq==UINT32_MAX||idle==UINT32_MAX)return v163_fail(e,VG2_IO);
++        if(!(irq&(1u<<t->chosen))||!idle||!complete)return VG2_AGAIN;
++        if(!v163_now(e,&now))return e->error;
++        if(now>=t->end_us)return v163_fail(e,VG2_TIMEOUT);
++        t->ack_us=now;
++        /* Proven fresh ACK: native trigger-off then AMC-off, clear only own
++         * enabled commands. Restore our formerly unused payload, not votes. */
++        if(!v163_sync(e,base+R_CONTROL,R_AMC)||!v163_sync(e,base+R_CONTROL,0u)||
++           !v163_sync(e,base+R_ENABLE,0u)||!v163_sync(e,base+R_CONTROL,t->saved_control))return e->error;
++        for(unsigned i=0;i<t->count;++i)for(unsigned word=0;word<3u;++word)
++            if(!v163_sync(e,base+R_MSGID+i*V163_CMD_STRIDE+4u*word,t->saved[i][word]))return e->error;
++        if(!r_live(e,t,false)||!v163_write(e,V163_TCS_PA+R_IRQ_CLEAR,1u<<t->chosen))return e->error;
++        t->state=V163_R_CLEAR_WAIT;
++    }
++    if(t->state==V163_R_CLEAR_WAIT) {
++        if(!v163_read(e,V163_TCS_PA+R_IRQ_STATUS,&irq)||!v163_read(e,base+R_STATUS,&idle)||
++           !v163_read(e,base+R_CONTROL,&control)||!v163_read(e,base+R_ENABLE,&enable)||
++           !v163_read(e,base+R_WAIT,&wait))return e->error;
++        if(irq==UINT32_MAX||idle==UINT32_MAX)return v163_fail(e,VG2_IO);
++        if(irq&(1u<<t->chosen))return VG2_AGAIN; /* never repeat a W1C write */
++        if(!idle||control!=t->saved_control||enable||wait)return v163_fail(e,VG2_STATE);
++        t->state=V163_R_DONE;
++    }
++    *delivery=(struct v161_delivery){.identity=e->identity,.owner=e->root,.retained_ref=t,
++        .cookie=cookie,.acknowledged_at_us=t->ack_us,
++        .ab_kBps=0u,.ib_kBps=ddr?V161_DDR_MIN_KBPS:0u};
++    return VG2_OK;
++}
