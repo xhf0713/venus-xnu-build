@@ -1832,3 +1832,32 @@ backup/gmu-transports164-20261101 contains488 rehashed files/8258834 bytes,
 including pinned source and independent integration results. No new caller,
 firmware operation or GPU runtime acceptance occurred. FASTBOOT and ADB remain
 absent on this check; the A78 image was not redeployed or recovered.
+
+### 0165/0166 full CI and independent source integration
+
+CI5eed37e8758fd2833a07e30db9194908515c98c0/run41334545717 passed build,
+every-patch checks and Linux validate. Main rehashed165's144-file seal and
+replayed its10 candidates from exact164 bytes with zero fuzz/offset. Patch SHA
+035c9b15c517c7cc33a602b5de50b76c46557660921c8c8fe778054c9cbe2b00.
+Source review covers controller, tables, namespace/legacy writer serialization,
+actual allocator/pmap/cache and narrow hardware callback policy. Existing24
+targeted sanitizer cases and6 actual TUs are preserved; no broad rerun occurred.
+Actual164 negative linkage still returns MISSING/held0 before165 MMIO.
+
+Main then replayed the166 narrow revision, patch SHA
+8ee4ff03cfcea0cc1a537174fa18f6689e419cbb2aea69c76b35ca76c579ecd9,
+matching all5 candidates and preserving165 build objects. It waits without
+rh_lock, uses a genuine boot UUID/private source and registers only once.
+Only a real scope can observe164; logging follows scope release. Main found
+and closed the small completion-before-unlock race: the pure getter now reads
+both completion and rh_lock, never acquiring the latter. Its3 new getter
+cases/actual TU supplement the original36 cases/3 TUs, without rerunning them.
+The final26-file revision and68 original sealed entries were rehashed; both
+older seals remain intact. Root/CI validation passes166 patches/146 created
+files. Backup/gmu-mapping166-20261101 preserves318 files/13552801 bytes.
+
+No165/166 device call or runtime result exists. A55 read-only host preparation
+is separate from the still-pending158 A78/X1/all8 device sequence. New167
+ACTIVE proxy,168 ADT firmware source and169 real platform broker remain source
+work in temporary directories, not running GPU support. No root replacement
+or replay of consumed158 actions occurred.

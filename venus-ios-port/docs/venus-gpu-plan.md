@@ -148,3 +148,13 @@ HUB and bus owner. A future retained ACTIVE proxy follows the source-derived
 384-level policy and must explicitly record transition from unknown old Apps
 votes; it must not claim that this proves old requests cannot decrease. Sleep
 and wake votes, deep sleep and resume are separate unimplemented ownership.
+
+The 0165 owned-memory/NS-SMMU adapter and 0166 read-only diagnostic entry also
+passed complete CI run41334545717. The SMMU adapter retains a single wired pool,
+separates 16 KiB CPU cache granules from 4 KiB IOMMU pages, and refuses any
+inherited valid route. Exclusive NS initialization uses only the specified NS
+TLB commands once, with bounded sync and no retry after an unknown outcome.
+Current missing retained providers still prevent all of its hardware access.
+The diagnostic only reports 164 source observations and MISSING/held0; it has
+not run on the phone. Future firmware source data is passed in the ADT rather
+than committed into source or written onto the existing root volume.

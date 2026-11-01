@@ -1,0 +1,1090 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -123,6 +123,11 @@
+ bsd/dev/venus_gpu/venus_gmu_transport_rsc.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies_xnu.c	standard
++bsd/dev/venus_gpu/venus_gmu_smmu_controller.c	standard
++bsd/dev/venus_gpu/venus_gmu_smmu_memory.c	standard
++bsd/dev/venus_gpu/venus_gmu_smmu_owner.c	standard
++bsd/dev/venus_gpu/venus_gmu_smmu_ranges.c	standard
++bsd/dev/venus_gpu/venus_gmu_smmu_xnu.c	standard
+ bsd/dev/venus_gpu_votes/venus_gmu_votes.c	standard
+ bsd/dev/venus_fts_events.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -122,6 +122,7 @@
+ #include <vm/vm_kern.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
++#include <dev/venus_gpu/venus_gmu_smmu_owner.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
+@@ -2510,6 +2511,11 @@
+ 	(void)PE_parse_boot_argn("sweetgpu", &gpu_steps, sizeof(gpu_steps));
+ 	if (!gpu_steps)
+ 		return;
++	/* Same namespace registry as165; no legacy thread/mapping can precede it. */
++	int venus = 0;
++	(void)PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	if (venus == 1 || !v165_legacy_namespace_claim())
++		return;
+ 	if (kernel_thread_start(gpu_thread, NULL, &thread) == KERN_SUCCESS)
+ 		thread_deallocate(thread);
+ 	else
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu.h
+@@ -0,0 +1,53 @@
++#ifndef VENUS_GMU_SMMU165_H
++#define VENUS_GMU_SMMU165_H
++#include "venus_gmu_contract.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define V165_XNU_DEFAULT_ENABLED 0
++struct v161_session;
++struct v161_identity;
++struct v163_scope;
++struct v164_ref;
++struct vgr_live_ref;
++struct v165_owned_ref;
++struct v165_scope;
++struct v165_memory_view {
++    const struct vg2_memory_plan *memory;
++    const struct vg2_runtime_evidence *mapping;
++    uint32_t cpu_page_bytes, table_pages, buffer_padding_bytes;
++};
++/* One static object, one allocation attempt, no boot/init caller. Requires
++ * exact venus=1 venusgmummu=1 and the private same-boot157 source. Allocates
++ * real wired RAM before acquiring any hardware execution scope. The kernel
++ * allocator/map locks can block: budget overruns retain the pool and fail;
++ * this API does not claim hard-time cancellation. No MMIO is performed here.
++ * Every allocation, CPU mapping and cache-attribute change stays retained.
++ */
++enum vg2_result v165_xnu_prepare(bool enabled, const struct v161_session *,
++    const struct v161_identity *, const struct vgr_live_ref *, struct venus_blob,
++    uint32_t log_iova, uint32_t hfi_iova, uint64_t deadline_us,
++    const struct v165_owned_ref **);
++/* The canonical163 scope is borrowed, never copied or recursively acquired.
++ * The actual164 query must grant all required retained rail/root/hub/SMMU-bus
++ * pins before any MMIO. Current164 has no such producer and returns MISSING.
++ * This reference owns165's namespace serializer for the entire step and is
++ * checked against current_thread plus the live parent scope on each access.
++ * Scope addresses are never reused; mappings/route claims never released.
++ */
++enum vg2_result v165_scope_acquire(const struct v165_owned_ref *,
++    const struct v163_scope *, const struct v164_ref *, uint64_t deadline_us,
++    const struct v165_scope **);
++enum vg2_result v165_scope_release(const struct v165_scope *);
++enum vg2_result v165_map_step(const struct v165_scope *, uint64_t deadline_us);
++/* Only a successfully verified165 mapping can expose partial P2 evidence.
++ * Does not fill CM3-reset, PDC, DDR or interrupt-owner assertions. A composite
++ * owner must obtain those independently and retain all providers together.
++ */
++enum vg2_result v165_mapping_query(const struct v165_scope *,
++    struct v165_memory_view *, uint64_t deadline_us);
++void v165_abandon(const struct v165_owned_ref *); /* stop only; no undo/free */
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c
+@@ -0,0 +1,283 @@
++/* Pinned Lineage7ede arm-smmu(.h/.c), qsmmuv500 and Arm IHI0062D.c.
++ * Protocol engine only. Every production callback verifies a real whole-call
++ *165 namespace +163 transport +164 dependency scope before the actual access.
++ * Reset UNKNOWN fields are observations, never a free/occupied heuristic.
++ */
++#include "venus_gmu_smmu_internal.h"
++#define R_CR0 0x00u
++#define R_CR2 0x08u
++#define R_ACR 0x10u
++#define R_ID0 0x20u
++#define R_GFSR 0x48u
++#define R_TLBI_NS 0x68u
++#define R_TLBI_H 0x6cu
++#define R_GSYNC 0x70u
++#define R_GSTATUS 0x74u
++#define CR0_CLIENTPD 1u
++#define CR0_EXIDS 8u
++#define R_SMR(i) (0x800u+4u*(i))
++#define R_S2CR(i) (0xc00u+4u*(i))
++#define C_SCTLR 0x00u
++#define C_ACTLR 0x04u
++#define C_TCR2 0x10u
++#define C_TTBR0 0x20u
++#define C_TTBR1 0x28u
++#define C_TCR 0x30u
++#define C_MAIR0 0x38u
++#define C_MAIR1 0x3cu
++#define C_FSR 0x58u
++#define C_TLBIASID 0x610u
++#define C_SYNC 0x7f0u
++#define C_STATUS 0x7f4u
++#define FSR_FAULT 0xc00001feu
++#define S2CR_IDLE 0x20300u /* fault, non-shareable, no EXIDVALID */
++static enum vg2_result fail(struct v165_engine *e,enum vg2_result r)
++{ e->error=r;e->poisoned=true;return r; }
++static bool tick(struct v165_engine *e)
++{
++    uint64_t now;
++    if(++e->accesses>V165_MAX_ACCESSES){fail(e,VG2_LIMIT);return false;}
++    if(!e->io.now_us(e->io.context,&now)||!now||now<e->last_us){fail(e,VG2_CLOCK);return false;}
++    e->last_us=now;
++    if(now>=e->deadline_us){fail(e,VG2_TIMEOUT);return false;}
++    return true;
++}
++static bool rd(struct v165_engine *e,uint64_t pa,uint32_t *out)
++{
++    if(!tick(e))return false;
++    if((pa&3u)||!e->io.read32(e->io.context,e->scope,pa,out,e->deadline_us)){
++        fail(e,VG2_IO);return false;
++    }
++    return tick(e);
++}
++static bool rq(struct v165_engine *e,uint64_t pa,uint64_t *out)
++{
++    if(!tick(e))return false;
++    if((pa&7u)||!e->io.read64(e->io.context,e->scope,pa,out,e->deadline_us)){
++        fail(e,VG2_IO);return false;
++    }
++    return tick(e);
++}
++static bool quiescent(struct v165_engine *e)
++{
++    uint32_t reset,sptprac,gdsc,clamp;
++    if(!rd(e,V165_CM3_RESET_PA,&reset)||!rd(e,V165_SPTPRAC_STATUS_PA,&sptprac)||
++        !rd(e,V165_GX_GDSCR_PA,&gdsc)||!rd(e,V165_GX_CLAMP_PA,&clamp))return false;
++    if(reset!=1u||sptprac==UINT32_MAX||gdsc==UINT32_MAX||clamp==UINT32_MAX||
++        (sptprac&0xc0u)!=0xc0u||(gdsc&(1u<<31))||!(clamp&1u)){
++        fail(e,VG2_MISSING);return false;
++    }
++    return true;
++}
++static bool wr(struct v165_engine *e,uint64_t pa,uint32_t value)
++{
++    if(!quiescent(e)||!tick(e))return false;
++    e->touched=true;++e->writes; /* record BEFORE a write can have an unknown outcome */
++    if((pa&3u)||!e->io.write32(e->io.context,e->scope,pa,value,e->deadline_us)){
++        fail(e,VG2_IO);return false;
++    }
++    return tick(e);
++}
++static bool wq(struct v165_engine *e,uint64_t pa,uint64_t value)
++{
++    if(!quiescent(e)||!tick(e))return false;
++    e->touched=true;++e->writes;
++    if((pa&7u)||!e->io.write64(e->io.context,e->scope,pa,value,e->deadline_us)){
++        fail(e,VG2_IO);return false;
++    }
++    return tick(e);
++}
++static bool match(struct v165_engine *e,uint64_t pa,uint32_t want)
++{
++    uint32_t got;if(!rd(e,pa,&got))return false;
++    if(got!=want){fail(e,VG2_IO);return false;}return true;
++}
++static bool set(struct v165_engine *e,uint64_t pa,uint32_t want)
++{ return wr(e,pa,want)&&match(e,pa,want); }
++static bool setq(struct v165_engine *e,uint64_t pa,uint64_t want)
++{
++    uint64_t got;if(!wq(e,pa,want)||!rq(e,pa,&got))return false;
++    if(got!=want){fail(e,VG2_IO);return false;}return true;
++}
++static uint64_t cb_address(const struct v165_geometry *g,uint32_t cb,uint32_t offset)
++{ return V165_SMMU_PA+g->cb_base+((uint64_t)cb<<g->page_shift)+offset; }
++static uint64_t gr1_address(const struct v165_geometry *g,uint32_t offset)
++{ return V165_SMMU_PA+(UINT64_C(1)<<g->page_shift)+offset; }
++static bool snapshot(struct v165_engine *e,struct v165_snapshot *s)
++{
++    if(!rd(e,V165_CM3_RESET_PA,&s->cm3_reset)||!rd(e,V165_SPTPRAC_STATUS_PA,&s->sptprac)||
++        !rd(e,V165_GX_GDSCR_PA,&s->gx_gdscr)||!rd(e,V165_GX_CLAMP_PA,&s->gx_clamp)||
++        s->cm3_reset!=1u||s->sptprac==UINT32_MAX||s->gx_gdscr==UINT32_MAX||s->gx_clamp==UINT32_MAX||
++        (s->sptprac&0xc0u)!=0xc0u||(s->gx_gdscr&(1u<<31))||!(s->gx_clamp&1u)){
++        if(e->error==VG2_OK)fail(e,VG2_MISSING);return false;
++    }
++    for(uint32_t i=0;i<3u;++i)if(!rd(e,V165_SMMU_PA+R_ID0+i*4u,&s->id[i]))return false;
++    if(!rd(e,V165_SMMU_PA+0x3cu,&s->id[3]))return false;
++    if(s==&e->before[1])for(uint32_t i=0;i<4u;++i)if(s->id[i]!=e->before[0].id[i]){
++        fail(e,VG2_STALE);return false;
++    }
++    enum vg2_result r=v165_geometry_decode(s->id[0],s->id[1],s->id[2],&s->geometry);
++    if(r!=VG2_OK){fail(e,r);return false;}
++    if(!rd(e,V165_SMMU_PA+R_CR0,&s->cr0)||!rd(e,V165_SMMU_PA+R_CR2,&s->cr2)||
++        !rd(e,V165_SMMU_PA+R_ACR,&s->acr)||!rd(e,V165_SMMU_PA+R_GFSR,&s->gfsr)||
++        !rd(e,V165_SMMU_PA+R_GSTATUS,&s->status)||!rd(e,V165_TCU_PA+0x18u,&s->tcu))return false;
++    for(uint32_t i=0;i<3u;++i)if(!rd(e,V165_SMMU_PA+0x50u+i*4u,&s->gfsynr[i]))return false;
++    const struct v165_geometry *g=&s->geometry;
++    for(uint32_t i=0;i<g->smr_count;++i)
++        if(!rd(e,V165_SMMU_PA+R_SMR(i),&s->smr[i])||!rd(e,V165_SMMU_PA+R_S2CR(i),&s->s2cr[i]))return false;
++    for(uint32_t i=0;i<g->cb_count;++i){
++        struct v165_cb_snapshot *c=&s->cb[i];
++        if(!rd(e,gr1_address(g,i*4u),&c->cbar)||!rd(e,gr1_address(g,0x800u+i*4u),&c->cba2r)||
++            !rd(e,cb_address(g,i,C_SCTLR),&c->sctlr)||!rq(e,cb_address(g,i,C_TTBR0),&c->ttbr0)||
++            !rd(e,cb_address(g,i,C_TCR),&c->tcr)||!rd(e,cb_address(g,i,C_FSR),&c->fsr)||
++            !rd(e,cb_address(g,i,C_STATUS),&c->status))return false;
++        if(i>=g->s2_count){
++            if(!rq(e,cb_address(g,i,C_TTBR1),&c->ttbr1)||!rd(e,cb_address(g,i,C_TCR2),&c->tcr2)||
++                !rd(e,cb_address(g,i,C_ACTLR),&c->actlr)||!rd(e,cb_address(g,i,C_MAIR0),&c->mair0)||
++                !rd(e,cb_address(g,i,C_MAIR1),&c->mair1))return false;
++            c->stage1_fields_observed=true;
++        }
++    }
++    return true;
++}
++static bool same_bytes(const void *a,const void *b,size_t bytes)
++{ const uint8_t *x=a,*y=b;for(size_t i=0;i<bytes;++i)if(x[i]!=y[i])return false;return true; }
++static bool route_valid(const struct v165_snapshot *s,uint32_t slot)
++{ return (s->cr0&CR0_EXIDS)?(s->s2cr[slot]&(1u<<10))!=0:(s->smr[slot]&(1u<<31))!=0; }
++static enum vg2_result select_namespace(struct v165_engine *e)
++{
++    const struct v165_snapshot *s=&e->before[0];
++    const struct v165_geometry *g=&s->geometry;
++    if(!same_bytes(&e->before[0],&e->before[1],sizeof(e->before[0])))return fail(e,VG2_STALE);
++    /* No mode guessing, cache-lock unlock, secure alias or stale sync recovery. */
++    if(s->cr0==UINT32_MAX||s->acr==UINT32_MAX||s->id[3]==UINT32_MAX||
++        !s->tcu||s->tcu==UINT32_MAX||s->cr2||s->status||
++        (s->cr0&(1u<<30))||(s->acr&(1u<<26))||
++        ((s->cr0&CR0_EXIDS)&&!g->exids))return fail(e,VG2_MISSING);
++    for(uint32_t i=0;i<g->smr_count;++i)if(route_valid(s,i))return fail(e,VG2_MISSING);
++    for(uint32_t i=0;i<g->cb_count;++i)if(s->cb[i].status)return fail(e,VG2_MISSING);
++    /* All NS routes absent; actual external registry owns this entire NS
++     * namespace. CB reset M/TTBR/TCR/FSR fields can be UNKNOWN. They are not
++     * ownership tests. The full raw snapshots remain retained as diagnostics. */
++    e->cb=g->s2_count;e->smr=0;e->asid=e->cb+1u;
++    enum vg2_result r=v165_pool_validate(e->layout,e->pool_pa,
++        (uint64_t)(uintptr_t)e->tables-e->layout->buffer_span,g->ipa_bits);
++    if(r!=VG2_OK)return fail(e,r);
++    if(e->pool_pa+e->layout->pool_bytes>(UINT64_C(1)<<g->pa_bits))return fail(e,VG2_RANGE);
++    r=v165_tables_verify(e->layout,e->pool_pa,e->tables,e->layout->table_span);
++    if(r!=VG2_OK)return fail(e,r);
++    return VG2_OK;
++}
++static bool sync_once(struct v165_engine *e,uint64_t sync_pa,uint64_t status_pa,bool global)
++{
++    uint32_t *count=global?&e->global_syncs:&e->local_syncs;
++    if((*count)++){fail(e,VG2_STATE);return false;}
++    if(!wr(e,sync_pa,UINT32_MAX))return false;
++    for(uint32_t i=0;i<V165_MAX_SYNC_POLLS;++i){
++        uint32_t value;if(!rd(e,status_pa,&value))return false;
++        if(value&~1u){fail(e,VG2_IO);return false;}
++        if(!(value&1u))return true;
++    }
++    fail(e,VG2_TIMEOUT);return false;
++}
++static uint32_t size_encoding(uint32_t bits)
++{ switch(bits){case 32:return 0;case 36:return 1;case 40:return 2;case 42:return 3;case 44:return 4;default:return 5;} }
++static bool initialize_namespace(struct v165_engine *e)
++{
++    const struct v165_snapshot *s=&e->before[0];
++    const struct v165_geometry *g=&s->geometry;
++    /* Only previously invalid routes and namespace-owned un-routed NS CBs.
++     * Normalize both valid encodings before changing EXIDENABLE. */
++    for(uint32_t i=0;i<g->smr_count;++i)
++        if(!set(e,V165_SMMU_PA+R_SMR(i),0)||!set(e,V165_SMMU_PA+R_S2CR(i),S2CR_IDLE))return false;
++    for(uint32_t i=0;i<g->cb_count;++i){
++        if(!set(e,cb_address(g,i,C_SCTLR),0)||!wr(e,cb_address(g,i,C_FSR),FSR_FAULT)||
++            !match(e,cb_address(g,i,C_FSR),0))return false;
++    }
++    if(!wr(e,V165_SMMU_PA+R_GFSR,s->gfsr)||!match(e,V165_SMMU_PA+R_GFSR,0))return false;
++    /* Native reset sequence. Both registers are Non-secure global commands;
++     * no STLBIALL/secure context/global secure alias is accessed. */
++    if(!wr(e,V165_SMMU_PA+R_TLBI_H,UINT32_MAX)||!wr(e,V165_SMMU_PA+R_TLBI_NS,UINT32_MAX)||
++        !sync_once(e,V165_SMMU_PA+R_GSYNC,V165_SMMU_PA+R_GSTATUS,true))return false;
++    uint32_t cr=s->cr0;
++    cr|=(1u<<1)|(1u<<4)|(1u<<10)|(1u<<11)|(1u<<12)|(3u<<22);
++    cr&=~(CR0_CLIENTPD|(1u<<2)|(1u<<5)|(1u<<13)|(3u<<14)|(1u<<31)|CR0_EXIDS);
++    if(g->vmid16)cr|=1u<<31;
++    if(g->exids)cr|=CR0_EXIDS;
++    /* Source-supported fault-on-unmatched policy; IRQ-enable bits remain0.
++     * Polling is an explicit adapter policy, not a claimed IRQ registration. */
++    e->expected_cr0=cr;
++    if(!set(e,V165_SMMU_PA+R_CR0,cr))return false;
++    e->global_initialized=true;
++    return true;
++}
++static bool configure_context(struct v165_engine *e)
++{
++    const struct v165_geometry *g=&e->before[0].geometry;
++    uint64_t cb=cb_address(g,e->cb,0);
++    e->expected_cbar=(1u<<16)|(0xfu<<12)|(3u<<8);
++    e->expected_cba2r=1;
++    e->expected_tcr2=size_encoding(g->ipa_bits)|(1u<<4)|(7u<<15);
++    e->expected_tcr=(1u<<23)|(2u<<12)|(1u<<10)|(1u<<8)|(64u-g->va_bits);
++    e->ttbr0=(e->pool_pa+e->layout->buffer_span)|((uint64_t)e->asid<<48);
++    e->ttbr1=(e->pool_pa+e->layout->buffer_span+4096u)|((uint64_t)e->asid<<48);
++    e->expected_sctlr=(3u<<22)|(1u<<12)|(1u<<5)|(1u<<2)|(1u<<1)|1u;
++    if(!set(e,gr1_address(g,0x800u+e->cb*4u),e->expected_cba2r)||
++        !set(e,gr1_address(g,e->cb*4u),e->expected_cbar)||
++        !set(e,cb+C_TCR2,e->expected_tcr2)||!set(e,cb+C_TCR,e->expected_tcr)||
++        !setq(e,cb+C_TTBR0,e->ttbr0)||!setq(e,cb+C_TTBR1,e->ttbr1)||
++        !set(e,cb+C_MAIR0,0xf404ff44u)||!set(e,cb+C_MAIR1,0xe4u)||
++        !set(e,cb+C_ACTLR,V165_ACTLR))return false;
++    /* qsmmuv500_init_cb's ACTLR change requires an ASID flush + local sync.
++     * No NO_ASID_RETENTION property exists in the actual Venus DT. */
++    if(!wr(e,cb+C_TLBIASID,e->asid)||!sync_once(e,cb+C_SYNC,cb+C_STATUS,false)||
++        !match(e,cb+C_FSR,0)||!match(e,V165_SMMU_PA+R_GFSR,0)||
++        !set(e,cb+C_SCTLR,e->expected_sctlr))return false;
++    uint32_t smr=(V165_SID_MASK<<16)|V165_SID;
++    uint32_t s2cr=e->cb|(3u<<8);
++    /* Publish VALID last, matching the actually enabled encoding. */
++    if(!set(e,V165_SMMU_PA+R_SMR(e->smr),smr)||
++        !set(e,V165_SMMU_PA+R_S2CR(e->smr),s2cr))return false;
++    if(g->exids){s2cr|=1u<<10;if(!set(e,V165_SMMU_PA+R_S2CR(e->smr),s2cr))return false;}
++    else{smr|=1u<<31;if(!set(e,V165_SMMU_PA+R_SMR(e->smr),smr))return false;}
++    e->expected_smr=smr;e->expected_s2cr=s2cr;
++    return true;
++}
++static bool final_readback(struct v165_engine *e)
++{
++    const struct v165_geometry *g=&e->before[0].geometry;
++    const uint64_t cb=cb_address(g,e->cb,0);
++    uint64_t ttbr0,ttbr1;
++    if(!quiescent(e)||!match(e,V165_SMMU_PA+R_CR0,e->expected_cr0)||
++        !match(e,gr1_address(g,e->cb*4u),e->expected_cbar)||
++        !match(e,gr1_address(g,0x800u+e->cb*4u),e->expected_cba2r)||
++        !match(e,cb+C_TCR,e->expected_tcr)||!match(e,cb+C_TCR2,e->expected_tcr2)||
++        !match(e,cb+C_SCTLR,e->expected_sctlr)||!match(e,cb+C_ACTLR,V165_ACTLR)||
++        !match(e,cb+C_MAIR0,0xf404ff44u)||!match(e,cb+C_MAIR1,0xe4u)||
++        !rq(e,cb+C_TTBR0,&ttbr0)||!rq(e,cb+C_TTBR1,&ttbr1))return false;
++    if(ttbr0!=e->ttbr0||ttbr1!=e->ttbr1){fail(e,VG2_IO);return false;}
++    for(uint32_t i=0;i<g->smr_count;++i)
++        if(!match(e,V165_SMMU_PA+R_SMR(i),i==e->smr?e->expected_smr:0)||
++            !match(e,V165_SMMU_PA+R_S2CR(i),i==e->smr?e->expected_s2cr:S2CR_IDLE))return false;
++    for(uint32_t i=0;i<g->cb_count;++i)
++        if(!match(e,cb_address(g,i,C_SCTLR),i==e->cb?e->expected_sctlr:0)||
++            !match(e,cb_address(g,i,C_FSR),0)||!match(e,cb_address(g,i,C_STATUS),0))return false;
++    if(!match(e,V165_SMMU_PA+R_GFSR,0)||!match(e,V165_SMMU_PA+R_GSTATUS,0))return false;
++    enum vg2_result r=v165_tables_verify(e->layout,e->pool_pa,e->tables,e->layout->table_span);
++    if(r!=VG2_OK){fail(e,r);return false;}return tick(e);
++}
++enum vg2_result v165_controller_run(struct v165_engine *e,const void *scope,uint64_t end)
++{
++    if(!e||!scope||!end||!e->layout||!e->tables||!e->io.now_us||!e->io.read32||
++        !e->io.write32||!e->io.read64||!e->io.write64)return VG2_ARGUMENT;
++    if(e->attempted)return e->poisoned?e->error:VG2_STATE;
++    e->attempted=true;e->scope=scope;e->deadline_us=end;e->error=VG2_OK;
++    if(!snapshot(e,&e->before[0])||!snapshot(e,&e->before[1]))goto failed;
++    if(select_namespace(e)!=VG2_OK)goto failed;
++    if(!initialize_namespace(e)||!configure_context(e)||!final_readback(e))goto failed;
++    e->ready=true;e->scope=NULL;return VG2_OK;
++failed:
++    e->scope=NULL;e->ready=false;e->poisoned=true;
++    if(e->error==VG2_OK)e->error=VG2_IO;
++    return e->error;
++}
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu_internal.h
+@@ -0,0 +1,82 @@
++#ifndef VENUS_GMU_SMMU_INTERNAL165_H
++#define VENUS_GMU_SMMU_INTERNAL165_H
++#include "venus_gmu_smmu.h"
++#define V165_CPU_PAGE_BYTES 16384u
++#define V165_MAX_TABLES 16u
++#define V165_MAX_CB 128u
++#define V165_MAX_SMR 128u
++#define V165_SMMU_PA UINT64_C(0x03da0000)
++#define V165_SMMU_BYTES 0x20000u
++#define V165_TCU_PA UINT64_C(0x03dc2000)
++#define V165_TCU_BYTES 0x20u
++#define V165_CM3_RESET_PA UINT64_C(0x03d7e000)
++#define V165_SPTPRAC_STATUS_PA UINT64_C(0x03d7e340)
++#define V165_GX_GDSCR_PA UINT64_C(0x03d9100c)
++#define V165_GX_CLAMP_PA UINT64_C(0x03d9158c)
++#define V165_SID 5u
++#define V165_SID_MASK 0x400u
++#define V165_ACTLR 0x32bu
++#define V165_LEAF_ATTR UINT64_C(0xe03) /* NC index0, OSH, AF, nG, privileged RW */
++#define V165_PA_MASK UINT64_C(0x0000fffffffff000)
++struct v165_table { uint32_t level, key; };
++struct v165_page { uint32_t iova, buffer_offset; };
++struct v165_layout {
++    struct v165_table tables[V165_MAX_TABLES];
++    struct v165_page pages[VG2_MAX_PAGES];
++    uint32_t page_count, table_count, buffer_bytes, buffer_span, table_span, pool_bytes;
++};
++/* Internal pure data/protocol interfaces, not production authority. Host
++ * fixtures can exercise these; only the XNU private registry mints references.
++ */
++enum vg2_result v165_layout_build(const struct vg2_memory_plan *, struct v165_layout *);
++enum vg2_result v165_pool_validate(const struct v165_layout *, uint64_t physical,
++    uint64_t cpu, uint32_t physical_bits);
++enum vg2_result v165_tables_build(const struct v165_layout *, uint64_t pool_pa,
++    uint64_t *tables, size_t bytes);
++enum vg2_result v165_tables_verify(const struct v165_layout *, uint64_t pool_pa,
++    const uint64_t *tables, size_t bytes);
++bool v165_native_ram_contains(uint64_t, uint64_t);
++bool v165_native_reserved_overlap(uint64_t, uint64_t);
++struct v165_geometry {
++    uint32_t cb_count, s2_count, smr_count, page_shift, cb_base, asid_bits;
++    uint32_t va_bits, ipa_bits, pa_bits, sid_bits;
++    bool exids, vmid16, coherent_walk;
++};
++enum vg2_result v165_geometry_decode(uint32_t id0, uint32_t id1, uint32_t id2,
++    struct v165_geometry *);
++struct v165_reg_io {
++    void *context;
++    bool (*now_us)(void *, uint64_t *);
++    bool (*read32)(void *, const void *, uint64_t, uint32_t *, uint64_t);
++    bool (*write32)(void *, const void *, uint64_t, uint32_t, uint64_t);
++    bool (*read64)(void *, const void *, uint64_t, uint64_t *, uint64_t);
++    bool (*write64)(void *, const void *, uint64_t, uint64_t, uint64_t);
++};
++struct v165_cb_snapshot {
++    uint32_t cbar,cba2r,sctlr,actlr,tcr,tcr2,mair0,mair1,fsr,status;
++    uint64_t ttbr0,ttbr1;
++    bool stage1_fields_observed;
++};
++struct v165_snapshot {
++    uint32_t id[4],cr0,cr2,acr,gfsr,gfsynr[3],status,tcu,cm3_reset,sptprac,gx_gdscr,gx_clamp;
++    uint32_t smr[V165_MAX_SMR],s2cr[V165_MAX_SMR];
++    struct v165_cb_snapshot cb[V165_MAX_CB];
++    struct v165_geometry geometry;
++};
++#define V165_MAX_ACCESSES 32768u
++#define V165_MAX_SYNC_POLLS 512u
++struct v165_engine {
++    struct v165_reg_io io;
++    const void *scope;
++    const struct v165_layout *layout;
++    const uint64_t *tables;
++    uint64_t pool_pa,last_us,deadline_us,ttbr0,ttbr1;
++    uint32_t accesses,writes,cb,smr,asid,global_syncs,local_syncs;
++    uint32_t expected_cr0,expected_cbar,expected_cba2r,expected_tcr,expected_tcr2;
++    uint32_t expected_sctlr,expected_smr,expected_s2cr;
++    bool attempted,touched,ready,poisoned,global_initialized;
++    enum vg2_result error;
++    struct v165_snapshot before[2];
++};
++enum vg2_result v165_controller_run(struct v165_engine *,const void *,uint64_t);
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu_memory.c
+@@ -0,0 +1,135 @@
++/* Native lineage7ede io-pgtable-arm.c: 4K, three-level AArch64 S1. This
++ * adapter uses page descriptors only, making every mapping independently
++ * verifiable. CPU granule16K and IOMMU granule4K are deliberately separate. */
++#include "venus_gmu_smmu_internal.h"
++static void clear_bytes(void *p, size_t n)
++{ uint8_t *b=p; for(size_t i=0;i<n;++i)b[i]=0; }
++static uint32_t round_cpu(uint32_t n)
++{ return (n+V165_CPU_PAGE_BYTES-1u)&~(V165_CPU_PAGE_BYTES-1u); }
++static int find_table(const struct v165_layout *l,uint32_t level,uint32_t key)
++{ for(uint32_t i=0;i<l->table_count;++i)if(l->tables[i].level==level&&l->tables[i].key==key)return (int)i;return -1; }
++static enum vg2_result add_table(struct v165_layout *l,uint32_t level,uint32_t key)
++{
++    if(find_table(l,level,key)>=0)return VG2_OK;
++    if(l->table_count>=V165_MAX_TABLES)return VG2_LIMIT;
++    l->tables[l->table_count++]=(struct v165_table){level,key};return VG2_OK;
++}
++enum vg2_result v165_layout_build(const struct vg2_memory_plan *p,struct v165_layout *l)
++{
++    if(!p||!l)return VG2_ARGUMENT;
++    clear_bytes(l,sizeof(*l));
++    if(!p->allocation_count||p->allocation_count>VG2_MAX_ALLOCATIONS||
++        !p->total_pages||p->total_pages>VG2_MAX_PAGES)return VG2_RANGE;
++    l->tables[l->table_count++]=(struct v165_table){1,0};
++    l->tables[l->table_count++]=(struct v165_table){0,0}; /* native empty TTBR1 */
++    for(uint32_t i=0;i<p->allocation_count;++i){
++        const struct vg2_allocation *a=&p->allocations[i];
++        if(!a->bytes||((a->iova|a->bytes)&4095u)||
++            (uint64_t)a->iova+a->bytes>UINT64_C(0x100000000))return VG2_ALIGNMENT;
++        if(!venus_range_contains(venus_a660_gmu_vma[VENUS_CACHE],a->iova,a->bytes)&&
++            !venus_range_contains(venus_a660_gmu_vma[VENUS_NONCACHED],a->iova,a->bytes))return VG2_RANGE;
++        for(uint32_t off=0;off<a->bytes;off+=4096u){
++            uint32_t va=a->iova+off;
++            if(l->page_count>=VG2_MAX_PAGES)return VG2_LIMIT;
++            for(uint32_t j=0;j<l->page_count;++j)if(l->pages[j].iova==va)return VG2_OVERLAP;
++            enum vg2_result r=add_table(l,2,va>>30);
++            if(r==VG2_OK)r=add_table(l,3,va>>21);
++            if(r!=VG2_OK)return r;
++            l->pages[l->page_count]=(struct v165_page){va,l->page_count*4096u};
++            ++l->page_count;
++        }
++    }
++    l->buffer_bytes=l->page_count*4096u;
++    if(l->page_count!=p->total_pages||l->buffer_bytes!=p->total_bytes)return VG2_FORMAT;
++    l->buffer_span=round_cpu(l->buffer_bytes);
++    l->table_span=round_cpu(l->table_count*4096u);
++    l->pool_bytes=l->buffer_span+l->table_span;
++    return VG2_OK;
++}
++enum vg2_result v165_pool_validate(const struct v165_layout *l,uint64_t pa,uint64_t cpu,uint32_t bits)
++{
++    if(!l||!l->pool_bytes||bits<32||bits>48)return VG2_ARGUMENT;
++    if(!pa||!cpu||((pa|cpu)&(V165_CPU_PAGE_BYTES-1u)))return VG2_ALIGNMENT;
++    if(l->pool_bytes!=l->buffer_span+l->table_span||
++        l->buffer_span!=round_cpu(l->buffer_bytes)||l->table_span!=round_cpu(l->table_count*4096u)||
++        !l->table_count||l->table_count>V165_MAX_TABLES)return VG2_FORMAT;
++    if(pa>UINT64_MAX-l->pool_bytes||cpu>UINT64_MAX-l->pool_bytes||
++        pa+l->pool_bytes>(UINT64_C(1)<<bits))return VG2_RANGE;
++    if(!v165_native_ram_contains(pa,l->pool_bytes))return VG2_RANGE;
++    if(v165_native_reserved_overlap(pa,l->pool_bytes))return VG2_OVERLAP;
++    for(size_t i=0;i<VENUS_WINDOW_COUNT;++i)
++        if(venus_ranges_overlap((struct venus_range){pa,l->pool_bytes},venus_a660_expected.windows[i]))return VG2_OVERLAP;
++    return VG2_OK;
++}
++static enum vg2_result table_layout_check(const struct v165_layout *l,uint64_t pa,const uint64_t *t,size_t bytes)
++{
++    if(!l||!t||((uintptr_t)t&7u)||!pa||(pa&16383u))return VG2_ALIGNMENT;
++    if(l->table_count<2||l->table_count>V165_MAX_TABLES||!l->page_count||l->page_count>VG2_MAX_PAGES||
++        l->buffer_bytes!=l->page_count*4096u||l->pool_bytes!=l->buffer_span+l->table_span||
++        l->table_span!=round_cpu(l->table_count*4096u)||bytes!=l->table_span||
++        l->buffer_span!=round_cpu(l->page_count*4096u)||
++        pa>UINT64_C(0x100000000)-l->pool_bytes)return VG2_RANGE;
++    if(l->tables[0].level!=1||l->tables[0].key||l->tables[1].level||l->tables[1].key)return VG2_FORMAT;
++    for(uint32_t i=2;i<l->table_count;++i){
++        if(l->tables[i].level<2||l->tables[i].level>3)return VG2_FORMAT;
++        if(l->tables[i].key>=(l->tables[i].level==2?4u:2048u))return VG2_RANGE;
++        for(uint32_t j=0;j<i;++j)if(l->tables[j].level==l->tables[i].level&&l->tables[j].key==l->tables[i].key)return VG2_OVERLAP;
++    }
++    for(uint32_t i=0;i<l->page_count;++i){
++        if(l->pages[i].buffer_offset!=i*4096u||(l->pages[i].iova&4095u))return VG2_FORMAT;
++        if(find_table(l,2,l->pages[i].iova>>30)<0||find_table(l,3,l->pages[i].iova>>21)<0)return VG2_MISSING;
++        for(uint32_t j=0;j<i;++j)if(l->pages[j].iova==l->pages[i].iova)return VG2_OVERLAP;
++    }
++    return VG2_OK;
++}
++static uint64_t expected_entry(const struct v165_layout *l,uint64_t pa,uint32_t table,uint32_t slot)
++{
++    const struct v165_table *meta=&l->tables[table];
++    if(meta->level==1||meta->level==2){
++        uint32_t level=meta->level+1u;
++        uint32_t key=meta->level==1?slot:(meta->key<<9)|slot;
++        int child=find_table(l,level,key);
++        if(child>=0)return (pa+l->buffer_span+(uint32_t)child*4096u)|UINT64_C(3);
++    }else if(meta->level==3){
++        uint32_t va=(meta->key<<21)|(slot<<12);
++        for(uint32_t i=0;i<l->page_count;++i)if(l->pages[i].iova==va)
++            return (pa+l->pages[i].buffer_offset)|V165_LEAF_ATTR;
++    }
++    return 0;
++}
++enum vg2_result v165_tables_build(const struct v165_layout *l,uint64_t pa,uint64_t *t,size_t bytes)
++{
++    enum vg2_result r=table_layout_check(l,pa,t,bytes);if(r!=VG2_OK)return r;
++    clear_bytes(t,bytes);
++    for(uint32_t i=0;i<l->table_count;++i)for(uint32_t j=0;j<512u;++j)t[i*512u+j]=expected_entry(l,pa,i,j);
++    return v165_tables_verify(l,pa,t,bytes);
++}
++enum vg2_result v165_tables_verify(const struct v165_layout *l,uint64_t pa,const uint64_t *t,size_t bytes)
++{
++    enum vg2_result r=table_layout_check(l,pa,t,bytes);if(r!=VG2_OK)return r;
++    for(uint32_t i=0;i<l->table_count;++i)for(uint32_t j=0;j<512u;++j)
++        if(t[i*512u+j]!=expected_entry(l,pa,i,j))return VG2_IO;
++    for(size_t i=l->table_count*512u;i<bytes/8u;++i)if(t[i])return VG2_IO;
++    return VG2_OK;
++}
++static uint32_t address_bits(uint32_t field)
++{ static const uint32_t bits[]={32,36,40,42,44,48};return field<6?bits[field]:0; }
++enum vg2_result v165_geometry_decode(uint32_t id0,uint32_t id1,uint32_t id2,struct v165_geometry *g)
++{
++    if(!g)return VG2_ARGUMENT;clear_bytes(g,sizeof(*g));
++    if(id0==UINT32_MAX||id1==UINT32_MAX||id2==UINT32_MAX||
++        !(id0&(1u<<30))||!(id0&(1u<<27))||!(id2&(1u<<12)))return VG2_MISSING;
++    g->smr_count=id0&255u;g->cb_count=id1&255u;g->s2_count=(id1>>16)&255u;
++    g->page_shift=(id1&(1u<<31))?16u:12u;g->cb_base=(1u<<(((id1>>28)&7u)+1u))<<g->page_shift;
++    if(!g->smr_count||g->smr_count>128u||!g->cb_count||g->cb_count>128u||g->s2_count>=g->cb_count||
++        g->cb_base>V165_SMMU_BYTES/2u||g->cb_count>(g->cb_base>>g->page_shift)||
++        ((uint64_t)g->cb_count<<g->page_shift)>V165_SMMU_BYTES-g->cb_base)return VG2_RANGE;
++    g->exids=(id0&(1u<<8))!=0;g->vmid16=(id2&(1u<<15))!=0;g->coherent_walk=(id0&(1u<<14))!=0;
++    g->sid_bits=g->exids?16u:((id0>>9)&15u);g->asid_bits=16u;
++    g->va_bits=address_bits((id2>>8)&15u);g->ipa_bits=address_bits(id2&15u);g->pa_bits=address_bits((id2>>4)&15u);
++    if(g->sid_bits<11u||!g->va_bits||!g->ipa_bits||!g->pa_bits)return VG2_MISSING;
++    if(g->va_bits>39u)g->va_bits=39u;
++    /* Three levels require >30 VA bits; all native mappings fit32 bits. */
++    if(g->va_bits<32u||!g->coherent_walk)return VG2_MISSING;
++    return VG2_OK;
++}
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu_owner.c
+@@ -0,0 +1,35 @@
++#include "venus_gmu_smmu_owner.h"
++#ifdef V165_HOST_TEST
++#include "v165_xnu_test_shim.h"
++#else
++#include <pexpert/pexpert.h>
++#endif
++struct v165_namespace_ref { const struct v165_owned_ref *owner; };
++static uintptr_t namespace_writer;
++static struct v165_namespace_ref native_owner;
++bool v165_legacy_namespace_claim(void)
++{
++    uintptr_t expected=0;
++    return __atomic_compare_exchange_n(&namespace_writer,&expected,1,false,
++        __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
++}
++const struct v165_namespace_ref *v165_namespace_claim(const struct v165_owned_ref *owner)
++{
++    int venus=0,legacy=0;
++    if(!owner||!v165_xnu_owner_registered(owner))return NULL;
++    if(!PE_parse_boot_argn("venus",&venus,sizeof(venus))||venus!=1)return NULL;
++    (void)PE_parse_boot_argn("sweetgpu",&legacy,sizeof(legacy));
++    if(legacy>0)return NULL;
++    uintptr_t expected=0;
++    if(!__atomic_compare_exchange_n(&namespace_writer,&expected,(uintptr_t)owner,false,
++        __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return NULL;
++    native_owner.owner=owner;
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++    return &native_owner;
++}
++bool v165_namespace_held(const struct v165_namespace_ref *reference,const struct v165_owned_ref *owner)
++{
++    if(reference!=&native_owner||!owner||
++        __atomic_load_n(&namespace_writer,__ATOMIC_ACQUIRE)!=(uintptr_t)owner)return false;
++    return native_owner.owner==owner&&v165_xnu_owner_registered(owner);
++}
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu_owner.h
+@@ -0,0 +1,16 @@
++#ifndef VENUS_GMU_SMMU_OWNER165_H
++#define VENUS_GMU_SMMU_OWNER165_H
++#include <stdbool.h>
++#include <stdint.h>
++struct v165_owned_ref;
++struct v165_namespace_ref;
++/* Private cross-TU writer registry. Existing legacy init and165 use the same
++ * actual CAS. No caller booleans can mint namespace ownership. Claiming165
++ * additionally requires its exact private, successfully allocated object.
++ * The registry is never reset/released, even when a thread/allocation fails.
++ */
++bool v165_legacy_namespace_claim(void);
++const struct v165_namespace_ref *v165_namespace_claim(const struct v165_owned_ref *);
++bool v165_namespace_held(const struct v165_namespace_ref *, const struct v165_owned_ref *);
++bool v165_xnu_owner_registered(const struct v165_owned_ref *);
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu_ranges.c
+@@ -0,0 +1,35 @@
++/* Generated from actual Venus DT SHA256 293dfa1058c1e5b11f707e5104aad2828e84944d15abae47172c2396b14ead90. */
++#include "venus_gmu_smmu_internal.h"
++static const struct venus_range native_ram[] = {
++    {UINT64_C(0x80000000),UINT64_C(0x39700000)},
++    {UINT64_C(0xc0000000),UINT64_C(0x1c0000000)},
++};
++static const struct venus_range native_reserved[] = {
++    {UINT64_C(0x80000000),UINT64_C(0x600000)}, /* /reserved-memory/hyp_region@80000000 */
++    {UINT64_C(0x80600000),UINT64_C(0x260000)}, /* /reserved-memory/xbl_aop_region@80600000 */
++    {UINT64_C(0x80860000),UINT64_C(0x20000)}, /* /reserved-memory/reserved-memory@80860000 */
++    {UINT64_C(0x80880000),UINT64_C(0x14000)}, /* /reserved-memory/res_xbl_uefi_log_region@80880000 */
++    {UINT64_C(0x80900000),UINT64_C(0x200000)}, /* /reserved-memory/smem_region@80900000 */
++    {UINT64_C(0x80b00000),UINT64_C(0x100000)}, /* /reserved-memory/cpucp_fw_region@80b00000 */
++    {UINT64_C(0x80c00000),UINT64_C(0x4600000)}, /* /reserved-memory/cdsp_secure_heap@80c00000 */
++    {UINT64_C(0x85200000),UINT64_C(0x500000)}, /* /reserved-memory/pil_camera_region@85200000 */
++    {UINT64_C(0x85700000),UINT64_C(0x500000)}, /* /reserved-memory/pil_video_region@85700000 */
++    {UINT64_C(0x85c00000),UINT64_C(0x500000)}, /* /reserved-memory/pil_cvp_region@85c00000 */
++    {UINT64_C(0x86100000),UINT64_C(0x3900000)}, /* /reserved-memory/pil_adsp_region@86100000 */
++    {UINT64_C(0x89a00000),UINT64_C(0x2f00000)}, /* /reserved-memory/pil_slpi_region@89a00000 */
++    {UINT64_C(0x8c900000),UINT64_C(0x1e00000)}, /* /reserved-memory/pil_cdsp_region@8c900000 */
++    {UINT64_C(0x8e700000),UINT64_C(0x10000)}, /* /reserved-memory/pil_ipa_fw_region@8e700000 */
++    {UINT64_C(0x8e710000),UINT64_C(0xa000)}, /* /reserved-memory/pil_ipa_gsi_region@8e710000 */
++    {UINT64_C(0x8e71a000),UINT64_C(0x2000)}, /* /reserved-memory/pil_gpu_region@8e71a000 */
++    {UINT64_C(0x8e800000),UINT64_C(0x100000)}, /* /reserved-memory/pil_spss_region@8e800000 */
++    {UINT64_C(0x8f000000),UINT64_C(0x10000000)}, /* /reserved-memory/modem_region@8f000000 */
++    {UINT64_C(0xd8800000),UINT64_C(0xa000000)}, /* /reserved-memory/removed_region@d8800000 */
++    {UINT64_C(0xe2a00000),UINT64_C(0x2300000)}, /* /reserved-memory/splash_region */
++    {UINT64_C(0xec900000),UINT64_C(0x100000)}, /* /reserved-memory/dfps_data_region */
++};
++bool v165_native_ram_contains(uint64_t pa,uint64_t bytes)
++{ for(size_t i=0;i<sizeof(native_ram)/sizeof(native_ram[0]);++i) {
++    if(venus_range_contains(native_ram[i],pa,bytes))return true; } return false; }
++bool v165_native_reserved_overlap(uint64_t pa,uint64_t bytes)
++{ for(size_t i=0;i<sizeof(native_reserved)/sizeof(native_reserved[0]);++i) {
++    if(venus_ranges_overlap(native_reserved[i],(struct venus_range){pa,bytes}))return true; } return false; }
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu_xnu.c
+@@ -0,0 +1,391 @@
++#include "venus_gmu_smmu_internal.h"
++#include "venus_gmu_smmu_owner.h"
++#include "venus_gmu_dependencies.h"
++#include "venus_gmu_transports.h"
++#include "venus_sha256.h"
++#ifdef V165_HOST_TEST
++#include "v165_xnu_test_shim.h"
++#else
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <mach/vm_param.h>
++#include <vm/vm_kern.h>
++#include <vm/pmap.h>
++#include <pexpert/pexpert.h>
++extern vm_offset_t ml_io_map(vm_offset_t,vm_size_t);
++extern vm_offset_t ml_io_map_with_prot(vm_offset_t,vm_size_t,vm_prot_t);
++/* Same in-kernel API boundary used by sweet_ufs/sweet_usb. BSD's build does
++ * not define MACH_KERNEL_PRIVATE, so its pmap header hides these declarations.
++ * Signatures are pinned to osfmk/arm/pmap/pmap.h:494,581 and vm/pmap.h:335,341;
++ * no synthetic implementation or weaker address translation is substituted. */
++extern ppnum_t pmap_find_phys(pmap_t,addr64_t);
++extern boolean_t pmap_valid_page(ppnum_t);
++extern unsigned int pmap_cache_attributes(ppnum_t);
++extern void pmap_set_cache_attributes(ppnum_t,unsigned int);
++#endif
++
++#define V165_REQUIRED (V164_GPLL0|V164_XO|V164_CX|V164_MX|V164_MXC|V164_GMU_HUB|V164_SMMU_BUS)
++#define V165_MAX_SCOPES (VG2_P2_MAX_STEPS+128u)
++struct v165_scope {
++    const struct v165_owned_ref *owner;
++    const struct v163_scope *parent;
++    const struct v164_ref *dependencies;
++    uintptr_t thread;
++    uint64_t deadline;
++    uint32_t active;
++};
++struct v165_owned_ref {
++    uint32_t lifecycle,serializer,stop,scope_count;
++    struct v161_identity identity;
++    const struct v161_session *session;
++    const struct vgr_live_ref *live;
++    const struct v165_namespace_ref *namespace;
++    const struct v163_root_ref *transport_root;
++    struct vg2_memory_plan memory;
++    struct vg2_runtime_evidence evidence;
++    struct v165_layout layout;
++    struct v165_engine engine;
++    struct v165_scope *active;
++    vm_offset_t pool,smmu,tcu,cm3,gpucc;
++    uint64_t pool_pa,last_us;
++    uint32_t cache_changes;
++    bool ram_ready;
++    enum vg2_result failure;
++};
++static struct v165_owned_ref owned;
++static struct v165_scope scopes[V165_MAX_SCOPES];
++static bool equal(const void *a,const void *b,size_t n)
++{ const uint8_t *x=a,*y=b;for(size_t i=0;i<n;++i)if(x[i]!=y[i])return false;return true; }
++static bool nonzero(const uint8_t *a,size_t n)
++{ for(size_t i=0;i<n;++i)if(a[i])return true;return false; }
++static bool identity_equal(const struct v161_identity *a,const struct v161_identity *b)
++{ return a&&b&&a->epoch==b->epoch&&a->run_nonce==b->run_nonce&&a->p2_session==b->p2_session&&
++    equal(a->boot_id,b->boot_id,16)&&equal(a->observation_digest,b->observation_digest,32); }
++static uintptr_t thread_identity(void)
++{ return (uintptr_t)current_thread(); }
++static bool clock_us(void *unused,uint64_t *out)
++{
++    uint64_t ns;(void)unused;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
++    *out=ns/1000u;return *out!=0;
++}
++static enum vg2_result budget(uint64_t end)
++{
++    uint64_t now;
++    if(!end||!clock_us(NULL,&now)||now<owned.last_us)return VG2_CLOCK;
++    owned.last_us=now;return now<end?VG2_OK:VG2_TIMEOUT;
++}
++static enum vg2_result terminal(enum vg2_result r)
++{
++    owned.failure=r;__atomic_store_n(&owned.stop,1u,__ATOMIC_RELEASE);
++    __atomic_store_n(&owned.lifecycle,4u,__ATOMIC_RELEASE);return r;
++}
++bool v165_xnu_owner_registered(const struct v165_owned_ref *ref)
++{
++    return ref==&owned&&owned.ram_ready&&owned.pool&&
++        __atomic_load_n(&owned.lifecycle,__ATOMIC_ACQUIRE)>=2u;
++}
++static bool scope_known(const struct v165_scope *s)
++{
++    uintptr_t p=(uintptr_t)s,first=(uintptr_t)&scopes[0],end=(uintptr_t)&scopes[V165_MAX_SCOPES];
++    return p>=first&&p<end&&(p-first)%sizeof(scopes[0])==0;
++}
++static enum vg2_result guard(const struct v165_scope *s,uint64_t end)
++{
++    struct v163_scope_view transport={0};struct v164_dependency_view pins={0};
++    if(!scope_known(s)||s!=owned.active||s->owner!=&owned||s->thread!=thread_identity()||
++        !__atomic_load_n(&s->active,__ATOMIC_ACQUIRE)||!end||end>s->deadline||
++        !__atomic_load_n(&owned.serializer,__ATOMIC_ACQUIRE))return VG2_STALE;
++    if(__atomic_load_n(&owned.stop,__ATOMIC_ACQUIRE))return owned.failure;
++    if(!v165_namespace_held(owned.namespace,&owned))return VG2_MISSING;
++    enum vg2_result r=budget(end);if(r!=VG2_OK)return r;
++    r=v163_scope_query(s->parent,owned.session,&owned.identity,owned.live,&transport,end);
++    if(r!=VG2_OK)return r;
++    if(transport.root!=owned.transport_root||!identity_equal(transport.identity,&owned.identity))return VG2_STALE;
++    r=v164_dependencies_query(s->dependencies,s->parent,owned.session,&owned.identity,owned.live,
++        V165_REQUIRED,&pins,end);
++    if(r!=VG2_OK)return r;
++    r=budget(end);if(r!=VG2_OK)return r;
++    if(pins.reference!=s->dependencies||pins.owner!=transport.root||
++        !identity_equal(pins.identity,&owned.identity)||(pins.held_capabilities&V165_REQUIRED)!=V165_REQUIRED||
++        pins.missing||!pins.sampled_at_us||pins.sampled_at_us>owned.last_us)return VG2_MISSING;
++    return VG2_OK;
++}
++static bool cache_clean_tables(void)
++{
++#ifdef V165_HOST_TEST
++    return v165_test_clean(owned.pool+owned.layout.buffer_span,owned.layout.table_span);
++#else
++    uint64_t ctr;__asm__ volatile("mrs %0, ctr_el0":"=r"(ctr));
++    unsigned line=4u<<((ctr>>16)&15u);
++    if(line<16u||line>2048u)return false;
++    uintptr_t start=(uintptr_t)owned.pool+owned.layout.buffer_span;
++    for(uintptr_t p=start;p<start+owned.layout.table_span;p+=line)
++        __asm__ volatile("dc cvac, %0"::"r"(p):"memory");
++    __asm__ volatile("dsb osh":::"memory");return true;
++#endif
++}
++/* mode0: resolve/validate all owned pages without cache changes;
++ * mode1: one attribute transition after mode0 passed; mode2: readback only. */
++static enum vg2_result verify_cpu_pages(unsigned mode,uint64_t end)
++{
++    if(PAGE_SIZE!=V165_CPU_PAGE_BYTES||PAGE_SHIFT!=14)return VG2_POLICY;
++    for(uint32_t off=0;off<owned.layout.pool_bytes;off+=V165_CPU_PAGE_BYTES){
++        enum vg2_result r=budget(end);if(r!=VG2_OK)return r;
++        ppnum_t pn=pmap_find_phys(kernel_pmap,(addr64_t)(owned.pool+off));
++        if(!pn||!pmap_valid_page(pn))return VG2_MISSING;
++        uint64_t pa=(uint64_t)pn<<PAGE_SHIFT;
++        if(!off&&mode==0u)owned.pool_pa=pa;
++        if(pa!=owned.pool_pa+off)return VG2_OVERLAP;
++        /* Verify all four4K subdivisions resolve through the same16K CPU page. */
++        for(uint32_t sub=4096u;sub<V165_CPU_PAGE_BYTES;sub+=4096u)
++            if(pmap_find_phys(kernel_pmap,(addr64_t)(owned.pool+off+sub))!=pn)return VG2_OVERLAP;
++        unsigned attr=pmap_cache_attributes(pn);
++        if(mode<=1u){
++            if(attr!=VM_WIMG_DEFAULT)return VG2_POLICY;
++            if(mode==1u&&off<owned.layout.buffer_span){
++                ++owned.cache_changes; /* attempted attribute changes retained on error */
++                pmap_set_cache_attributes(pn,VM_WIMG_WCOMB);
++                if(pmap_cache_attributes(pn)!=VM_WIMG_WCOMB)return VG2_IO;
++            }
++        }else if(attr!=(off<owned.layout.buffer_span?VM_WIMG_WCOMB:VM_WIMG_DEFAULT))return VG2_IO;
++        r=budget(end);if(r!=VG2_OK)return r;
++    }
++    return v165_pool_validate(&owned.layout,owned.pool_pa,(uint64_t)owned.pool,32u);
++}
++enum vg2_result v165_xnu_prepare(bool enabled,const struct v161_session *session,
++    const struct v161_identity *identity,const struct vgr_live_ref *source,struct venus_blob firmware,
++    uint32_t log,uint32_t hfi,uint64_t end,const struct v165_owned_ref **out)
++{
++    uint32_t zero=0;unsigned venus=0,gate=0;const struct vgr_report *report=NULL;
++    const uint8_t *snapshot=NULL;size_t bytes=0;uint8_t digest[32];enum vg2_result r;
++    if(out)*out=NULL;
++    (void)PE_parse_boot_argn("venus",&venus,sizeof(venus));
++    (void)PE_parse_boot_argn("venusgmummu",&gate,sizeof(gate));
++    if(!enabled||venus!=1u||gate!=1u)return VG2_DISABLED;
++    if(!out||!session||!identity||!identity->p2_session||!identity->epoch||!identity->run_nonce||
++        !nonzero(identity->boot_id,16)||!nonzero(identity->observation_digest,32)||!end)return VG2_ARGUMENT;
++    if(!__atomic_compare_exchange_n(&owned.lifecycle,&zero,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return VG2_STATE;
++    r=budget(end);if(r!=VG2_OK)return terminal(r);
++    if(venus_gpu_resources_live_view(source,&report,&snapshot,&bytes)!=VGR_OK||!snapshot||bytes!=VGR_DB_BYTES)
++        return terminal(VG2_MISSING);
++    if(!vg2_sha256(snapshot,bytes,digest)||!equal(digest,identity->observation_digest,32))return terminal(VG2_HASH);
++    r=vg2_native_memory_plan(firmware,log,hfi,&owned.memory);if(r!=VG2_OK)return terminal(r);
++    r=v165_layout_build(&owned.memory,&owned.layout);if(r!=VG2_OK)return terminal(r);
++    if(PAGE_SIZE!=V165_CPU_PAGE_BYTES||PAGE_SHIFT!=14)return terminal(VG2_POLICY);
++    owned.session=session;owned.identity=*identity;owned.live=source;
++    r=budget(end);if(r!=VG2_OK)return terminal(r);
++    /* One real allocation, below4GiB (all supported SMMUv2 OAS encodings).
++     * No external resource lease is held across kernel allocation/map locks.
++     * NOPAGEWAIT suppresses allocator page waits; it is NOT preemption. */
++    kern_return_t kr=kmem_alloc_contig(kernel_map,&owned.pool,owned.layout.pool_bytes,
++        V165_CPU_PAGE_BYTES-1u,(ppnum_t)(UINT32_MAX>>PAGE_SHIFT),0,
++        KMA_DATA|KMA_NOPAGEWAIT|KMA_ZERO,VM_KERN_MEMORY_IOKIT);
++    r=budget(end);if(r!=VG2_OK)return terminal(r); /* retain even if it just arrived late */
++    if(kr!=KERN_SUCCESS||!owned.pool)return terminal(VG2_MISSING);
++    r=verify_cpu_pages(0u,end);if(r!=VG2_OK)return terminal(r);
++    r=verify_cpu_pages(1u,end);if(r!=VG2_OK)return terminal(r);
++    r=v165_tables_build(&owned.layout,owned.pool_pa,
++        (uint64_t *)(owned.pool+owned.layout.buffer_span),owned.layout.table_span);
++    if(r!=VG2_OK)return terminal(r);
++    if(!cache_clean_tables())return terminal(VG2_IO);
++    r=verify_cpu_pages(2u,end);if(r!=VG2_OK)return terminal(r);
++    /* CPU mappings only; these APIs do not load/store the peripheral.
++     * TCU and fresh quiescence surfaces have read-only PTEs as well as an
++     * exact callback read whitelist. Only the owned SMMU window is writable. */
++    const uint64_t map_pa[]={V165_SMMU_PA,V165_TCU_PA&~UINT64_C(16383),
++        V165_CM3_RESET_PA&~UINT64_C(16383),V165_GX_GDSCR_PA&~UINT64_C(16383)};
++    vm_offset_t *map_out[]={&owned.smmu,&owned.tcu,&owned.cm3,&owned.gpucc};
++    for(unsigned i=0;i<4u;++i){
++        r=budget(end);if(r!=VG2_OK)return terminal(r);
++        *map_out[i]=i==0u?ml_io_map((vm_offset_t)map_pa[i],V165_SMMU_BYTES):
++            ml_io_map_with_prot((vm_offset_t)map_pa[i],V165_CPU_PAGE_BYTES,VM_PROT_READ);
++        r=budget(end);if(r!=VG2_OK)return terminal(r);
++        if(!*map_out[i])return terminal(VG2_MISSING);
++    }
++    owned.ram_ready=true;__atomic_store_n(&owned.lifecycle,2u,__ATOMIC_RELEASE);
++    owned.namespace=v165_namespace_claim(&owned);
++    if(!owned.namespace)return terminal(VG2_MISSING);
++    owned.engine.layout=&owned.layout;owned.engine.pool_pa=owned.pool_pa;
++    owned.engine.tables=(const uint64_t *)(owned.pool+owned.layout.buffer_span);
++    *out=&owned;return VG2_OK;
++}
++enum vg2_result v165_scope_acquire(const struct v165_owned_ref *ref,const struct v163_scope *parent,
++    const struct v164_ref *dependencies,uint64_t end,const struct v165_scope **out)
++{
++    struct v163_scope_view transport={0};struct v164_dependency_view pins={0};uint32_t zero=0;
++    if(out)*out=NULL;
++    if(!out||ref!=&owned||!v165_xnu_owner_registered(ref)||!parent||!dependencies||!end)return VG2_MISSING;
++    if(__atomic_load_n(&owned.stop,__ATOMIC_ACQUIRE))return owned.failure;
++    if(!v165_namespace_held(owned.namespace,ref))return VG2_MISSING;
++    if(!__atomic_compare_exchange_n(&owned.serializer,&zero,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return VG2_AGAIN;
++    enum vg2_result r=budget(end);if(r!=VG2_OK)goto failed;
++    r=v163_scope_query(parent,owned.session,&owned.identity,owned.live,&transport,end);if(r!=VG2_OK)goto failed;
++    if(!identity_equal(transport.identity,&owned.identity)){r=VG2_STALE;goto failed;}
++    if(owned.transport_root&&owned.transport_root!=transport.root){r=VG2_STALE;goto failed;}
++    r=v164_dependencies_query(dependencies,parent,owned.session,&owned.identity,owned.live,V165_REQUIRED,&pins,end);
++    if(r!=VG2_OK)goto failed; /* current actual164 always stops here, before MMIO */
++    if(pins.reference!=dependencies||pins.owner!=transport.root||!identity_equal(pins.identity,&owned.identity)||
++        (pins.held_capabilities&V165_REQUIRED)!=V165_REQUIRED||pins.missing||!pins.sampled_at_us){r=VG2_MISSING;goto failed;}
++    r=budget(end);if(r!=VG2_OK)goto failed;
++    if(pins.sampled_at_us>owned.last_us){r=VG2_STALE;goto failed;}
++    if(owned.scope_count>=V165_MAX_SCOPES){r=VG2_LIMIT;goto failed;}
++    struct v165_scope *s=&scopes[owned.scope_count++];
++    s->owner=ref;s->parent=parent;s->dependencies=dependencies;s->thread=thread_identity();s->deadline=end;
++    owned.transport_root=transport.root;owned.active=s;__atomic_store_n(&s->active,1u,__ATOMIC_RELEASE);
++    *out=s;return VG2_OK;
++failed:
++    __atomic_store_n(&owned.serializer,0u,__ATOMIC_RELEASE);
++    return terminal(r); /* no second attempt with a replacement/forged producer */
++}
++enum vg2_result v165_scope_release(const struct v165_scope *scope)
++{
++    if(!scope_known(scope)||scope!=owned.active||scope->owner!=&owned||scope->thread!=thread_identity()||
++        !__atomic_load_n(&scope->active,__ATOMIC_ACQUIRE))return VG2_STALE;
++    __atomic_store_n(&((struct v165_scope *)scope)->active,0u,__ATOMIC_RELEASE);
++    owned.active=NULL;__atomic_store_n(&owned.serializer,0u,__ATOMIC_RELEASE);return VG2_OK;
++}
++static vm_offset_t address(uint64_t pa)
++{
++    if(pa>=V165_SMMU_PA&&pa-V165_SMMU_PA<V165_SMMU_BYTES)return owned.smmu+(vm_offset_t)(pa-V165_SMMU_PA);
++    if(pa==V165_TCU_PA+0x18u)return owned.tcu+(vm_offset_t)(pa-(V165_TCU_PA&~UINT64_C(16383)));
++    if(pa==V165_CM3_RESET_PA||pa==V165_SPTPRAC_STATUS_PA)
++        return owned.cm3+(vm_offset_t)(pa-(V165_CM3_RESET_PA&~UINT64_C(16383)));
++    if(pa==V165_GX_GDSCR_PA||pa==V165_GX_CLAMP_PA)
++        return owned.gpucc+(vm_offset_t)(pa-(V165_GX_GDSCR_PA&~UINT64_C(16383)));
++    return 0;
++}
++static bool allowed(uint64_t pa,bool write,bool wide,uint64_t value)
++{
++    const struct v165_engine *e=&owned.engine;const struct v165_geometry *g=&e->before[0].geometry;
++    if(pa==V165_CM3_RESET_PA||pa==V165_SPTPRAC_STATUS_PA||pa==V165_GX_GDSCR_PA||pa==V165_GX_CLAMP_PA||pa==V165_TCU_PA+0x18u)
++        return !write&&!wide;
++    if(pa<V165_SMMU_PA||pa-V165_SMMU_PA>=V165_SMMU_BYTES)return false;
++    uint32_t off=(uint32_t)(pa-V165_SMMU_PA);
++    if(!wide){
++        if(!write&&(off==0||off==8u||off==0x10u||off==0x20u||off==0x24u||off==0x28u||
++            off==0x3cu||off==0x48u||off==0x50u||off==0x54u||off==0x58u||off==0x74u))return true;
++        if(write&&off==0)return e->global_syncs==1u&&value==e->expected_cr0;
++        if(write&&off==0x48u)return value==e->before[0].gfsr;
++        if(write&&(off==0x68u||off==0x6cu||off==0x70u))return value==UINT32_MAX;
++        if(off>=0x800u&&off<0x800u+g->smr_count*4u){
++            uint32_t index=(off-0x800u)/4u;
++            return !write||value==0||
++                (index==e->smr&&(value==((V165_SID_MASK<<16)|V165_SID)||
++                (!g->exids&&value==((1u<<31)|(V165_SID_MASK<<16)|V165_SID))));
++        }
++        if(off>=0xc00u&&off<0xc00u+g->smr_count*4u){
++            uint32_t index=(off-0xc00u)/4u;
++            return !write||value==0x20300u||
++                (index==e->smr&&(value==(e->cb|0x300u)||(g->exids&&value==(e->cb|0x700u))));
++        }
++        uint32_t gr1=1u<<g->page_shift;
++        if(g->cb_count&&off>=gr1&&off<gr1+g->cb_count*4u)
++            return !write||((off-gr1)/4u==e->cb&&value==e->expected_cbar);
++        if(g->cb_count&&off>=gr1+0x800u&&off<gr1+0x800u+g->cb_count*4u)
++            return !write||((off-gr1-0x800u)/4u==e->cb&&value==e->expected_cba2r);
++    }
++    if(!g->cb_count||off<g->cb_base)return false;
++    uint32_t idx=(off-g->cb_base)>>g->page_shift,reg=(off-g->cb_base)&((1u<<g->page_shift)-1u);
++    if(idx>=g->cb_count)return false;
++    if(wide)return (reg==0x20u||reg==0x28u)&&(!write||
++        (idx==e->cb&&value==(reg==0x20u?e->ttbr0:e->ttbr1)));
++    if(!write)return reg==0||reg==4u||reg==0x10u||reg==0x30u||reg==0x38u||reg==0x3cu||reg==0x58u||reg==0x7f4u;
++    if(reg==0)return value==0||(idx==e->cb&&e->global_initialized&&value==e->expected_sctlr);
++    if(reg==0x58u)return value==0xc00001feu;
++    if(idx!=e->cb)return false;
++    return (reg==4u&&value==V165_ACTLR)||(reg==0x10u&&value==e->expected_tcr2)||
++        (reg==0x30u&&value==e->expected_tcr)||(reg==0x38u&&value==0xf404ff44u)||
++        (reg==0x3cu&&value==0xe4u)||(reg==0x610u&&value==e->asid)||(reg==0x7f0u&&value==UINT32_MAX);
++}
++static bool read32(void *unused,const void *token,uint64_t pa,uint32_t *value,uint64_t end)
++{
++    vm_offset_t a;(void)unused;
++    if(!value||(pa&3u)||guard(token,end)!=VG2_OK||!allowed(pa,false,false,0)||(a=address(pa))==0)return false;
++#ifdef V165_HOST_TEST
++    *value=v165_test_load32(a);
++#else
++    *value=*(volatile uint32_t *)a;__asm__ volatile("dmb oshld":::"memory");
++#endif
++    return guard(token,end)==VG2_OK;
++}
++static bool read64(void *unused,const void *token,uint64_t pa,uint64_t *value,uint64_t end)
++{
++    vm_offset_t a;(void)unused;
++    if(!value||(pa&7u)||guard(token,end)!=VG2_OK||!allowed(pa,false,true,0)||(a=address(pa))==0)return false;
++#ifdef V165_HOST_TEST
++    *value=v165_test_load64(a);
++#else
++    *value=*(volatile uint64_t *)a;__asm__ volatile("dmb oshld":::"memory");
++#endif
++    return guard(token,end)==VG2_OK;
++}
++static bool write32(void *unused,const void *token,uint64_t pa,uint32_t value,uint64_t end)
++{
++    vm_offset_t a;(void)unused;
++    if((pa&3u)||guard(token,end)!=VG2_OK||!allowed(pa,true,false,value)||(a=address(pa))==0)return false;
++#ifdef V165_HOST_TEST
++    v165_test_store32(a,value);
++#else
++    __asm__ volatile("dmb oshst":::"memory");*(volatile uint32_t *)a=value;__asm__ volatile("dsb osh":::"memory");
++#endif
++    return guard(token,end)==VG2_OK;
++}
++static bool write64(void *unused,const void *token,uint64_t pa,uint64_t value,uint64_t end)
++{
++    vm_offset_t a;(void)unused;
++    if((pa&7u)||guard(token,end)!=VG2_OK||!allowed(pa,true,true,value)||(a=address(pa))==0)return false;
++#ifdef V165_HOST_TEST
++    v165_test_store64(a,value);
++#else
++    __asm__ volatile("dmb oshst":::"memory");*(volatile uint64_t *)a=value;__asm__ volatile("dsb osh":::"memory");
++#endif
++    return guard(token,end)==VG2_OK;
++}
++static void fill_evidence(void)
++{
++    struct vg2_runtime_evidence *v=&owned.evidence;const struct v165_engine *e=&owned.engine;
++    const struct v165_geometry *g=&e->before[0].geometry;
++    memcpy(v->boot_id,owned.identity.boot_id,16);memcpy(v->observation_digest,owned.identity.observation_digest,32);
++    v->ownership_epoch=owned.identity.epoch;v->run_nonce=owned.identity.run_nonce;
++    v->gmu_stream_id=V165_SID;v->gmu_stream_mask=V165_SID_MASK;
++    v->context_supplied=true;v->smr_supplied=true;v->route_owned=true;v->page_table_owned=true;
++    v->context_bank=e->cb;v->context_count=g->cb_count;v->smr_index=e->smr;v->smr_count=g->smr_count;
++    v->observed_ttbr=e->ttbr0;v->decoded_page_table_pa=e->ttbr0&V165_PA_MASK;
++    v->owned_page_table=(struct venus_range){owned.pool_pa+owned.layout.buffer_span,owned.layout.table_span};
++    v->ttbr_decoding_verified=true;v->translation_attributes_verified=true;v->fault_baseline_clean=true;
++    v->owned_ram[0]=(struct venus_range){owned.pool_pa,owned.layout.pool_bytes};v->owned_ram_count=1;
++    v->page_count=owned.layout.page_count;
++    for(uint32_t i=0;i<owned.layout.page_count;++i){
++        const struct v165_page *p=&owned.layout.pages[i];
++        v->pages[i]=(struct vg2_owned_page){p->iova,owned.pool_pa+p->buffer_offset,
++            (volatile uint32_t *)(owned.pool+p->buffer_offset),VG2_UNCACHED_SHARED,true,true,true};
++    }
++    /* All other fields deliberately remain zero. This is a mapping receipt,
++     * not a copied/fabricated complete P2 runtime-evidence object. */
++}
++enum vg2_result v165_map_step(const struct v165_scope *s,uint64_t end)
++{
++    enum vg2_result r=guard(s,end);if(r!=VG2_OK)return r;
++    if(owned.engine.attempted)return owned.engine.poisoned?owned.engine.error:VG2_STATE;
++    r=verify_cpu_pages(2u,end);if(r!=VG2_OK)return terminal(r);
++    if(!cache_clean_tables())return terminal(VG2_IO);
++    owned.engine.io=(struct v165_reg_io){NULL,clock_us,read32,write32,read64,write64};
++    r=v165_controller_run(&owned.engine,s,end);if(r!=VG2_OK)return terminal(r);
++    r=guard(s,end);if(r!=VG2_OK)return terminal(r);
++    fill_evidence();__atomic_store_n(&owned.lifecycle,3u,__ATOMIC_RELEASE);return VG2_OK;
++}
++enum vg2_result v165_mapping_query(const struct v165_scope *s,struct v165_memory_view *view,uint64_t end)
++{
++    if(view)*view=(struct v165_memory_view){0};if(!view)return VG2_ARGUMENT;
++    enum vg2_result r=guard(s,end);if(r!=VG2_OK)return r;
++    if(!owned.engine.ready||owned.engine.poisoned||__atomic_load_n(&owned.lifecycle,__ATOMIC_ACQUIRE)!=3u)return VG2_MISSING;
++    r=verify_cpu_pages(2u,end);if(r!=VG2_OK)return terminal(r);
++    r=v165_tables_verify(&owned.layout,owned.pool_pa,owned.engine.tables,owned.layout.table_span);
++    if(r!=VG2_OK)return terminal(r);
++    *view=(struct v165_memory_view){&owned.memory,&owned.evidence,V165_CPU_PAGE_BYTES,
++        owned.layout.table_count,owned.layout.buffer_span-owned.layout.buffer_bytes};return VG2_OK;
++}
++void v165_abandon(const struct v165_owned_ref *ref)
++{ if(ref==&owned)terminal(VG2_STATE); }
