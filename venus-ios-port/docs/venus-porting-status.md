@@ -31,12 +31,12 @@ unverified.
 | Parse memory/GIC/PSCI/UFS map | done for Recovery DTB | redacted `fdt_inventory.py` output and `venus_hw_summary.py` |
 | GPU/GMU/SMMU inventory | Recovery DTB plus KGSL runtime registration done | KGSL, GMU, GPUCC, SMMU registers/IRQs, GPU carve-out and `Adreno660v2` sysfs readback |
 | Host shim checks | done for the diagnostic artifact | Homebrew LLVM cross-build, zero C `ABS64` relocations, zero unresolved symbols, and host framebuffer render |
-| XNU build for `venus` | CI run 41278161209, commit 8aa5d45, built patches through 0145; its build job passed | 0145 booted at05:55 UTC; lock screen appeared but no touch;0146 is a host-tested power candidate, not yet built; advisory validate is separate |
+| XNU build for `venus` | CI run 41284995910, commit 59d4850, built patches through 0147; build and all-patches checks passed | 0146 reached the lock screen but stopped before SPI on missing fresh RPMh ACK;0147 awaits device validation;advisory validate is separate |
 | Diagnostic shim temporary boot | passed | `fastboot boot` returned `OKAY`; user photo shows shim loader and read-only UFS/GPT probe |
 | XNU temporary boot | **done 2026-10-30**: public arm64 SWEET kernel + binary `0136` patch boots on venus to BSD userland (`execve("/sbin/launchd")`) | screen photos transcribed in `NOTES.md` |
 | iOS root and services | journaled HFSX mount and natural keychain database creation verified on 2026-11-01 UTC after restoring the original Keychains uid | matched persistent-log readback and raw catalog metadata; the earlier migration traps are absent in this captured run |
 | iOS UI | **visible lock screen verified with 0143 on 2026-11-01 UTC**; photo and advancing clock establish refreshing UI | 0145 also reached the lock screen and its second samples reached runloops; user reported a subsequent purple change, whose type/cause is unverified; interactive desktop remains unverified |
-| Touch hardware | Recovery binds ST FTS at 0xa8c000 and produces press/release; XNU0145 drives AVDD132/reset22 with pad readback but has no controller-ready and both ID replies are0000 | GENI completion is not slave acceptance;0146 adds explicitly selected fixed L2C RPMh requests with bounded checks and fresh ACKs; no XNU touch event is verified |
+| Touch hardware | Recovery binds ST FTS at 0xa8c000 and produces press/release; Native FB requests now verify silicon36/39;XNU0145 had zeroID, while0146 stopped at firstRPMh fresh-ACK timeout before anySPI | 0147 preserves the completion source and uses read-onlyGIC/owner guards;223 fault cases pass;CI build succeeded;device pending;noXNUtouch event verified |
 
 ## Known blockers
 
@@ -47,8 +47,8 @@ unverified.
   geometry, but physical touch-to-UI acceptance remains pending.
 - Recovery confirms working resident firmware and uses L2C 1.8V plus GPIO132
   AVDD. 0145 corrected the GPIO enable but ID is still zero. L2C's state across
-  fastboot remains unknown; the restricted0146 request path is not yet tested
-  on hardware. Recovery lacks CONFIG_DEVMEM and CONFIG_DEBUG_FS.
+  fastboot remains unknown; 0146 could not establish a freshACK and stopped beforeSPI.0147 tests
+  sourceIRQ preservation;actualvoltage andtouch remainunverified. Recovery lacks CONFIG_DEVMEM and CONFIG_DEBUG_FS.
 - Mi 11's Adreno 660, panel power control and remaining input/peripheral
   drivers still need their own verified implementations. The visible UI uses
   the framebuffer path; it does not establish GPU acceleration.

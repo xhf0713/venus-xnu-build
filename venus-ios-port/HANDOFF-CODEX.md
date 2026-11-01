@@ -4,28 +4,33 @@
 > 工作目录：`/Users/xhf/Documents/ChatGPT/小米手机刷机IOS/venus-ios-port/`
 > 迁移环境：macOS 主机（无 Linux 机器），手机 = Xiaomi Mi 11 (venus, SM8350/Snapdragon 888)。
 
-## 当前状态（2026-11-01 UTC，0145 锁屏已出现，0146 准备中）
+## 当前状态（2026-11-01 UTC，0146电源完成超时；0147已推CI）
 
-- 0145 用户确认锁屏出现、触控无反应，随后报告锁屏变紫。尚未澄清是背景
-  变紫、纯紫还是花屏。当前日志没有像素数据或异常发生时刻，不能归因。
-- 0145 的持久日志双读一致，SHA-256
-  `fc510cd7439f49bf566d6e032c28c361cf1c10aa7b1e4587218d8ea7ba0ccf9a`。
-  SpringBoard 与 chronod 在第二次采样已进入事件循环，显示再次 on；没有
-  捕获 panic 或旧迁移 trap。此结论不代替颜色、触控或桌面验收。
-- GPIO132 实测 cfg0x201/io0x3，reset22 低高回读通过，但 controller-ready
-  超时，两次 ID 均为00 00，204次GENI操作fault0；没有触点/HID事件。
-  SPI只读审查未确认协议缺陷。L2C在XNU下的状态仍未知。
-- 手机已恢复 root ADB Recovery，bootid与只读电源/DT回执在
-  `/tmp/venus-touch146/native-recovery/receipt.json`。本轮DT的启动参数和
-  hypervisor运行时标识与旧DT不同；触控、apps-RSC、cmd-db和L2C节点逐项一致。
-  L2C的Recovery框架状态仍为1.8V/enabled；它不证明跨fastboot的真实电压。
-- 0146候选新增默认关闭的L2C专用RPMh入口：先读RSC/cmd-db/全部8槽并严检，
-  显式vdd2才依次请求ldoc2 1800mV/HPM7/enable1，每条要求新的IRQ与完成位；
-  vdd1只读诊断后停止。共用所有权锁，异常冻结，不自动重试，不写SPMI/L3C。
-  候选、测试、审查及打包脚本在 `/tmp/venus-touch146/`，已推CI commit `e929fb3`、run `41281172320`，构建中，尚未上机。
-  继续保留已验证锁屏的ADT/root文件，禁止重跑根卷apply。
-- 0145运行日志和分析已备份到 `backup/touch145-20261101/`；此前成功锁屏的
-  完整根卷与镜像仍在 `backup/first-lockscreen-20261101/`。
+- 0146 用户确认锁屏出现、触控无反应。双读持久日志一致，SHA
+  `4c3208bf86d968cb96d0cdbc191bb0d6d6297920dabfe5a92de72b659a28eee4`。
+  RSC major2/count8/ncpt16，cmd-db唯一ldoc2=`0x42600`，全部8槽为空闲。
+  屏蔽所选RSC完成源后仅提交第一条1800mV请求，最终status10101/idle1、
+  IRQ0，未取得新ACK；errno60后冻结，reset保持低，AVDD和SPI均未执行。
+  完成位可能陈旧，实际投票效果不确定；这轮不能用于判断SPI或原先ID0000。
+- 0147保留继承已启用的RSC完成源，仅选择该类空ACTIVE槽；只读检查GICD
+  INTID37的NS可见enable/active位与RWP，保持CPU转发受限；不写GIC或IRQ_EN。
+  每trigger/轮询/新ACK接受前检查GIC与完整IRQ_EN无漂移，仍要求每条新IRQ、
+  issued/complete/idle。组寄存器只记录，NS读取可能RAZ，不作安全组推断。
+  147补丁replay、38触控/223电源故障场景、真实XNU单文件编译通过；独立静态
+  复核通过。CI commit `59d4850`、run `41284995910` 的build与全部补丁检查成功；
+  正在下载内核，上机仍待完成。
+- **已取得真实硅ID**：在当前Recovery，经`/proc/fts/driver_test`的固定FB读取，
+  两次独立请求均返回成功及 `36 39`（小端0x3936），前置均缓存命中。
+  `36 40`只是原生驱动编译常量，不能当实测ID。若后续需要SPI4恢复，应评估
+  36/39的REG2/3F序列；尚未实现该回退，也没有触控固件烧录或校准。
+- 手机在rootADB Recovery，bootid `41572d18-3743-4c69-8644-a74138335d32`。
+  `/tmp/venus-touch147/native-recovery/receipt.json`保存本次供电框架状态、
+  当前DT及两次ID。触控/RSC/GIC等119个关键节点与既有证据逐字节一致；
+  Linux `/proc/interrupts`实际列出GIC37 apps_rsc和GPIO23 fts。
+- 147候选、测试、构建/部署工具及原生ID回执在 `/tmp/venus-touch147/`，已备份
+  `backup/touch147-20261101/`。146完整运行/恢复回执在相应backup目录。
+  保持成功锁屏143的ADT、注入文件、DTB和RAM窗口；禁止重跑根卷apply。
+  145用户报告的紫色形态/原因仍未确定。交互桌面和常驻触控仍未验收。
 
 ## 前一阶段（2026-11-01 UTC 04:28，锁屏可刷新，触控未接通）
 

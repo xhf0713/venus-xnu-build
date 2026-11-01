@@ -2,7 +2,10 @@
  * Host contracts for the actual RPMh source, compiled in this translation unit.
  * Register locations and the fake cmd-db are specified independently below.
  * The peripheral model accepts writes, launches one command on a rising trigger,
- * completes it after bounded reads, and implements W1C IRQ semantics. Failure
+ * completes it after bounded reads, and implements source-gated W1C IRQ
+ * semantics: a completed command need not latch an IRQ when its inherited
+ * source enable is clear. GICD and the entire RSC IRQ_ENABLE word are read-only
+ * to this client. Failure
  * cases change hardware observations; they do not reimplement driver decisions.
  * No mapped address is dereferenced and no device/network/CI I/O is performed.
  */
@@ -15,8 +18,8 @@
 
 enum {
     M_RSC_PA = 0x18220000u, M_TCS_PA = 0x18220d00u,
-    M_DB_PA = 0x80860000u, M_RSC_BYTES = 0x100u,
-    M_TCS_BYTES = 0x3000u, M_DB_BYTES = 0x20000u,
+    M_DB_PA = 0x80860000u, M_GICD_PA = 0x17a00000u, M_RSC_BYTES = 0x100u,
+    M_TCS_BYTES = 0x3000u, M_DB_BYTES = 0x20000u, M_GICD_BYTES = 0x1000u,
     M_STRIDE = 0x2a0u, M_CMD_STRIDE = 0x14u,
     M_IRQ_EN = 0x00u, M_IRQ_STATUS = 0x04u, M_IRQ_CLEAR = 0x08u,
     M_WAIT = 0x10u, M_CONTROL = 0x14u, M_IDLE = 0x18u, M_ENABLE = 0x1cu,
@@ -24,6 +27,9 @@ enum {
     M_CMD_STATUS = 0x3cu, M_RESP = 0x40u,
     M_AMC = 0x10000u, M_TRIGGER = 0x1000000u, M_ACK = 0x10108u,
     M_ISSUED = 0x100u, M_COMPLETE = 0x10000u,
+    M_G_CTLR = 0x000u, M_G_TYPER = 0x004u, M_G_IIDR = 0x008u,
+    M_G_GROUP = 0x084u, M_G_ENABLE = 0x104u, M_G_PENDING = 0x204u,
+    M_G_ACTIVE = 0x304u, M_G_GROUPMOD = 0xd04u, M_G_SPI37 = 1u << 5,
     M_DB_HEADER = 144u, M_ENTRY0 = 0x100u, M_ENTRY1 = 0x200u,
     M_AUX0 = 0x1000u, M_AUX1 = 0x1100u,
     M_NO_OFFSET = UINT_MAX
@@ -34,16 +40,29 @@ enum completion {
     C_BUSY, C_TIMEOUT, C_IRQ_ONES, C_IDLE_ONES, C_STATUS_ONES
 };
 
+enum fault_point {
+    F_NONE, F_AFTER_SNAPSHOT, F_BEFORE_TRIGGER, F_POLL,
+    F_COMPLETION, F_AFTER_ACK, F_FINAL_RESTORE
+};
+enum fault_target {
+    F_SOURCE_OFF, F_OTHER_SOURCE_DRIFT, F_SOURCE_ONES, F_GIC_ENABLE,
+    F_GIC_ACTIVE, F_GIC_RWP, F_GIC_TYPER_ZERO, F_GIC_CTLR_ONES,
+    F_GIC_TYPER_ONES, F_GIC_IIDR_ONES, F_GIC_ENABLE_ONES, F_GIC_ACTIVE_ONES
+};
+
 struct write_event { uint32_t offset, value, before; };
 struct command_event { unsigned slot; uint32_t address, value, msg; };
 static struct {
     uint32_t rsc[M_RSC_BYTES / 4u], tcs[M_TCS_BYTES / 4u];
     uint32_t initial_tcs[M_TCS_BYTES / 4u];
+    uint32_t gic[M_GICD_BYTES / 4u], initial_gic[M_GICD_BYTES / 4u];
     uint8_t db[M_DB_BYTES];
-    bool mapped[3], boot_present[6];
+    bool mapped[4], boot_present[6];
     unsigned boot[6], allowed_slot;
     uint32_t map_failure, target;
     unsigned maps, reads, writes, irq_enable_reads, irq_status_reads;
+    unsigned gic_reads, gic_writes, source_enable_writes, guard_checks;
+    unsigned source_suppressed_completions;
     unsigned delay_calls, triggers, acknowledgements, poll_reads;
     uint64_t now_ns, delay_us, clock_step_ns;
     bool freeze_clock, inflight, event_applied, valid_completion;
@@ -51,9 +70,12 @@ static struct {
     unsigned event_after_reads;
     bool change_snapshot, snapshot_changed;
     uint32_t snapshot_offset, snapshot_value;
-    bool drift_irq_before_write, late_irq_before_trigger;
-    bool busy_after_mask, change_unrelated_irq_enable;
-    bool ignore_irq_clear, ignore_final_irq_restore, ignore_cleanup_enable;
+    bool drift_irq_before_write, late_irq_before_trigger, busy_before_write;
+    bool ignore_irq_clear, ignore_cleanup_enable, ignore_final_command_restore;
+    enum fault_point fault_point;
+    enum fault_target fault_target;
+    unsigned fault_command, fault_poll, fault_applied_at_poll;
+    bool fault_applied;
     uint32_t ignore_write_offset;
     struct write_event write_log[256];
     struct command_event command_log[4];
@@ -143,11 +165,14 @@ begin(const char *name)
     memset(&m, 0, sizeof(m));
     memset(last_driver_log, 0, sizeof(last_driver_log));
     rh_rsc = rh_tcs = rh_db = 0;
+    vr_gicd = 0;
     rh_db_size = rh_ncpt = rh_lock = 0;
     rh_poisoned = vr_attempted = false;
     m.target = 0x0004d230u; /* synthetic VRM address, not a hardware discovery */
     m.ignore_write_offset = M_NO_OFFSET;
     m.event_after_reads = 2u;
+    m.fault_command = 1u;
+    m.fault_poll = 2u;
     for (unsigned i = 0; i < 6u; ++i) { m.boot_present[i] = true; m.boot[i] = 1u; }
     m.boot[2] = 3u; m.boot[5] = 2u;
     geometry(2u, 8u, 4u);
@@ -159,6 +184,13 @@ begin(const char *name)
     memcpy(m.db + M_AUX0 + 3u, aux_bytes, sizeof(aux_bytes));
     m.tcs[M_IRQ_EN / 4u] = 0xa5a500c3u;
     m.tcs[M_IRQ_STATUS / 4u] = 0x40000040u;
+    m.gic[M_G_CTLR / 4u] = 0x12u;
+    m.gic[M_G_TYPER / 4u] = 0x037a000fu;
+    m.gic[M_G_IIDR / 4u] = 0x0200043bu;
+    m.gic[M_G_ENABLE / 4u] = 0x80000001u; /* unrelated SPIs may be enabled */
+    m.gic[M_G_ACTIVE / 4u] = 0x00000008u;
+    m.gic[M_G_PENDING / 4u] = M_G_SPI37; /* pending is diagnostic, not enabled */
+    /* Group and modifier are RAZ at NS EL1 in this valid baseline. */
     for (unsigned t = 0; t < 8u; ++t) {
         *treg(t, M_IDLE) = 1u;
         *treg(t, M_MSG) = 0x300u + t;
@@ -179,6 +211,7 @@ begin_indexed(const char *prefix, unsigned index)
 static void
 pass(void)
 {
+    CHECK(m.gic_writes == 0u && m.source_enable_writes == 0u);
     ++test_count;
     printf("PASS %s\n", case_name);
 }
@@ -187,6 +220,7 @@ static void
 initial_state(void)
 {
     memcpy(m.initial_tcs, m.tcs, sizeof(m.tcs));
+    memcpy(m.initial_gic, m.gic, sizeof(m.gic));
 }
 
 vm_offset_t
@@ -195,9 +229,10 @@ ml_io_map(vm_offset_t address, vm_size_t size)
     unsigned index;
     if (address == M_RSC_PA) { index = 0; CHECK(size == M_RSC_BYTES); }
     else if (address == M_TCS_PA) { index = 1; CHECK(size == M_TCS_BYTES); }
-    else { CHECK(address == M_DB_PA && size == M_DB_BYTES); index = 2; }
+    else if (address == M_DB_PA) { index = 2; CHECK(size == M_DB_BYTES); }
+    else { CHECK(address == M_GICD_PA && size == M_GICD_BYTES); index = 3; }
     ++m.maps;
-    CHECK(m.maps <= 3u); /* public helper is single-attempt */
+    CHECK(m.maps <= 4u && !m.mapped[index]); /* public helper is single-attempt */
     if (address == m.map_failure) { return 0; }
     m.mapped[index] = true;
     return address;
@@ -256,27 +291,59 @@ current_plan(void)
     return m.plan[m.triggers - 1u];
 }
 
+/* External hardware changes. These updates are not client writes and are
+ * deliberately independent of the candidate's guard implementation. */
+static void
+apply_fault(void)
+{
+    CHECK(!m.fault_applied);
+    m.fault_applied = true;
+    m.fault_applied_at_poll = m.poll_reads;
+    switch (m.fault_target) {
+    case F_SOURCE_OFF: m.tcs[M_IRQ_EN / 4u] &= ~(1u << m.allowed_slot); break;
+    case F_OTHER_SOURCE_DRIFT: m.tcs[M_IRQ_EN / 4u] ^= 1u << 10; break;
+    case F_SOURCE_ONES: m.tcs[M_IRQ_EN / 4u] = UINT32_MAX; break;
+    case F_GIC_ENABLE: m.gic[M_G_ENABLE / 4u] |= M_G_SPI37; break;
+    case F_GIC_ACTIVE: m.gic[M_G_ACTIVE / 4u] |= M_G_SPI37; break;
+    case F_GIC_RWP: m.gic[M_G_CTLR / 4u] |= 0x80000000u; break;
+    case F_GIC_TYPER_ZERO: m.gic[M_G_TYPER / 4u] &= ~31u; break;
+    case F_GIC_CTLR_ONES: m.gic[M_G_CTLR / 4u] = UINT32_MAX; break;
+    case F_GIC_TYPER_ONES: m.gic[M_G_TYPER / 4u] = UINT32_MAX; break;
+    case F_GIC_IIDR_ONES: m.gic[M_G_IIDR / 4u] = UINT32_MAX; break;
+    case F_GIC_ENABLE_ONES: m.gic[M_G_ENABLE / 4u] = UINT32_MAX; break;
+    case F_GIC_ACTIVE_ONES: m.gic[M_G_ACTIVE / 4u] = UINT32_MAX; break;
+    }
+}
+
 static void
 hardware_poll(void)
 {
     ++m.poll_reads;
+    if (!m.fault_applied && m.fault_point == F_POLL &&
+        m.triggers == m.fault_command && m.poll_reads == m.fault_poll) {
+        apply_fault();
+    }
     if (m.event_applied || m.poll_reads < m.event_after_reads) { return; }
     enum completion plan = current_plan();
     uint32_t bit = 1u << m.allowed_slot;
     m.event_applied = true;
     if (plan == C_TIMEOUT) { return; }
+    if (!m.fault_applied && m.fault_point == F_COMPLETION && m.triggers == m.fault_command) {
+        apply_fault();
+    }
     *treg(m.allowed_slot, M_IDLE) = plan == C_BUSY ? 0u : 1u;
     *treg(m.allowed_slot, M_CMD_STATUS) =
         plan == C_NO_COMPLETE ? M_ISSUED :
         plan == C_NO_ISSUED ? M_COMPLETE : M_ISSUED | M_COMPLETE;
     if (plan != C_NO_FRESH_IRQ && plan != C_ONLY_OTHER_IRQ) {
-        m.tcs[M_IRQ_STATUS / 4u] |= bit;
+        if (m.tcs[M_IRQ_EN / 4u] & bit) {
+            m.tcs[M_IRQ_STATUS / 4u] |= bit;
+        } else {
+            ++m.source_suppressed_completions;
+        }
     }
     if (plan == C_ONLY_OTHER_IRQ) { m.tcs[M_IRQ_STATUS / 4u] |= 1u << 5; }
-    m.valid_completion = plan == C_OK;
-    if (plan == C_OK && m.triggers == 3u && m.change_unrelated_irq_enable) {
-        m.tcs[M_IRQ_EN / 4u] ^= 1u << 10;
-    }
+    m.valid_completion = plan == C_OK && (m.tcs[M_IRQ_STATUS / 4u] & bit);
 }
 
 static void
@@ -308,12 +375,28 @@ venus_rpmh_test_read(vm_offset_t base, uint32_t offset)
         for (unsigned i = 0; i < 4u; ++i) { value |= (uint32_t)m.db[offset + i] << (8u * i); }
         return value;
     }
+    if (base == M_GICD_PA) {
+        CHECK(m.mapped[3] && offset < M_GICD_BYTES);
+        CHECK(offset == M_G_CTLR || offset == M_G_TYPER || offset == M_G_IIDR ||
+            offset == M_G_GROUP || offset == M_G_ENABLE || offset == M_G_PENDING ||
+            offset == M_G_ACTIVE || offset == M_G_GROUPMOD);
+        ++m.gic_reads;
+        if (offset == M_G_CTLR) { ++m.guard_checks; }
+        return m.gic[offset / 4u];
+    }
     CHECK(base == M_TCS_PA && m.mapped[1]);
     check_tcs_read(offset);
     if (offset == M_IRQ_EN) {
         ++m.irq_enable_reads;
+        if (!m.fault_applied && m.fault_point == F_AFTER_SNAPSHOT &&
+            m.irq_enable_reads == 3u && !m.writes) {
+            apply_fault();
+        }
         if (m.drift_irq_before_write && m.irq_enable_reads == 3u && !m.writes) {
             m.tcs[M_IRQ_EN / 4u] ^= 1u << 10;
+        }
+        if (m.busy_before_write && m.irq_enable_reads == 3u && !m.writes) {
+            *treg(m.allowed_slot, M_IDLE) = 0u;
         }
     }
     if (offset == M_IRQ_STATUS) {
@@ -334,25 +417,23 @@ venus_rpmh_test_read(vm_offset_t base, uint32_t offset)
 void
 venus_rpmh_test_write(vm_offset_t base, uint32_t offset, uint32_t value)
 {
+    if (base == M_GICD_PA) { ++m.gic_writes; }
+    if (base == M_TCS_PA && offset == M_IRQ_EN) { ++m.source_enable_writes; }
+    CHECK(m.gic_writes == 0u && m.source_enable_writes == 0u);
     CHECK(base == M_TCS_PA && m.mapped[1] && offset < M_TCS_BYTES && !(offset & 3u));
     uint32_t bit = 1u << m.allowed_slot;
     uint32_t before = m.tcs[offset / 4u];
     CHECK(m.writes < sizeof(m.write_log) / sizeof(m.write_log[0]));
     m.write_log[m.writes++] = (struct write_event){offset, value, before};
-    if (offset == M_IRQ_EN) {
-        CHECK(((value ^ before) & ~bit) == 0u);
-        if (offset == m.ignore_write_offset ||
-            (m.ignore_final_irq_restore && m.acknowledgements == 3u)) { return; }
-        m.tcs[offset / 4u] = value;
-        if (m.busy_after_mask && !m.triggers) { *treg(m.allowed_slot, M_IDLE) = 0u; }
-        return;
-    }
     if (offset == M_IRQ_CLEAR) {
         CHECK(value == bit && m.inflight && m.valid_completion);
         if (m.ignore_irq_clear) { return; }
         m.tcs[M_IRQ_STATUS / 4u] &= ~value;
         ++m.acknowledgements;
         m.inflight = false;
+        if (!m.fault_applied && m.fault_point == F_AFTER_ACK && m.acknowledgements == m.fault_command) {
+            apply_fault();
+        }
         return;
     }
     unsigned t = offset / M_STRIDE, reg = offset % M_STRIDE;
@@ -363,16 +444,28 @@ venus_rpmh_test_write(vm_offset_t base, uint32_t offset, uint32_t value)
     if (reg == M_CONTROL) { CHECK((value & ~(M_AMC | M_TRIGGER)) == 0u); }
     if (m.inflight && reg == M_CONTROL && !(value & M_TRIGGER)) { CHECK(m.valid_completion); }
     if (offset == m.ignore_write_offset ||
-        (m.ignore_cleanup_enable && m.inflight && reg == M_ENABLE && value == 0u)) { return; }
+        (m.ignore_cleanup_enable && m.inflight && reg == M_ENABLE && value == 0u) ||
+        (m.ignore_final_command_restore && m.acknowledgements == 3u && reg == M_MSG)) { return; }
     m.tcs[offset / 4u] = value;
     if (m.late_irq_before_trigger && !m.inflight && reg == M_CONTROL &&
         value == M_AMC && *treg(t, M_ENABLE) == 1u) {
         m.tcs[M_IRQ_STATUS / 4u] |= bit;
     }
+    if (!m.fault_applied && m.fault_point == F_BEFORE_TRIGGER && !m.inflight &&
+        m.triggers + 1u == m.fault_command && reg == M_CONTROL &&
+        value == M_AMC && *treg(t, M_ENABLE) == 1u) {
+        apply_fault();
+    }
+    if (!m.fault_applied && m.fault_point == F_FINAL_RESTORE &&
+        m.acknowledgements == 3u && reg == M_DATA) {
+        apply_fault();
+    }
     if (reg != M_CONTROL || !(value & M_TRIGGER)) { return; }
     CHECK(before == M_AMC && value == (M_AMC | M_TRIGGER));
     CHECK(!m.inflight && !(m.tcs[M_IRQ_STATUS / 4u] & bit));
-    CHECK(!(m.tcs[M_IRQ_EN / 4u] & bit));
+    CHECK(m.tcs[M_IRQ_EN / 4u] & bit);
+    CHECK(!(m.gic[M_G_ENABLE / 4u] & M_G_SPI37) && !(m.gic[M_G_ACTIVE / 4u] & M_G_SPI37));
+    CHECK(!(m.gic[M_G_CTLR / 4u] & 0x80000000u));
     CHECK(*treg(t, M_ENABLE) == 1u && *treg(t, M_MSG) == M_ACK);
     CHECK(m.triggers < 3u && m.acknowledgements == m.triggers);
     m.command_log[m.triggers] = (struct command_event){t, *treg(t, M_ADDR), *treg(t, M_DATA), *treg(t, M_MSG)};
@@ -410,7 +503,7 @@ success(void)
     static const unsigned values[] = {1800u, 7u, 1u};
     initial_state();
     CHECK(venus_rpmh_touch(1u) == 0);
-    CHECK(m.maps == 3u && m.triggers == 3u && m.acknowledgements == 3u);
+    CHECK(m.maps == 4u && m.triggers == 3u && m.acknowledgements == 3u);
     CHECK(!m.inflight && !rh_poisoned && vr_attempted && rh_lock == 0u);
     for (unsigned i = 0; i < 3u; ++i) {
         CHECK(m.command_log[i].slot == m.allowed_slot && m.command_log[i].msg == M_ACK);
@@ -427,13 +520,12 @@ success(void)
         unsigned off = m.allowed_slot * M_STRIDE + restored[i];
         CHECK(m.tcs[off / 4u] == m.initial_tcs[off / 4u]);
     }
-    uint32_t expected_irq = m.initial_tcs[M_IRQ_EN / 4u];
-    if (m.change_unrelated_irq_enable) { expected_irq ^= 1u << 10; }
-    CHECK(m.tcs[M_IRQ_EN / 4u] == expected_irq);
+    CHECK(m.tcs[M_IRQ_EN / 4u] == m.initial_tcs[M_IRQ_EN / 4u]);
     CHECK(m.tcs[M_IRQ_STATUS / 4u] == m.initial_tcs[M_IRQ_STATUS / 4u]);
-    CHECK(m.write_log[0].offset == M_IRQ_EN);
-    CHECK(m.write_log[0].value == (m.initial_tcs[M_IRQ_EN / 4u] & ~(1u << m.allowed_slot)));
-    CHECK(m.write_log[m.writes - 1u].offset == M_IRQ_EN);
+    CHECK(!memcmp(m.gic, m.initial_gic, sizeof(m.gic)));
+    CHECK(m.write_log[0].offset == m.allowed_slot * M_STRIDE + M_CONTROL);
+    CHECK(m.write_log[m.writes - 1u].offset == m.allowed_slot * M_STRIDE + M_DATA);
+    CHECK(m.guard_checks >= 11u && !m.source_suppressed_completions);
     no_repeat(1u);
     pass();
 }
@@ -642,10 +734,18 @@ test_ownership(void)
     begin("unrelated SLEEP WAKE payloads remain byte-for-byte unchanged");
     *treg(2u, M_ENABLE) = 1u; *treg(6u, M_ENABLE) = 2u;
     *treg(6u, M_ADDR + M_CMD_STRIDE) = 0x52000u; success();
-    begin("success preserves unrelated IRQ enable changes and restores inherited AMC");
-    m.change_unrelated_irq_enable = true; *treg(0u, M_CONTROL) = M_AMC; success();
-    begin("previously masked selected IRQ remains masked after success");
-    m.tcs[M_IRQ_EN / 4u] &= ~1u; success();
+    begin("success preserves all inherited source enables and restores inherited AMC");
+    *treg(0u, M_CONTROL) = M_AMC; success();
+    begin("disabled slot0 source is untouched and only enabled empty slot1 is selected");
+    m.tcs[M_IRQ_EN / 4u] &= ~1u; m.allowed_slot = 1u; success();
+    begin("only enabled ACTIVE0 is used without unmasking disabled ACTIVE1");
+    m.tcs[M_IRQ_EN / 4u] &= ~2u; success();
+    begin("both ACTIVE source bits clear reject before any hardware write");
+    m.tcs[M_IRQ_EN / 4u] &= ~3u; rejected(EBUSY); CHECK(!m.mapped[3]);
+    begin("all source enables zero reject even with stale complete status");
+    m.tcs[M_IRQ_EN / 4u] = 0u; rejected(EBUSY); CHECK(!m.mapped[3]);
+    begin("enabled occupied ACTIVE1 cannot make disabled empty ACTIVE0 usable");
+    m.tcs[M_IRQ_EN / 4u] &= ~1u; *treg(1u, M_ENABLE) = 1u; rejected(EBUSY);
 }
 
 static void
@@ -656,7 +756,7 @@ failed_transaction(enum completion plan, unsigned failure_at, bool frozen)
     CHECK(venus_rpmh_touch(1u) == ETIMEDOUT);
     CHECK(m.triggers == failure_at && m.acknowledgements == failure_at - 1u);
     CHECK(rh_poisoned && vr_attempted && rh_lock == 0u && m.inflight);
-    CHECK(!(m.tcs[M_IRQ_EN / 4u] & 1u));
+    CHECK(m.tcs[M_IRQ_EN / 4u] & 1u);
     CHECK(m.write_log[m.writes - 1u].offset == M_CONTROL);
     CHECK(m.write_log[m.writes - 1u].value == (M_AMC | M_TRIGGER));
     CHECK(m.delay_calls <= 100010u && m.delay_us <= 1000200u);
@@ -677,7 +777,7 @@ test_failures(void)
     m.plan[0] = C_TIMEOUT; m.clock_step_ns = 250000000u;
     CHECK(venus_rpmh_touch(1u) == ETIMEDOUT && m.poll_reads <= 5u);
     CHECK(m.triggers == 1u && rh_poisoned); no_repeat(1u); pass();
-    static const unsigned ignored[] = {M_IRQ_EN, M_CONTROL, M_MSG, M_ADDR, M_DATA, M_ENABLE};
+    static const unsigned ignored[] = {M_CONTROL, M_MSG, M_ADDR, M_DATA, M_ENABLE};
     for (unsigned i = 0; i < sizeof(ignored) / sizeof(ignored[0]); ++i) {
         begin_indexed("ignored setup write fails readback before trigger with no retry", i);
         m.ignore_write_offset = ignored[i]; *treg(0u, M_CONTROL) = M_AMC;
@@ -685,10 +785,8 @@ test_failures(void)
         CHECK(!m.triggers && rh_poisoned && m.delay_calls <= 1001u);
         no_repeat(1u); pass();
     }
-    begin("slot becomes busy after IRQ mask: no command payload or trigger");
-    m.busy_after_mask = true;
-    CHECK(venus_rpmh_touch(1u) == EBUSY && m.writes == 1u && !m.triggers);
-    CHECK(rh_poisoned); no_repeat(1u); pass();
+    begin("slot becomes busy after stable snapshots: zero writes or trigger");
+    m.busy_before_write = true; rejected(EBUSY);
     begin("late IRQ before trigger is neither treated as ACK nor cleared");
     m.late_irq_before_trigger = true;
     CHECK(venus_rpmh_touch(1u) == EBUSY && !m.triggers && !m.acknowledgements);
@@ -702,19 +800,162 @@ test_failures(void)
     m.ignore_cleanup_enable = true;
     CHECK(venus_rpmh_touch(1u) == EIO && m.triggers == 1u && !m.acknowledgements);
     CHECK(rh_poisoned); no_repeat(1u); pass();
-    begin("failed final IRQ restore retains poison despite three accepted votes");
-    m.ignore_final_irq_restore = true;
+    begin("failed final command restore retains poison despite three accepted votes");
+    m.ignore_final_command_restore = true;
     CHECK(venus_rpmh_touch(1u) == EIO && m.triggers == 3u && m.acknowledgements == 3u);
-    CHECK(rh_poisoned && !(m.tcs[M_IRQ_EN / 4u] & 1u)); no_repeat(1u); pass();
+    CHECK(rh_poisoned && (m.tcs[M_IRQ_EN / 4u] & 1u)); no_repeat(1u); pass();
+}
+
+static void
+test_source_gate_model(void)
+{
+    for (unsigned enabled = 0; enabled < 2u; ++enabled) {
+        begin_indexed("peripheral completion IRQ depends on inherited source enable", enabled);
+        m.tcs[M_IRQ_EN / 4u] = enabled;
+        m.tcs[M_IRQ_STATUS / 4u] = 0u;
+        m.triggers = 1u;
+        m.inflight = true;
+        *treg(0u, M_IDLE) = 0u;
+        *treg(0u, M_CMD_STATUS) = 0x10101u; /* same stale status as 0146 */
+        hardware_poll();
+        CHECK(m.tcs[M_IRQ_STATUS / 4u] == 0u);
+        CHECK(*treg(0u, M_CMD_STATUS) == 0x10101u);
+        hardware_poll();
+        CHECK(*treg(0u, M_IDLE) == 1u);
+        CHECK((*treg(0u, M_CMD_STATUS) & (M_ISSUED | M_COMPLETE)) == (M_ISSUED | M_COMPLETE));
+        CHECK(m.tcs[M_IRQ_STATUS / 4u] == enabled);
+        CHECK(m.valid_completion == (enabled != 0u));
+        CHECK(m.source_suppressed_completions == (enabled ? 0u : 1u));
+        CHECK(!m.maps && !m.writes); pass();
+    }
+}
+
+static void
+test_gic_preflight(void)
+{
+    begin("GIC mapping failure rejects before all writes and cannot retry");
+    m.map_failure = M_GICD_PA; rejected(EBUSY); CHECK(m.maps == 4u && !m.gic_reads);
+    begin("all-zero GIC window cannot prove that INTID37 exists");
+    memset(m.gic, 0, sizeof(m.gic)); rejected(EBUSY);
+    begin("all-one GIC window rejects before all writes");
+    memset(m.gic, 0xff, sizeof(m.gic)); rejected(EBUSY);
+    static const unsigned required[] = {M_G_CTLR, M_G_TYPER, M_G_IIDR, M_G_ENABLE, M_G_ACTIVE};
+    for (unsigned i = 0; i < sizeof(required) / sizeof(required[0]); ++i) {
+        begin_indexed("all-one required GIC register rejects before all writes", i);
+        m.gic[required[i] / 4u] = UINT32_MAX; rejected(EBUSY);
+    }
+    begin("GIC typer with zero low capacity bits rejects despite other valid bits");
+    m.gic[M_G_TYPER / 4u] &= ~31u; rejected(EBUSY);
+    begin("GIC distributor RWP rejects before all writes");
+    m.gic[M_G_CTLR / 4u] |= 0x80000000u; rejected(EBUSY);
+    begin("NS-enabled SPI37 rejects without changing its GIC enable");
+    m.gic[M_G_ENABLE / 4u] |= M_G_SPI37; rejected(EBUSY);
+    begin("NS-active SPI37 rejects without changing its GIC active state");
+    m.gic[M_G_ACTIVE / 4u] |= M_G_SPI37; rejected(EBUSY);
+    begin("GIC minimum capacity for INTID37 with RAZ group fields is accepted");
+    m.gic[M_G_TYPER / 4u] = 1u; success();
+    begin("zero ctlr and iidr are accepted with valid typer and NS mask evidence");
+    m.gic[M_G_CTLR / 4u] = m.gic[M_G_IIDR / 4u] = 0u; success();
+    begin("unrelated NS enables actives and diagnostic pending bits remain unchanged");
+    m.gic[M_G_ENABLE / 4u] = m.gic[M_G_ACTIVE / 4u] = UINT32_MAX & ~M_G_SPI37;
+    m.gic[M_G_PENDING / 4u] = UINT32_MAX; success();
+    begin("security group and modifier values are diagnostic rather than ownership gates");
+    m.gic[M_G_GROUP / 4u] = UINT32_MAX;
+    m.gic[M_G_GROUPMOD / 4u] = M_G_SPI37; success();
+    begin("closing chosen source after stable snapshots stops before all writes");
+    m.fault_point = F_AFTER_SNAPSHOT; m.fault_target = F_SOURCE_OFF;
+    rejected(EBUSY); CHECK(m.fault_applied);
+    begin("read-only power diagnosis does not map or depend on GIC delivery state");
+    m.boot[5] = 1u; m.map_failure = M_GICD_PA;
+    CHECK(venus_rpmh_touch(0u) == 0);
+    CHECK(m.maps == 3u && !m.mapped[3] && !m.gic_reads && !m.writes);
+    no_repeat(0u); pass();
+}
+
+static void
+check_frozen(int expected, unsigned triggers, unsigned accepted)
+{
+    CHECK(venus_rpmh_touch(1u) == expected);
+    CHECK(m.fault_applied && m.triggers == triggers && m.acknowledgements == accepted);
+    CHECK(rh_poisoned && vr_attempted && rh_lock == 0u);
+    no_repeat(1u); pass();
+}
+
+static void
+test_irq_guard_drift(void)
+{
+    static const enum fault_target transition_faults[] = {
+        F_SOURCE_OFF, F_OTHER_SOURCE_DRIFT, F_GIC_ENABLE, F_GIC_ACTIVE, F_GIC_RWP
+    };
+    for (unsigned command = 1u; command <= 3u; ++command) {
+        for (unsigned j = 0; j < sizeof(transition_faults) / sizeof(transition_faults[0]); ++j) {
+            begin_indexed("source or NS drift during setup prevents that command trigger", command * 10u + j);
+            m.fault_point = F_BEFORE_TRIGGER; m.fault_target = transition_faults[j];
+            m.fault_command = command;
+            check_frozen(EBUSY, command - 1u, command - 1u);
+            CHECK(!m.inflight);
+        }
+    }
+    for (enum fault_target target = F_SOURCE_OFF; target <= F_GIC_ACTIVE_ONES;
+        target = (enum fault_target)(target + 1)) {
+        begin_indexed("no-IRQ polling rechecks source and NS conditions every64 iterations", (unsigned)target);
+        m.fault_point = F_POLL; m.fault_target = target; m.fault_poll = 2u;
+        m.plan[0] = C_TIMEOUT;
+        check_frozen(ETIMEDOUT, 1u, 0u);
+        CHECK(m.fault_applied_at_poll == 2u && m.poll_reads == 65u);
+        CHECK(m.inflight && m.write_log[m.writes - 1u].value == (M_AMC | M_TRIGGER));
+    }
+    static const enum fault_target first_poll_faults[] = {F_SOURCE_OFF, F_GIC_RWP, F_GIC_ACTIVE};
+    for (unsigned j = 0; j < sizeof(first_poll_faults) / sizeof(first_poll_faults[0]); ++j) {
+        begin_indexed("first post-trigger poll rechecks delivery conditions", j);
+        m.fault_point = F_POLL; m.fault_target = first_poll_faults[j]; m.fault_poll = 1u;
+        m.plan[0] = C_TIMEOUT;
+        check_frozen(ETIMEDOUT, 1u, 0u); CHECK(m.poll_reads == 1u);
+    }
+    for (enum fault_target target = F_OTHER_SOURCE_DRIFT; target <= F_GIC_ACTIVE_ONES;
+        target = (enum fault_target)(target + 1)) {
+        begin_indexed("fresh IRQ cannot be accepted after source or NS guard changes", (unsigned)target);
+        m.fault_point = F_COMPLETION; m.fault_target = target;
+        check_frozen(ETIMEDOUT, 1u, 0u);
+        CHECK(m.poll_reads == 2u && (m.tcs[M_IRQ_STATUS / 4u] & 1u));
+        CHECK(m.valid_completion && m.inflight);
+        CHECK(m.write_log[m.writes - 1u].value == (M_AMC | M_TRIGGER));
+    }
+    begin("source closing at completion yields issued complete idle but no fresh IRQ as on0146");
+    m.fault_point = F_COMPLETION; m.fault_target = F_SOURCE_OFF;
+    check_frozen(ETIMEDOUT, 1u, 0u);
+    CHECK(m.source_suppressed_completions == 1u && !(m.tcs[M_IRQ_STATUS / 4u] & 1u));
+    CHECK(*treg(0u, M_IDLE) == 1u);
+    CHECK((*treg(0u, M_CMD_STATUS) & (M_ISSUED | M_COMPLETE)) == (M_ISSUED | M_COMPLETE));
+    CHECK(m.poll_reads == 65u && !m.valid_completion && m.inflight);
+    for (unsigned command = 1u; command <= 2u; ++command) {
+        for (unsigned j = 0; j < sizeof(transition_faults) / sizeof(transition_faults[0]); ++j) {
+            begin_indexed("drift after accepted ACK stops before the next command writes", command * 10u + j);
+            m.fault_point = F_AFTER_ACK; m.fault_target = transition_faults[j];
+            m.fault_command = command;
+            check_frozen(EBUSY, command, command);
+            CHECK(!m.inflight && m.write_log[m.writes - 1u].offset == M_IRQ_CLEAR);
+        }
+    }
+    for (enum fault_target target = F_SOURCE_OFF; target <= F_GIC_ACTIVE_ONES;
+        target = (enum fault_target)(target + 1)) {
+        begin_indexed("final guard retains poison if delivery state changed after all ACKs", (unsigned)target);
+        m.fault_point = F_FINAL_RESTORE; m.fault_target = target;
+        check_frozen(EIO, 3u, 3u);
+        CHECK(!m.inflight && m.write_log[m.writes - 1u].offset == M_DATA);
+    }
 }
 
 int
 main(void)
 {
+    test_source_gate_model();
     test_gates();
     test_geometry_db();
     test_ownership();
     test_failures();
+    test_gic_preflight();
+    test_irq_guard_drift();
     printf("%u RPMh contract cases passed; %u model and result checks; no device I/O\n", test_count, check_count);
     return 0;
 }

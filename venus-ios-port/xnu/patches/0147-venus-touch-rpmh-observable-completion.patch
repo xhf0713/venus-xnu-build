@@ -1,0 +1,153 @@
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -460,6 +460,49 @@
+ 	struct vr_tcs_snapshot tcs[RH_NORMAL_N];
+ };
+ static bool vr_attempted;
++/* Venus live GICv3 DT and apps-RSC drv2 interrupt: SPI5 => INTID37.
++ * Keep the already enabled RSC completion source observable; prevent CPU
++ * delivery of an NS-visible interrupt at the existing GIC mask instead.
++ * Security-group registers can read-as-zero at NS EL1: log them without
++ * treating their values as proof of a security group. No GIC writes. */
++#define VR_GICD_PA            0x17a00000u
++#define VR_GICD_SIZE          0x1000u
++#define VR_GICD_CTLR          0x000u
++#define VR_GICD_TYPER         0x004u
++#define VR_GICD_IIDR          0x008u
++#define VR_GICD_IGROUPR1      0x084u
++#define VR_GICD_ISENABLER1    0x104u
++#define VR_GICD_ISPENDR1      0x204u
++#define VR_GICD_ISACTIVER1    0x304u
++#define VR_GICD_IGRPMODR1     0xd04u
++#define VR_RSC_IRQ_BIT        (1u << 5)
++static vm_offset_t vr_gicd;
++
++static bool
++vr_ns_irq_quiet(bool log)
++{
++	uint32_t enabled, active, typer, ctlr, iidr;
++	if (!vr_gicd) {
++		printf("VENUS RPMH: before GICD SPI37 mask read @%#x (read-only)\n", VR_GICD_PA);
++		vr_gicd = ml_io_map(VR_GICD_PA, VR_GICD_SIZE);
++		if (!vr_gicd) { return false; }
++	}
++	ctlr = rh_read(vr_gicd, VR_GICD_CTLR);
++	typer = rh_read(vr_gicd, VR_GICD_TYPER);
++	iidr = rh_read(vr_gicd, VR_GICD_IIDR);
++	enabled = rh_read(vr_gicd, VR_GICD_ISENABLER1);
++	active = rh_read(vr_gicd, VR_GICD_ISACTIVER1);
++	if (log) {
++		printf("VENUS RPMH: GICD ctlr=%#x typer=%#x iidr=%#x NS-enable1=%#x active1=%#x pending1=%#x\n",
++		    ctlr, typer, iidr, enabled, active, rh_read(vr_gicd, VR_GICD_ISPENDR1));
++		printf("VENUS RPMH: GICD group1=%#x groupmod1=%#x (NS reads may be RAZ); SPI37 NS-enable/active bits must stay clear\n",
++		    rh_read(vr_gicd, VR_GICD_IGROUPR1), rh_read(vr_gicd, VR_GICD_IGRPMODR1));
++	}
++	return ctlr != 0xffffffffu && !(ctlr & 0x80000000u) &&
++	    typer != 0xffffffffu && iidr != 0xffffffffu &&
++	    (typer & 0x1fu) >= 1u && enabled != 0xffffffffu && active != 0xffffffffu &&
++	    !(enabled & VR_RSC_IRQ_BIT) && !(active & VR_RSC_IRQ_BIT);
++}
+ 
+ static uint8_t
+ vr_db8(uint32_t off)
+@@ -611,7 +654,8 @@
+ 		if (t >= RH_ACTIVE_N) { continue; }
+ 		/* A busy ACTIVE engine is an unknown owner even on another resource. */
+ 		if (!p->idle || (p->control & ~RH_AMC_EN)) { return -1; }
+-		if (chosen < 0 && !p->enable && !p->wait && !(snapshot->irq_status & (1u << t))) {
++		if (chosen < 0 && !p->enable && !p->wait &&
++		    (snapshot->irq_enable & (1u << t)) && !(snapshot->irq_status & (1u << t))) {
+ 			chosen = (int)t;
+ 		}
+ 	}
+@@ -619,13 +663,15 @@
+ }
+ 
+ static int
+-vr_single(unsigned t, uint32_t address, uint32_t value, uint32_t inherited_control)
++vr_single(unsigned t, uint32_t address, uint32_t value, uint32_t inherited_control,
++    uint32_t expected_irq_enable)
+ {
+ 	uint32_t b = t * RH_TCS_STRIDE, bit = 1u << t;
+ 	uint32_t irq = 0, idle = 0, status = 0;
+ 	uint64_t deadline;
+ 	bool done = false;
+-	if (!rh_free(t)) { return EBUSY; }
++	if (!rh_free(t) || !vr_ns_irq_quiet(false) || !(expected_irq_enable & bit) ||
++	    rh_read(rh_tcs, RH_IRQ_EN) != expected_irq_enable) { return EBUSY; }
+ 	printf("VENUS RPMH: before TCS%u single WRITE_ACK address=%#x value=%u\n", t, address, value);
+ 	/* Explicit trigger-off then AMC-off follows the Linux ordering. WAIT
+ 	 * stays zero: one command is issued, and the software waits for its ACK. */
+@@ -634,7 +680,8 @@
+ 	    !rh_sync(b + RH_MSGID, RH_WRITE_ACK) ||
+ 	    !rh_sync(b + RH_ADDR, address) || !rh_sync(b + RH_DATA, value) ||
+ 	    !rh_sync(b + RH_ENABLE, 1u) || !rh_sync(b + RH_CONTROL, RH_AMC_EN)) { return EIO; }
+-	if (rh_read(rh_tcs, RH_IRQ_STATUS) & bit) { return EBUSY; }
++	if ((rh_read(rh_tcs, RH_IRQ_STATUS) & bit) || !vr_ns_irq_quiet(false) ||
++	    rh_read(rh_tcs, RH_IRQ_EN) != expected_irq_enable) { return EBUSY; }
+ 	clock_interval_to_deadline(1000u, NSEC_PER_MSEC, &deadline);
+ 	rh_write(rh_tcs, b + RH_CONTROL, RH_AMC_EN | RH_TRIGGER);
+ 	for (unsigned i = 0; i < 100000u; ++i) {
+@@ -642,6 +689,11 @@
+ 		idle = rh_read(rh_tcs, b + RH_STATUS);
+ 		status = rh_read(rh_tcs, b + RH_CMD_STATUS);
+ 		if (irq == 0xffffffffu || idle == 0xffffffffu || status == 0xffffffffu) { break; }
++		if ((i % 64u == 0u || (irq & bit)) && (!vr_ns_irq_quiet(false) ||
++		    rh_read(rh_tcs, RH_IRQ_EN) != expected_irq_enable)) {
++			printf("VENUS RPMH: IRQ source or NS delivery state changed during request; uncertain, stop\n");
++			break;
++		}
+ 		/* This slot's IRQ was zero before trigger. A new IRQ AND issued+
+ 		 * complete AND idle are required, even if CMD_STATUS was stale. */
+ 		if ((irq & bit) && idle && (status & (RH_ISSUED | RH_COMPLETE)) == (RH_ISSUED | RH_COMPLETE)) {
+@@ -669,7 +721,7 @@
+ venus_rpmh_touch(unsigned vote)
+ {
+ 	unsigned venus = 0, enabled = 0, stage = 0, reset = 0, avdd = 0, vdd = 0;
+-	uint32_t address = 0, irq_enable, bit, b;
++	uint32_t address = 0, irq_enable, b;
+ 	struct vr_snapshot first, second;
+ 	int error, chosen;
+ 	(void)PE_parse_boot_argn("venus", &venus, sizeof(venus));
+@@ -696,9 +748,9 @@
+ 	printf("VENUS RPMH: stable snapshot, selected ACTIVE=%d, vote=%u\n", chosen, vote);
+ 	if (chosen < 0) { error = EBUSY; goto out; }
+ 	if (!vote) { error = 0; goto out; }
++	if (!vr_ns_irq_quiet(true)) { error = EBUSY; goto out; }
+ 	/* All identity, geometry, ownership and stable-read checks precede the
+ 	 * first write. Once a write occurs, any uncertainty poisons this boot. */
+-	bit = 1u << (unsigned)chosen;
+ 	b = (unsigned)chosen * RH_TCS_STRIDE;
+ 	irq_enable = rh_read(rh_tcs, RH_IRQ_EN);
+ 	if (irq_enable != first.irq_enable || !rh_free((unsigned)chosen)) {
+@@ -706,22 +758,25 @@
+ 		goto out;
+ 	}
+ 	rh_poisoned = true;
+-	if (!rh_sync(RH_IRQ_EN, irq_enable & ~bit)) { error = EIO; goto out; }
++	/* Test the source-gating hypothesis from0146: IRQ stayed0 while
++	 * CMD_STATUS was10101 with the RSC source masked. Keep the inherited
++	 * source enabled; verify the NS-visible GIC enable/active bits clear.
++	 * This is not proof of the interrupt's security group or voltage. */
+ 	/* Voltage then HPM then enable, with no arbitrary-resource interface. */
+ 	const uint32_t offsets[3] = {0u, 8u, 4u};
+ 	const uint32_t values[3] = {1800u, 7u, 1u};
+ 	for (unsigned i = 0; i < 3u; ++i) {
+-		error = vr_single((unsigned)chosen, address + offsets[i], values[i], first.tcs[chosen].control);
++		error = vr_single((unsigned)chosen, address + offsets[i], values[i],
++		    first.tcs[chosen].control, irq_enable);
+ 		if (error) { goto out; }
+ 	}
+-	/* Restore the unused command0 contents and only our IRQ-enable bit.
++	/* Restore the unused command0 contents. IRQ_ENABLE was never written.
+ 	 * CMD_STATUS/RESP are read-only; new ACKs were established above. */
+ 	if (!rh_sync(b + RH_MSGID, first.tcs[chosen].command[0][0]) ||
+ 	    !rh_sync(b + RH_ADDR, first.tcs[chosen].command[0][1]) ||
+ 	    !rh_sync(b + RH_DATA, first.tcs[chosen].command[0][2])) { error = EIO; goto out; }
+ 	uint32_t current_irq_enable = rh_read(rh_tcs, RH_IRQ_EN);
+-	if (current_irq_enable == 0xffffffffu ||
+-	    !rh_sync(RH_IRQ_EN, (current_irq_enable & ~bit) | (irq_enable & bit))) { error = EIO; goto out; }
++	if (current_irq_enable != irq_enable || !vr_ns_irq_quiet(false)) { error = EIO; goto out; }
+ 	rh_poisoned = false;
+ 	printf("VENUS RPMH: ldoc2 ACTIVE votes ACKed 1800mV/HPM7/enable1; voltage and touch still require hardware evidence\n");
+ 	error = 0;

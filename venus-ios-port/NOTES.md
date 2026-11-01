@@ -1384,3 +1384,60 @@ drift guards. Commit e929fb3f0605aec4acebbc3dcfff9b2cab89eb00 is pushed to
 CI main, run41281172320 in progress. New device helpers bind CI/image/shim
 receipts and persist exclusive mutation intents before actions, preventing
 unknown-result retries. No146 device operation has been issued.
+
+0146 CI build/all-patches and independent4/4 image checks passed. Kernel
+SHA6327825e68ee39201f49842f532e7ac2f8834f3c19d9493d945c3f9ba70ff8d7;
+stage3 imageSHAbcd14bda58460c6519e4ce471ecc6dc49f20b37aa3705851b866be608bcc4a42.
+The current Recovery boot ID, unmounted exact userdata and journaled HFSX
+header/geometry passed fresh preflight. After the user reconnected USB,
+vendor_boot_b was flashed once,bootloader rebooted,and set_activeb plus the
+verified handoff boot completed at2026-11-01T06:58:34.554288+00:00.
+Images/reviews/deployment intents and receipts are backed up. The user is
+asked to test real click/swipe once the lock screen appears, or wait6min
+if black. Any purple recurrence needs its appearance described. No146
+RPMh ACK,ID,HID or UI-touch acceptance is claimed yet.
+
+### 0146 stopped before SPI; native silicon ID and 0147 preparation
+
+The 0146 tail was read twice on the same unmounted Recovery boot, with
+identical SHA-256
+4c3208bf86d968cb96d0cdbc191bb0d6d6297920dabfe5a92de72b659a28eee4.
+RSC ID 0x20300, major 2, count 8, ncpt 16 and exact ldoc2 address 0x42600
+were obtained; all eight slots were empty. The helper masked the TCS0 source
+IRQ and attempted only the 1800 mV request. IRQ stayed 0 with CMD_STATUS
+0x10101 and idle 1. Without a fresh ACK, errno 60 froze the worker with reset
+low. AVDD enable, ID reads and all SPI transfers were not executed. Stored
+completion bits cannot prove a new ACK or the actual rail voltage. The
+user's lock-screen/no-touch observation is consistent with that stop.
+
+On this Recovery boot, two separate reviewed proc requests returned
+`{ 000000003639 }`, establishing actual silicon ID 36/39, distinct from the
+driver's compiled 36/40. Each 31-byte request included a terminating NUL to
+avoid the native parser bug and was sent as one block from a temporary RAM
+file; each result was consumed once. Both preambles logged the cached
+lockdown skip. No persistent write, calibration or flash call was reached.
+The initial retained dmesg ring had lost probe logs, so cache success was
+not claimed as established before the first request. The full preamble and
+its bounded reset/power-cycle error path were reviewed before execution.
+Raw pre/post records are in native-id and native-id-repeat. This evidence
+supports the 36/39 interface profile if later needed; no SPI4 fallback has
+been implemented.
+
+0147 preserves the inherited RSC source IRQ enable and checks that the
+NS-visible GIC37 enable/active bits are clear, GIC identity/capacity is
+plausible, and RWP is clear, without writing any GIC register. Security-group
+registers are diagnostic only because NS access may read as zero. The
+source IRQ and GIC conditions are checked before trigger, every 64 polls and
+before accepting any fresh IRQ. New IRQ, issued, complete and idle remain
+mandatory; uncertainty freezes this boot without retry. This tests the
+source-gating hypothesis; the 0146 result alone does not prove that cause.
+
+All 147 patches replay; geometry 9,390, parser 92,268, transport 38 and RPMh
+223 cases pass C11 with ASan/UBSan. The changed translation unit compiles
+against actual generated XNU arm64 headers. Independent static review
+accepted source SHA-256
+2e36ee7eb083199b1c3b57d5b5fd966142a842359234b61dac0f9a5e2ed09936.
+CI commit 59d4850feb35c9c9aa1c7ef4e70487f333c1db22 is pushed; run
+41284995910 has a successful build and all-patches check; the separate
+advisory validate job failed. Kernel download and hardware acceptance are
+pending.
