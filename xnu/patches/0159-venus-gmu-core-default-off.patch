@@ -1,0 +1,1466 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -111,6 +111,12 @@
+ bsd/dev/venus_touch.c			standard
+ bsd/dev/venus_keys.c			standard
+ bsd/dev/venus_gpu_resources.c		standard
++bsd/dev/venus_gpu/venus_gmu_contract.c	standard
++bsd/dev/venus_gpu/venus_gmu_p2.c	standard
++bsd/dev/venus_gpu/venus_gpu_descriptor.c	standard
++bsd/dev/venus_gpu/venus_gpu_fw.c	standard
++bsd/dev/venus_gpu/venus_hfi_v2.c	standard
++bsd/dev/venus_gpu/venus_sha256.c	standard
+ bsd/dev/venus_fts_events.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_contract.c
+@@ -0,0 +1,135 @@
++#include "venus_gmu_contract.h"
++#include "venus_sha256.h"
++static void zero(void *p, size_t n) { uint8_t *b=p;for(size_t i=0;i<n;++i)b[i]=0; }
++static bool nonzero(const uint8_t *p,size_t n) { for(size_t i=0;i<n;++i)if(p[i])return true;return false; }
++static uint32_t le32(const uint8_t *p)
++{ return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24); }
++static enum vg2_result allocation(struct vg2_memory_plan *p,uint32_t iova,uint32_t bytes,enum vg2_memory_role role)
++{
++    if(!bytes || ((iova|bytes)&4095u))return VG2_ALIGNMENT;
++    if(p->allocation_count>=VG2_MAX_ALLOCATIONS)return VG2_LIMIT;
++    bool contains=venus_range_contains(venus_a660_gmu_vma[VENUS_CACHE],iova,bytes)||
++        venus_range_contains(venus_a660_gmu_vma[VENUS_NONCACHED],iova,bytes);
++    if(!contains)return VG2_RANGE;
++    for(uint32_t i=0;i<p->allocation_count;++i)
++        if(venus_ranges_overlap((struct venus_range){iova,bytes},(struct venus_range){p->allocations[i].iova,p->allocations[i].bytes}))return VG2_OVERLAP;
++    if(bytes/VG2_PAGE_BYTES>VG2_MAX_PAGES-p->total_pages)return VG2_LIMIT;
++    p->allocations[p->allocation_count++]=(struct vg2_allocation){iova,bytes,role};
++    p->total_pages+=bytes/VG2_PAGE_BYTES;p->total_bytes+=bytes;return VG2_OK;
++}
++enum vg2_result vg2_native_memory_plan(struct venus_blob f,uint32_t log,uint32_t hfi,struct vg2_memory_plan *out)
++{
++    static const uint8_t approved[32]={0x6b,0xb9,0x36,0x0a,0x16,0x01,0x25,0x3a,0x86,0xee,0x3a,0xe1,0xb9,0xb9,0x16,0xf5,
++        0xf1,0x83,0x2a,0x72,0xd5,0x5e,0x9b,0x85,0x73,0x56,0x7f,0x17,0x40,0xc9,0x4e,0x2b};
++    if(!out)return VG2_ARGUMENT;
++    zero(out,sizeof(*out));
++    if(f.size!=55256u || !f.bytes)return VG2_MISSING;
++    if(!vg2_sha256(f.bytes,f.size,out->firmware_sha256))return VG2_HASH;
++    for(size_t i=0;i<32;++i)if(out->firmware_sha256[i]!=approved[i]){zero(out,sizeof(*out));return VG2_HASH;}
++    struct venus_error error;
++    if(venus_gmu_validate(f,&out->firmware,&error)!=VENUS_OK){zero(out,sizeof(*out));return VG2_FORMAT;}
++    enum vg2_result r=VG2_OK;
++    for(uint32_t i=0;i<out->firmware.count && r==VG2_OK;++i){
++        const struct venus_gmu_record *record=&out->firmware.records[i];
++        if(record->allocation_bytes)r=allocation(out,record->address,record->allocation_bytes,VG2_FW_BACKING);
++        if(record->size && record->address<=0x10007fe0u && (uint64_t)record->address+record->size>=0x10007fe4u)
++            out->expected_core_version=le32(f.bytes+record->payload_offset+0x10007fe0u-record->address);
++        if(record->size && record->address<=0x10007ff0u && (uint64_t)record->address+record->size>=0x10007ff4u)
++            out->expected_hfi_version=le32(f.bytes+record->payload_offset+0x10007ff0u-record->address);
++    }
++    if(r==VG2_OK && (!venus_range_contains(venus_a660_gmu_vma[VENUS_NONCACHED],log,4096) ||
++        !venus_range_contains(venus_a660_gmu_vma[VENUS_NONCACHED],hfi,VG2_HFI_PAGE_BYTES)))r=VG2_RANGE;
++    if(r==VG2_OK)r=allocation(out,log,4096,VG2_LOG);
++    if(r==VG2_OK)r=allocation(out,hfi,VG2_HFI_PAGE_BYTES,VG2_HFI);
++    if(r!=VG2_OK){zero(out,sizeof(*out));return r;}
++    out->log_iova=log;out->hfi_iova=hfi;return VG2_OK;
++}
++const struct vg2_owned_page *vg2_find_page(const struct vg2_runtime_evidence *e,uint32_t iova)
++{
++    if(!e || e->page_count>VG2_MAX_PAGES)return NULL;
++    for(size_t i=0;i<e->page_count;++i)if(e->pages[i].iova==iova)return &e->pages[i];
++    return NULL;
++}
++static enum vg2_result validate_runtime(const struct vg2_memory_plan *p,const struct vg2_runtime_evidence *e,struct vg2_hfi *h)
++{
++    if(h)zero(h,sizeof(*h));
++    if(!p||!e||!h)return VG2_ARGUMENT;
++    if(!nonzero(e->boot_id,16)||!nonzero(e->observation_digest,32)||!e->ownership_epoch)return VG2_MISSING;
++    if(e->observed_chipid!=venus_a660_expected.expected_chipid || e->gmu_stream_id!=5 || e->gmu_stream_mask!=0x400)return VG2_POLICY;
++    if(!e->context_supplied||!e->smr_supplied||!e->route_owned||!e->page_table_owned||!e->observed_ttbr||
++        !e->translation_attributes_verified||!e->fault_baseline_clean)return VG2_MISSING;
++    if(!e->ttbr_decoding_verified||!e->decoded_page_table_pa||(e->decoded_page_table_pa&4095u)||
++        !venus_range_contains(e->owned_page_table,e->decoded_page_table_pa,4096))return VG2_MISSING;
++    if(!e->context_count||e->context_count>128||e->context_bank>=e->context_count||
++        !e->smr_count||e->smr_count>128||e->smr_index>=e->smr_count)return VG2_RANGE;
++    if(!e->cx_mx_domains_on||!e->gmu_hub_clocks_on||!e->smmu_bus_on||!e->ddr_minimum_vote_verified||
++        !e->gmu_reset_asserted||!e->native_register_config_verified||!e->pdc_rsc_plan_reviewed||
++        !e->hfi_poll_irq_route_owned||!e->hfi_message_irq_masked)return VG2_MISSING;
++    if(!p->allocation_count||p->allocation_count>VG2_MAX_ALLOCATIONS||!p->total_pages||p->total_pages>VG2_MAX_PAGES||
++        e->page_count!=p->total_pages||!e->owned_ram_count||e->owned_ram_count>VG2_MAX_OWNED_RAM)return VG2_RANGE;
++    uint32_t declared_pages=0;unsigned hfi_count=0,log_count=0;
++    for(uint32_t i=0;i<p->allocation_count;++i){
++        const struct vg2_allocation *a=&p->allocations[i];
++        if(!a->bytes||((a->bytes|a->iova)&4095u)||a->bytes/4096u>VG2_MAX_PAGES-declared_pages)return VG2_RANGE;
++        if(!venus_range_contains(venus_a660_gmu_vma[VENUS_CACHE],a->iova,a->bytes)&&
++            !venus_range_contains(venus_a660_gmu_vma[VENUS_NONCACHED],a->iova,a->bytes))return VG2_RANGE;
++        if(a->role>VG2_HFI)return VG2_POLICY;
++        if(a->role==VG2_HFI){++hfi_count;if(a->iova!=p->hfi_iova||a->bytes!=VG2_HFI_PAGE_BYTES)return VG2_POLICY;}
++        if(a->role==VG2_LOG){++log_count;if(a->iova!=p->log_iova||a->bytes!=4096)return VG2_POLICY;}
++        for(uint32_t j=0;j<i;++j)if(venus_ranges_overlap((struct venus_range){a->iova,a->bytes},
++            (struct venus_range){p->allocations[j].iova,p->allocations[j].bytes}))return VG2_OVERLAP;
++        declared_pages+=a->bytes/4096u;
++    }
++    if(declared_pages!=p->total_pages||hfi_count!=1||log_count!=1)return VG2_RANGE;
++    for(size_t i=0;i<e->owned_ram_count;++i)if(!venus_range_valid(e->owned_ram[i]))return VG2_RANGE;
++    bool table_owned=false;
++    for(size_t i=0;i<e->owned_ram_count;++i)
++        table_owned|=venus_range_contains(e->owned_ram[i],e->owned_page_table.base,e->owned_page_table.size);
++    if(!table_owned||(e->owned_page_table.base&4095u)||(e->owned_page_table.size&4095u))return VG2_POLICY;
++    if(venus_ranges_overlap(e->owned_page_table,venus_a660_expected.zap_reserved)||
++        venus_ranges_overlap(e->owned_page_table,venus_a660_expected.cmd_db_reserved))return VG2_OVERLAP;
++    for(size_t i=0;i<VENUS_WINDOW_COUNT;++i)
++        if(venus_ranges_overlap(e->owned_page_table,venus_a660_expected.windows[i]))return VG2_OVERLAP;
++    size_t covered=0;
++    for(uint32_t i=0;i<p->allocation_count;++i){
++        const struct vg2_allocation *a=&p->allocations[i];
++        if(!a->bytes||((a->bytes|a->iova)&4095u))return VG2_ALIGNMENT;
++        for(uint32_t at=0;at<a->bytes;at+=4096){
++            const struct vg2_owned_page *page=vg2_find_page(e,a->iova+at);
++            if(!page)return VG2_MISSING;
++            if(!page->physical||(page->physical&4095u)||!page->cpu||((uintptr_t)page->cpu&3u))return VG2_ALIGNMENT;
++            if(!page->iommu_mapping_verified||!page->privileged_read_write||!page->nonsecure)return VG2_POLICY;
++            if(page->cache_policy<VG2_COHERENT_SHARED||page->cache_policy>VG2_WRITEBACK_EXCLUSIVE)return VG2_POLICY;
++            if((a->role==VG2_HFI||a->role==VG2_LOG)&&page->cache_policy!=VG2_COHERENT_SHARED&&page->cache_policy!=VG2_UNCACHED_SHARED)
++                return VG2_POLICY; /* reject noncoherent WB shared-header false sharing */
++            bool owned=false;
++            for(size_t j=0;j<e->owned_ram_count;++j)owned|=venus_range_contains(e->owned_ram[j],page->physical,4096);
++            if(!owned)return VG2_POLICY;
++            if(venus_ranges_overlap((struct venus_range){page->physical,4096},e->owned_page_table))return VG2_OVERLAP;
++            for(size_t j=0;j<e->page_count;++j){
++                const struct vg2_owned_page *other=&e->pages[j];if(other==page)continue;
++                if(other->iova==page->iova||venus_ranges_overlap((struct venus_range){other->physical,4096},
++                    (struct venus_range){page->physical,4096}))return VG2_OVERLAP;
++                if(venus_ranges_overlap((struct venus_range){(uintptr_t)other->cpu,4096},
++                    (struct venus_range){(uintptr_t)page->cpu,4096}))return VG2_OVERLAP;
++            }
++            if(venus_ranges_overlap((struct venus_range){page->physical,4096},venus_a660_expected.zap_reserved)||
++                venus_ranges_overlap((struct venus_range){page->physical,4096},venus_a660_expected.cmd_db_reserved))return VG2_OVERLAP;
++            for(size_t j=0;j<VENUS_WINDOW_COUNT;++j)
++                if(venus_ranges_overlap((struct venus_range){page->physical,4096},venus_a660_expected.windows[j]))return VG2_OVERLAP;
++            if(a->role==VG2_HFI){
++                if(!at)h->words=page->cpu;
++                else if((uintptr_t)page->cpu!=(uintptr_t)h->words+at)return VG2_POLICY;
++            }
++            ++covered;
++        }
++    }
++    if(covered!=e->page_count)return VG2_RANGE;
++    h->iova=p->hfi_iova;h->bytes=VG2_HFI_PAGE_BYTES;return VG2_OK;
++}
++enum vg2_result vg2_validate_runtime(const struct vg2_memory_plan *p,const struct vg2_runtime_evidence *e,struct vg2_hfi *h)
++{
++    enum vg2_result r=validate_runtime(p,e,h);
++    if(r!=VG2_OK&&h)zero(h,sizeof(*h));
++    return r;
++}
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_contract.h
+@@ -0,0 +1,59 @@
++#ifndef VENUS_GMU_CONTRACT_H
++#define VENUS_GMU_CONTRACT_H
++#include "venus_gpu_fw.h"
++#include "venus_hfi_v2.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define VG2_MAX_ALLOCATIONS 8u
++#define VG2_MAX_PAGES 128u
++#define VG2_MAX_OWNED_RAM 16u
++#define VG2_PAGE_BYTES 4096u
++enum vg2_memory_role { VG2_FW_BACKING, VG2_LOG, VG2_HFI };
++enum vg2_cache_policy { VG2_CACHE_UNSPECIFIED, VG2_COHERENT_SHARED, VG2_UNCACHED_SHARED, VG2_WRITEBACK_EXCLUSIVE };
++struct vg2_allocation { uint32_t iova, bytes; enum vg2_memory_role role; };
++struct vg2_memory_plan {
++    struct venus_gmu_plan firmware;
++    struct vg2_allocation allocations[VG2_MAX_ALLOCATIONS];
++    uint32_t allocation_count, total_pages, total_bytes, log_iova, hfi_iova, expected_core_version, expected_hfi_version;
++    uint8_t firmware_sha256[32];
++};
++struct vg2_owned_page {
++    uint32_t iova;
++    uint64_t physical;
++    volatile uint32_t *cpu;
++    enum vg2_cache_policy cache_policy;
++    bool iommu_mapping_verified, privileged_read_write, nonsecure;
++};
++/* Evidence is provided by a reviewed native resource adapter for the SAME boot.
++ * These fields are assertions with provenance, not generated ownership proof.
++ * No defaults, CB/SMR guesses or physical-address allocation occur here. */
++struct vg2_runtime_evidence {
++    uint8_t boot_id[16], observation_digest[32];
++    uint64_t ownership_epoch;
++    uint32_t observed_chipid, gmu_stream_id, gmu_stream_mask;
++    bool context_supplied, smr_supplied, route_owned, page_table_owned;
++    uint32_t context_bank, context_count, smr_index, smr_count;
++    uint64_t observed_ttbr;
++    uint64_t decoded_page_table_pa;
++    struct venus_range owned_page_table;
++    bool ttbr_decoding_verified;
++    bool translation_attributes_verified, fault_baseline_clean;
++    bool cx_mx_domains_on, gmu_hub_clocks_on, smmu_bus_on, ddr_minimum_vote_verified;
++    bool gmu_reset_asserted, native_register_config_verified, pdc_rsc_plan_reviewed;
++    bool hfi_poll_irq_route_owned, hfi_message_irq_masked;
++    struct venus_range owned_ram[VG2_MAX_OWNED_RAM];
++    size_t owned_ram_count;
++    struct vg2_owned_page pages[VG2_MAX_PAGES];
++    size_t page_count;
++};
++enum vg2_result vg2_native_memory_plan(struct venus_blob firmware, uint32_t log_iova,
++    uint32_t hfi_iova, struct vg2_memory_plan *out);
++enum vg2_result vg2_validate_runtime(const struct vg2_memory_plan *plan,
++    const struct vg2_runtime_evidence *evidence, struct vg2_hfi *hfi);
++/* Rejects all unsigned/unobserved runtime defaults; no MMIO/cache callback. */
++const struct vg2_owned_page *vg2_find_page(const struct vg2_runtime_evidence *evidence, uint32_t iova);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_p2.c
+@@ -0,0 +1,274 @@
++#include "venus_gmu_p2.h"
++_Static_assert(__atomic_always_lock_free(4, 0), "one-shot lifecycle requires lock-free 32-bit atomics");
++enum { LIFE_BINDING=0x42494e44u, LIFE_CONSUMED=0x434f4e53u };
++enum { REG_ITCM=0x1b400,REG_DTCM=0x1c400,REG_RESET=0x1f800,REG_FW_INIT=0x1f81c,
++    REG_LOG=0x1f900,REG_HFI_STATUS=0x1f980,REG_CHIP=0x1f982,REG_QTBL=0x1f985,
++    REG_HFI_INIT=0x1f986,REG_DOORBELL=0x1f994 };
++static uint32_t le32(const uint8_t *p)
++{return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
++static void request_stop(struct vg2_p2 *c,enum vg2_result reason)
++{uint32_t empty=0;(void)__atomic_compare_exchange_n(&c->stop_reason,&empty,(uint32_t)reason,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);}
++static enum vg2_result fail(struct vg2_p2 *c,enum vg2_result r)
++{c->failure=r;c->state=VG2_P2_FAILED;c->pending.active=false;return r;}
++static enum vg2_result finish_bind(struct vg2_p2 *c,enum vg2_result r)
++{__atomic_store_n(&c->lifecycle,LIFE_CONSUMED,__ATOMIC_RELEASE);return r;}
++static uint64_t deadline(const struct vg2_p2 *c)
++{return c->deadline_us<c->total_deadline_us?c->deadline_us:c->total_deadline_us;}
++static enum vg2_result check_time(struct vg2_p2 *c)
++{
++    uint64_t now;
++    if(!c->io.monotonic_us(c->io.context,&now))return c->operation_error=VG2_CLOCK;
++    if(now<c->last_time_us)return c->operation_error=VG2_CLOCK;
++    c->last_time_us=now;
++    if(now>=deadline(c))return c->operation_error=VG2_TIMEOUT;
++    uint32_t stop=__atomic_load_n(&c->stop_reason,__ATOMIC_ACQUIRE);
++    if(stop)return c->operation_error=(enum vg2_result)stop;
++    return VG2_OK;
++}
++static bool access_ready(struct vg2_p2 *c)
++{return c->active_token&&check_time(c)==VG2_OK;}
++static bool physical(uint32_t word,uint64_t *out)
++{
++    uint64_t p=venus_a660_expected.windows[VENUS_GPU].base+(uint64_t)word*4u;
++    if(!venus_range_contains(venus_a660_expected.windows[VENUS_GMU],p,4))return false;
++    *out=p;return true;
++}
++static bool read32(struct vg2_p2 *c,uint32_t word,uint32_t *out)
++{
++    uint64_t p;if(!access_ready(c)||!physical(word,&p))return false;
++    c->mmio_attempted=true;
++    return c->io.read32(c->io.context,c->active_token,p,out,deadline(c));
++}
++static bool write32(struct vg2_p2 *c,uint32_t word,uint32_t value)
++{
++    uint64_t p;if(!access_ready(c)||!physical(word,&p))return false;
++    c->mmio_attempted=true;
++    if(word==REG_RESET&&value==0)c->reset_release_attempted=true;
++    return c->io.write32(c->io.context,c->active_token,p,value,deadline(c));
++}
++static bool clean(void *context,const volatile void *p,size_t bytes)
++{
++    struct vg2_p2 *c=context;
++    return access_ready(c)&&c->io.clean(c->io.context,c->active_token,p,bytes,deadline(c));
++}
++static bool invalidate(void *context,const volatile void *p,size_t bytes)
++{
++    struct vg2_p2 *c=context;
++    return access_ready(c)&&c->io.invalidate(c->io.context,c->active_token,p,bytes,deadline(c));
++}
++static bool to_peer(void *context)
++{
++    struct vg2_p2 *c=context;
++    return access_ready(c)&&c->io.barrier_to_peer(c->io.context,c->active_token,deadline(c));
++}
++static bool from_peer(void *context)
++{
++    struct vg2_p2 *c=context;
++    return access_ready(c)&&c->io.barrier_from_peer(c->io.context,c->active_token,deadline(c));
++}
++static enum vg2_result io_failure(struct vg2_p2 *c)
++{return c->operation_error==VG2_OK?VG2_IO:c->operation_error;}
++static enum vg2_result new_stage(struct vg2_p2 *c,enum vg2_p2_state state)
++{
++    enum vg2_result r=check_time(c);if(r!=VG2_OK)return r;
++    uint64_t remaining=c->total_deadline_us-c->last_time_us;
++    uint64_t budget=remaining<c->stage_timeout_us?remaining:c->stage_timeout_us;
++    c->deadline_us=c->last_time_us+budget; /* no addition overflow */
++    c->state=state;return VG2_AGAIN;
++}
++enum vg2_result vg2_p2_bind(struct vg2_p2 *c,bool enabled,struct venus_blob firmware,
++    uint32_t log,uint32_t hfi,const struct vg2_runtime_evidence *e,const struct vg2_io *io,
++    uint32_t sequence,uint32_t timeout)
++{
++    if(!c)return VG2_ARGUMENT;
++    uint32_t fresh=0;
++    /* Never clear the object. Creation is explicit zero initialization once. */
++    if(!__atomic_compare_exchange_n(&c->lifecycle,&fresh,LIFE_BINDING,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return VG2_STATE;
++    if(!enabled){c->state=VG2_P2_OFF;return finish_bind(c,VG2_DISABLED);}
++    if(!e||!io||!io->try_acquire_step||!io->release_step||!io->monotonic_us||!io->read32||!io->write32||
++        !io->faults_unchanged||!io->post_fw_setup||!io->clean||!io->invalidate||
++        !io->barrier_to_peer||!io->barrier_from_peer)return finish_bind(c,fail(c,VG2_MISSING));
++    if(!sequence||sequence>4095||!timeout||timeout>1000000u)return finish_bind(c,fail(c,VG2_RANGE));
++    enum vg2_result r=vg2_native_memory_plan(firmware,log,hfi,&c->memory);
++    if(r!=VG2_OK)return finish_bind(c,fail(c,r));
++    r=vg2_validate_runtime(&c->memory,e,&c->hfi);
++    if(r!=VG2_OK)return finish_bind(c,fail(c,r));
++    uint64_t now;
++    if(!io->monotonic_us(io->context,&now)||now>UINT64_MAX-(uint64_t)timeout*3u)
++        return finish_bind(c,fail(c,VG2_CLOCK));
++    c->firmware=firmware;c->evidence=e;c->io=*io;
++    c->hfi.visibility=(struct vg2_visibility){c,clean,invalidate,to_peer,from_peer};
++    c->sequence.next=sequence;c->last_time_us=now;c->stage_timeout_us=timeout;
++    c->deadline_us=now+timeout;c->total_deadline_us=now+(uint64_t)timeout*3u;
++    c->retain_owned_pages=true;c->resources_bound=true;c->state=VG2_P2_BOUND;
++    return finish_bind(c,VG2_AGAIN);
++}
++static enum vg2_result handoff(struct vg2_p2 *c)
++{
++    uint32_t v;
++    if(!read32(c,REG_RESET,&v))return io_failure(c);
++    if(!(v&1u))return VG2_POLICY;
++    if(!read32(c,REG_CHIP,&v))return io_failure(c);
++    if(v!=0x06060100u)return VG2_POLICY;
++    if(!read32(c,REG_QTBL,&v))return io_failure(c);
++    if(v!=c->memory.hfi_iova)return VG2_POLICY;
++    if(!read32(c,REG_LOG,&v))return io_failure(c);
++    if(v!=c->memory.log_iova)return VG2_POLICY;
++    c->state=VG2_P2_CLEAR_MEMORY;return VG2_AGAIN;
++}
++static enum vg2_result clear_slice(struct vg2_p2 *c)
++{
++    if(c->clear_page>=c->evidence->page_count){c->state=VG2_P2_BUILD_HFI;return VG2_AGAIN;}
++    const struct vg2_owned_page *p=&c->evidence->pages[c->clear_page];
++    if(!access_ready(c))return io_failure(c);
++    uint32_t end=c->clear_word+VG2_P2_CLEAR_WORDS_PER_STEP;if(end>1024u)end=1024u;
++    for(uint32_t i=c->clear_word;i<end;++i)p->cpu[i]=0;
++    c->clear_word=end;
++    if(check_time(c)!=VG2_OK)return io_failure(c);
++    if(end==1024u){
++        if(!clean(c,p->cpu,4096)||!to_peer(c))return io_failure(c);
++        ++c->clear_page;c->clear_word=0;
++    }
++    return VG2_AGAIN;
++}
++static enum vg2_result upload_slice(struct vg2_p2 *c)
++{
++    while(c->upload_record<c->memory.firmware.count && !c->memory.firmware.records[c->upload_record].size)++c->upload_record;
++    if(c->upload_record>=c->memory.firmware.count){c->state=VG2_P2_CLEAN_FW;return VG2_AGAIN;}
++    const struct venus_gmu_record *record=&c->memory.firmware.records[c->upload_record];
++    uint32_t at=c->upload_offset;const uint8_t *src=c->firmware.bytes+record->payload_offset;
++    if(record->region==VENUS_ITCM||record->region==VENUS_DTCM){
++        uint32_t base=record->region==VENUS_ITCM?0u:0x10004000u;
++        uint32_t start=record->region==VENUS_ITCM?REG_ITCM:REG_DTCM;
++        uint32_t limit=at+VG2_P2_TCM_WORDS_PER_STEP*4u;if(limit>record->size)limit=record->size;
++        for(;at<limit;at+=4u){
++            uint32_t word=start+(record->address-base+at)/4u,value=le32(src+at),back;
++            if(!write32(c,word,value)||!read32(c,word,&back))return io_failure(c);
++            if(back!=value)return VG2_IO;
++        }
++    }else{
++        uint32_t target=record->address+at;
++        const struct vg2_owned_page *page=vg2_find_page(c->evidence,target&~4095u);
++        if(!page)return VG2_MISSING;
++        if(!access_ready(c))return io_failure(c);
++        uint32_t take=4096u-(target&4095u);if(take>record->size-at)take=record->size-at;
++        for(uint32_t offset=0;offset<take;offset+=4u)page->cpu[((target&4095u)+offset)/4u]=le32(src+at+offset);
++        at+=take;
++        if(check_time(c)!=VG2_OK)return io_failure(c);
++    }
++    c->upload_offset=at;
++    if(at==record->size){++c->upload_record;c->upload_offset=0;}
++    return VG2_AGAIN;
++}
++static enum vg2_result step_locked(struct vg2_p2 *c)
++{
++    if(c->state==VG2_P2_FAILED)return c->failure;
++    enum vg2_result r=check_time(c);if(r!=VG2_OK)return fail(c,r);
++    if(c->state==VG2_P2_ACK_OBSERVED)return VG2_OK;
++    if(++c->steps>VG2_P2_MAX_STEPS)return fail(c,VG2_TIMEOUT);
++    if(!c->io.faults_unchanged(c->io.context,c->active_token))return fail(c,VG2_POLICY);
++    uint32_t value;
++    switch(c->state){
++    case VG2_P2_BOUND:r=handoff(c);break;
++    case VG2_P2_CLEAR_MEMORY:r=clear_slice(c);break;
++    case VG2_P2_BUILD_HFI:
++        if(!access_ready(c)){r=io_failure(c);break;}
++        r=vg2_hfi_build(c->hfi.words,c->hfi.bytes,c->hfi.iova);
++        if(r==VG2_OK&&(!clean(c,c->hfi.words,c->hfi.bytes)||!to_peer(c)))r=io_failure(c);
++        if(r==VG2_OK){c->state=VG2_P2_UPLOAD_FW;r=VG2_AGAIN;}break;
++    case VG2_P2_UPLOAD_FW:r=upload_slice(c);break;
++    case VG2_P2_CLEAN_FW:
++        if(c->clean_page<c->evidence->page_count){
++            const struct vg2_owned_page *p=&c->evidence->pages[c->clean_page];
++            if(!clean(c,p->cpu,4096)||!to_peer(c)){r=io_failure(c);break;}
++            ++c->clean_page;
++        }else c->state=VG2_P2_RELEASE_RESET;
++        r=VG2_AGAIN;break;
++    case VG2_P2_RELEASE_RESET:
++        if(!write32(c,REG_FW_INIT,0)||!to_peer(c)||!read32(c,REG_FW_INIT,&value)){r=io_failure(c);break;}
++        if(value){r=VG2_IO;break;}
++        if(!write32(c,REG_RESET,0)){r=io_failure(c);break;}
++        c->reset_released=true;
++        if(!to_peer(c)){r=io_failure(c);break;}
++        r=new_stage(c,VG2_P2_WAIT_FW);break;
++    case VG2_P2_WAIT_FW:
++        if(!read32(c,REG_FW_INIT,&value)){r=io_failure(c);break;}
++        c->observed_fw_init=value;
++        if(value&0xe00u){r=VG2_REMOTE_ERROR;break;}
++        if((value&0x1ffu)!=0x100u){r=VG2_AGAIN;break;}
++        c->fresh_fw_init_observed=true;
++        if(!read32(c,REG_DTCM+0xff8u,&value)){r=io_failure(c);break;}
++        if(value!=c->memory.expected_core_version){r=VG2_FORMAT;break;}c->observed_core_version=value;
++        if(!read32(c,REG_DTCM+0xffcu,&value)){r=io_failure(c);break;}
++        if(value!=c->memory.expected_hfi_version||(value>>28)!=2){r=VG2_FORMAT;break;}c->observed_hfi_version=value;
++        for(size_t i=0;i<16;++i)c->fresh_fw.boot_id[i]=c->evidence->boot_id[i];
++        c->fresh_fw.ownership_epoch=c->evidence->ownership_epoch;c->fresh_fw.observed_at_us=c->last_time_us;
++        c->fresh_fw.init_result=c->observed_fw_init;c->fresh_fw.core_version=c->observed_core_version;c->fresh_fw.hfi_version=value;
++        r=new_stage(c,VG2_P2_NATIVE_POST_FW);break;
++    case VG2_P2_NATIVE_POST_FW:
++        if(!access_ready(c)){r=io_failure(c);break;}
++        r=c->io.post_fw_setup(c->io.context,c->active_token,&c->fresh_fw,deadline(c));
++        if(r!=VG2_OK)break;
++        if(check_time(c)!=VG2_OK){r=io_failure(c);break;}
++        if(!read32(c,REG_HFI_STATUS,&value)){r=io_failure(c);break;}
++        if(value&1u){r=VG2_STALE;break;}
++        if(!write32(c,REG_HFI_INIT,1)||!to_peer(c)){r=io_failure(c);break;}
++        r=new_stage(c,VG2_P2_WAIT_HFI);break;
++    case VG2_P2_WAIT_HFI:
++        if(!read32(c,REG_FW_INIT,&value)){r=io_failure(c);break;}
++        if(value&0xe00u){r=VG2_REMOTE_ERROR;break;}
++        if(!read32(c,REG_HFI_STATUS,&value)){r=io_failure(c);break;}
++        if(!(value&1u)){r=VG2_AGAIN;break;}
++        c->fresh_hfi_status_observed=true;c->state=VG2_P2_SEND_QUERY;r=VG2_AGAIN;break;
++    case VG2_P2_SEND_QUERY:{
++        uint32_t packet[2];r=vg2_hfi_fwver_request(&c->sequence,0x20000000u,packet,&c->pending);
++        if(r!=VG2_OK)break;
++        r=vg2_hfi_enqueue(&c->hfi,packet,2);
++        if(r!=VG2_OK){if(r==VG2_IO)r=io_failure(c);break;}
++        c->request_header=packet[0];
++        if(!write32(c,REG_DOORBELL,1)){r=io_failure(c);break;}
++        r=new_stage(c,VG2_P2_WAIT_ACK);break;}
++    case VG2_P2_WAIT_ACK:{
++        uint32_t packet[19];size_t count;struct vg2_hfi_fw_ack ack;
++        if(!read32(c,REG_FW_INIT,&value)){r=io_failure(c);break;}
++        if(value&0xe00u){r=VG2_REMOTE_ERROR;break;}
++        r=vg2_hfi_dequeue(&c->hfi,1,packet,19,&count);
++        if(r==VG2_EMPTY){r=VG2_AGAIN;break;}
++        if(r!=VG2_OK){if(r==VG2_IO)r=io_failure(c);break;}
++        r=vg2_hfi_fwver_ack(packet,count,&c->pending,&ack);
++        if(r==VG2_STALE){if(++c->rejected_acks<=16)r=VG2_AGAIN;break;}
++        if(r!=VG2_OK)break;
++        if(ack.remote_version!=c->memory.expected_core_version){r=VG2_FORMAT;break;}
++        if(!c->io.faults_unchanged(c->io.context,c->active_token)){r=VG2_POLICY;break;}
++        if(check_time(c)!=VG2_OK){r=io_failure(c);break;}
++        c->ack_header=packet[0];c->ack_request_header=packet[1];c->ack_version=ack.remote_version;
++        c->pending.active=false;c->state=VG2_P2_ACK_OBSERVED;r=VG2_OK;break;}
++    default:r=VG2_STATE;break;
++    }
++    return r==VG2_OK||r==VG2_AGAIN?r:fail(c,r);
++}
++enum vg2_result vg2_p2_step(struct vg2_p2 *c)
++{
++    if(!c)return VG2_ARGUMENT;
++    if(__atomic_load_n(&c->lifecycle,__ATOMIC_ACQUIRE)!=LIFE_CONSUMED)return VG2_STATE;
++    if(!c->resources_bound)return c->state==VG2_P2_OFF?VG2_DISABLED:c->failure;
++    const void *token=NULL;
++    enum vg2_result r=c->io.try_acquire_step(c->io.context,c,c->evidence,&token);
++    if(r!=VG2_OK){
++        uint64_t now;
++        if(!c->io.monotonic_us(c->io.context,&now)){request_stop(c,VG2_CLOCK);return VG2_CLOCK;}
++        if(now>=c->total_deadline_us){request_stop(c,VG2_TIMEOUT);return VG2_TIMEOUT;}
++        if(r!=VG2_AGAIN)request_stop(c,r);
++        return r;
++    }
++    if(!token){c->io.release_step(c->io.context,NULL);request_stop(c,VG2_STATE);return VG2_STATE;}
++    c->active_token=token;c->operation_error=VG2_OK;
++    r=step_locked(c);
++    c->active_token=NULL;
++    /* No context/shared-memory access after this release; revocation may now
++     * become effective, including unmapping CPU aliases once quiesced. */
++    void (*unlock)(void *,const void *)=c->io.release_step;void *io_context=c->io.context;
++    unlock(io_context,token);return r;
++}
++void vg2_p2_abandon(struct vg2_p2 *c)
++{if(c)request_stop(c,VG2_STATE);}
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_p2.h
+@@ -0,0 +1,90 @@
++#ifndef VENUS_GMU_P2_H
++#define VENUS_GMU_P2_H
++#include "venus_gmu_contract.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define VENUS_GMU_P2_XNU_DEFAULT_ENABLED 0
++#define VG2_P2_API_VERSION 2u
++#define VG2_P2_MAX_STEPS 4096u
++#define VG2_P2_CLEAR_WORDS_PER_STEP 256u
++#define VG2_P2_TCM_WORDS_PER_STEP 16u
++enum vg2_p2_state { VG2_P2_OFF, VG2_P2_BOUND, VG2_P2_CLEAR_MEMORY, VG2_P2_BUILD_HFI,
++    VG2_P2_UPLOAD_FW, VG2_P2_CLEAN_FW, VG2_P2_RELEASE_RESET, VG2_P2_WAIT_FW,
++    VG2_P2_NATIVE_POST_FW, VG2_P2_WAIT_HFI, VG2_P2_SEND_QUERY, VG2_P2_WAIT_ACK,
++    VG2_P2_ACK_OBSERVED, VG2_P2_FAILED };
++struct vg2_fw_observation {
++    uint8_t boot_id[16]; uint64_t ownership_epoch, observed_at_us;
++    uint32_t init_result, core_version, hfi_version;
++};
++struct vg2_p2;
++/* A token is an opaque adapter-owned LOCK/REFERENCE, not an advisory bool.
++ * try_acquire_step must atomically hold the session serializer AND every owner
++ * needed by CPU aliases, cache ops and MMIO. Revocation cannot take effect or
++ * unmap/reassign those resources until release_step. No hidden hardware init.
++ * All callbacks are nonblocking/bounded; none may reenter this session. */
++struct vg2_io {
++    void *context;
++    /* Match the exact session address as well as boot/epoch; a copied/new
++     * context must never borrow another session's resource lease. */
++    enum vg2_result (*try_acquire_step)(void *, const struct vg2_p2 *,
++        const struct vg2_runtime_evidence *, const void **token);
++    void (*release_step)(void *, const void *token);
++    bool (*monotonic_us)(void *, uint64_t *); /* pure CPU clock, callable without lease */
++    bool (*read32)(void *, const void *token, uint64_t pa, uint32_t *, uint64_t deadline_us);
++    bool (*write32)(void *, const void *token, uint64_t pa, uint32_t, uint64_t deadline_us);
++    bool (*faults_unchanged)(void *, const void *token); /* exclude normal HFI message IRQ */
++    /* Invoked ONLY after this session's fresh FW init/version proof, before
++     * HFI_INIT. Native adapter performs/verifies source-ordered PDC/RSC setup.
++     * No success stub is provided. AGAIN waits within the existing deadline. */
++    enum vg2_result (*post_fw_setup)(void *, const void *token,
++        const struct vg2_fw_observation *, uint64_t deadline_us);
++    bool (*clean)(void *, const void *token, const volatile void *, size_t, uint64_t deadline_us);
++    bool (*invalidate)(void *, const void *token, const volatile void *, size_t, uint64_t deadline_us);
++    /* barrier_to_peer orders prior LOADS and STORES before publication, not
++     * just wmb/store-only. Clean must reach GMU-visible PoC before reset. */
++    bool (*barrier_to_peer)(void *, const void *token, uint64_t deadline_us);
++    bool (*barrier_from_peer)(void *, const void *token, uint64_t deadline_us);
++};
++struct vg2_p2 {
++    uint32_t lifecycle; /* compiler atomic: zero-initialized once; never clear/reuse */
++    uint32_t stop_reason; /* compiler atomic; abandon is a deferred stop request */
++    enum vg2_p2_state state;
++    enum vg2_result failure, operation_error;
++    struct vg2_memory_plan memory;
++    const struct vg2_runtime_evidence *evidence;
++    struct venus_blob firmware;
++    struct vg2_io io;
++    struct vg2_hfi hfi;
++    struct vg2_hfi_sequence sequence;
++    struct vg2_hfi_pending pending;
++    struct vg2_fw_observation fresh_fw;
++    const void *active_token; /* usable only inside acquired execution scope */
++    uint64_t last_time_us, deadline_us, total_deadline_us;
++    uint32_t stage_timeout_us, steps, rejected_acks;
++    uint32_t clear_page, clear_word, upload_record, upload_offset, clean_page;
++    uint32_t observed_fw_init, observed_core_version, observed_hfi_version;
++    uint32_t request_header, ack_header, ack_request_header, ack_version;
++    bool resources_bound, mmio_attempted, reset_release_attempted, reset_released;
++    bool fresh_fw_init_observed, fresh_hfi_status_observed, retain_owned_pages;
++};
++/* REQUIRED creation: struct vg2_p2 session = {0}; valid nonaliasing storage.
++ * Every bind attempt consumes that object, including disabled/failed attempts.
++ * Concurrent/repeated bind returns STATE without changing ANY old field.
++ * No init/reset/reuse/free API exists. Never memset a live/consumed session.
++ * Context/evidence/firmware/aliases remain pinned; context off kernel stack. */
++enum vg2_result vg2_p2_bind(struct vg2_p2 *, bool explicitly_enabled,
++    struct venus_blob firmware, uint32_t log_iova, uint32_t hfi_iova,
++    const struct vg2_runtime_evidence *, const struct vg2_io *, uint32_t first_sequence,
++    uint32_t stage_timeout_us);
++/* No caller-supplied now: samples the mandatory monotonic clock internally.
++ * Work is sliced; clocks are rechecked before operations/critical publication.
++ * This is cooperative deadline enforcement, not hard wall-time preemption of a
++ * blocking adapter callback. Adapters must honor supplied operation deadlines.
++ * OK only records a fresh protocol ACK. All resources still need quiescence. */
++enum vg2_result vg2_p2_step(struct vg2_p2 *);
++void vg2_p2_abandon(struct vg2_p2 *); /* atomic request; never clears old ownership */
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gpu_descriptor.c
+@@ -0,0 +1,105 @@
++#include "venus_gpu_descriptor.h"
++
++/* DT reg cells, clock cells and phandles are the evidence; node names are not addresses.
++ * Source: live DT cbd750e...029a; MiCode 7db0abb.../gpucc-lahaina.c and gcc-lahaina.c.
++ * Offsets in this file are BYTES. None is dereferenced here. */
++static const struct venus_clock_requirement clocks[] = {
++    { "gpu_cc_ahb", VENUS_GPUCC_PROVIDER, 0, 0x1078, 7, true },
++    { "gpu_cc_cx_gmu", VENUS_GPUCC_PROVIDER, 4, 0x1098, 7, true },
++    { "gpu_cc_hlos1_vote_gpu_smmu", VENUS_GPUCC_PROVIDER, 16, 0x5000, 5, true },
++    { "gpu_cc_hub_aon", VENUS_GPUCC_PROVIDER, 18, 0x1178, 5, true },
++    { "gpu_cc_hub_cx_int", VENUS_GPUCC_PROVIDER, 20, 0x1204, 7, true },
++    { "gpu_cc_cxo", VENUS_GPUCC_PROVIDER, 10, 0x109c, 2, true },
++    { "gcc_gpu_memnoc_gfx", VENUS_GCC_PROVIDER, 47, 0x7100c, 7, true },
++    { "gcc_gpu_snoc_dvm_gfx", VENUS_GCC_PROVIDER, 48, 0x71018, 5, true },
++    { "gcc_ddrss_gpu_axi", VENUS_GCC_PROVIDER, 27, 0x71154, 2, true },
++    { "apb_pclk (AOP QDSS)", VENUS_AOP_PROVIDER, 0, 0, 3, false }
++};
++const struct venus_gpu_descriptor venus_a660_expected = {
++    .expected_chipid = 0x06060001, .expected_gpu_id = 660, .expected_gmem_size = 0x180000,
++    .highest_bank_bit = 16, .ubwc_mode = 4, .pas_id = 13,
++    .windows = {
++        [VENUS_GPU] = { 0x03d00000, 0x40000 }, [VENUS_GPUCC] = { 0x03d90000, 0x9000 },
++        [VENUS_GMU] = { 0x03d6a000, 0x34000 }, [VENUS_RSCC] = { 0x03de0000, 0x10000 },
++        [VENUS_PDC] = { 0x0b290000, 0x10000 }, [VENUS_SMMU] = { 0x03da0000, 0x20000 },
++        [VENUS_TCU] = { 0x03dc2000, 0x20 }, [VENUS_TBU0] = { 0x03dc5000, 0x1000 },
++        [VENUS_TBU0_STATUS] = { 0x03dc2200, 8 }, [VENUS_TBU1] = { 0x03dc9000, 0x1000 },
++        [VENUS_TBU1_STATUS] = { 0x03dc2208, 8 }, [VENUS_CX_DEBUG] = { 0x03d61000, 0x800 },
++        [VENUS_ISENSE] = { 0x03d8b000, 0x2000 }, [VENUS_QDSS] = { 0x06900000, 0x80000 },
++        [VENUS_RDPM_CX] = { 0x00634000, 0x1000 }, [VENUS_RDPM_MX] = { 0x00636000, 0x1000 },
++        [VENUS_GCC] = { 0x00100000, 0x1f0000 }
++    },
++    .zap_reserved = { 0x8e71a000, 0x2000 }, .cmd_db_reserved = { 0x80860000, 0x20000 },
++    .cx_gdsc_pa = 0x03d9106c, .gx_gdsc_pa = 0x03d9100c,
++    .cx_hw_control_pa = 0x03d91540, .gx_domain_pa = 0x03d9158c, .gx_reset_pa = 0x03d91008,
++    .streams = { { "gfx3d_user", 0, 0x400 }, { "gfx3d_lpac", 1, 0x400 },
++        { "gfx3d_secure", 2, 0x400 }, { "gmu", 5, 0x400 } },
++    .irqs = { { "gpu", 300, 332, 4 }, { "hfi", 304, 336, 4 }, { "gmu", 305, 337, 4 } },
++    .clocks = clocks, .clock_count = sizeof(clocks) / sizeof(clocks[0]),
++    .cx_rail = "pm8350c_s6_level / cx.lvl", .mx_rail = "pm8350_s5_level / mx.lvl",
++    .gfx_rail = "pm8350_s6_level / gfx.lvl",
++    .dt_sha256 = "cbd750e204c82f2f486f493c1d54bd9abb501436ee9ed74bf496a70c0ca3029a",
++    .vendor_commit = "7db0abb6726f611eedbbe92bbf8a4291c0dcdb69",
++    .expected_width = 1440, .expected_height = 3200, .expected_bgra_fourcc = 0x42475241,
++    .dt_declared = true, .source_declared = true, .runtime_verified = false,
++    .smmu_skip_init = true, .smmu_split_tables = true, .smmu_three_level = true
++};
++
++bool venus_range_valid(struct venus_range r)
++{ return r.size != 0 && r.base <= UINT64_MAX - r.size; }
++bool venus_range_contains(struct venus_range r, uint64_t base, uint64_t size)
++{
++    return venus_range_valid(r) && size != 0 && base >= r.base &&
++        base - r.base < r.size && size <= r.size - (base - r.base);
++}
++bool venus_ranges_overlap(struct venus_range a, struct venus_range b)
++{
++    if (!venus_range_valid(a) || !venus_range_valid(b)) return false;
++    return a.base <= b.base ? b.base - a.base < a.size : a.base - b.base < b.size;
++}
++static enum venus_result fb_error(struct venus_error *e, enum venus_result r, uint32_t i)
++{ if (e) { e->code = r; e->offset = 0; e->index = i; } return r; }
++enum venus_result venus_gpu_validate_fb(const struct venus_fb_input *fb,
++    const struct venus_range *allowed, size_t nallowed,
++    const struct venus_range *excluded, size_t nexcluded, struct venus_error *e)
++{
++    struct venus_range r;
++    bool covered = false;
++    if (!fb || !allowed || !nallowed || (nexcluded && !excluded))
++        return fb_error(e, VENUS_ARGUMENT, 0);
++    if (nallowed > 256 || nexcluded > 256) return fb_error(e, VENUS_LIMIT, 0);
++    if (fb->width != venus_a660_expected.expected_width ||
++        fb->height != venus_a660_expected.expected_height ||
++        fb->fourcc != venus_a660_expected.expected_bgra_fourcc)
++        return fb_error(e, VENUS_UNSUPPORTED, 0);
++    if (!fb->physical || (fb->physical & 3) || (fb->row_bytes & 3))
++        return fb_error(e, VENUS_ALIGNMENT, 0);
++    if (fb->row_bytes < (uint64_t)fb->width * 4 ||
++        fb->allocation_bytes < (uint64_t)fb->row_bytes * fb->height)
++        return fb_error(e, VENUS_RANGE, 0);
++    r.base = fb->physical; r.size = fb->allocation_bytes;
++    if (!venus_range_valid(r)) return fb_error(e, VENUS_OVERFLOW, 0);
++    for (size_t i = 0; i < nallowed; ++i) {
++        if (!venus_range_valid(allowed[i])) return fb_error(e, VENUS_RANGE, (uint32_t)i);
++        covered |= venus_range_contains(allowed[i], r.base, r.size);
++    }
++    if (!covered) return fb_error(e, VENUS_RANGE, 0);
++    if (venus_ranges_overlap(r, venus_a660_expected.zap_reserved) ||
++        venus_ranges_overlap(r, venus_a660_expected.cmd_db_reserved))
++        return fb_error(e, VENUS_OVERLAP, 0);
++    for (size_t i = 0; i < VENUS_WINDOW_COUNT; ++i)
++        if (venus_ranges_overlap(r, venus_a660_expected.windows[i]))
++            return fb_error(e, VENUS_OVERLAP, (uint32_t)i);
++    for (size_t i = 0; i < nexcluded; ++i) {
++        if (!venus_range_valid(excluded[i])) return fb_error(e, VENUS_RANGE, (uint32_t)i);
++        if (venus_ranges_overlap(r, excluded[i])) return fb_error(e, VENUS_OVERLAP, (uint32_t)i);
++    }
++    return fb_error(e, VENUS_OK, 0);
++}
++const char *venus_result_name(enum venus_result r)
++{
++    static const char *const names[] = { "ok", "argument", "missing", "truncated",
++        "format", "unknown", "limit", "overflow", "alignment", "range", "overlap",
++        "order", "duplicate", "incomplete", "backing", "unsupported" };
++    return (unsigned)r < sizeof(names) / sizeof(names[0]) ? names[r] : "invalid-error";
++}
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gpu_descriptor.h
+@@ -0,0 +1,74 @@
++#ifndef VENUS_GPU_DESCRIPTOR_H
++#define VENUS_GPU_DESCRIPTOR_H
++
++/* Host/P2 preparation only. No register access, allocation or driver start API. */
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum venus_result {
++    VENUS_OK = 0, VENUS_ARGUMENT, VENUS_MISSING, VENUS_TRUNCATED,
++    VENUS_FORMAT, VENUS_UNKNOWN, VENUS_LIMIT, VENUS_OVERFLOW,
++    VENUS_ALIGNMENT, VENUS_RANGE, VENUS_OVERLAP, VENUS_ORDER,
++    VENUS_DUPLICATE, VENUS_INCOMPLETE, VENUS_BACKING, VENUS_UNSUPPORTED
++};
++struct venus_error { enum venus_result code; uint64_t offset; uint32_t index; };
++struct venus_range { uint64_t base, size; };
++enum venus_window_id {
++    VENUS_GPU, VENUS_GPUCC, VENUS_GMU, VENUS_RSCC, VENUS_PDC,
++    VENUS_SMMU, VENUS_TCU, VENUS_TBU0, VENUS_TBU0_STATUS,
++    VENUS_TBU1, VENUS_TBU1_STATUS, VENUS_CX_DEBUG, VENUS_ISENSE,
++    VENUS_QDSS, VENUS_RDPM_CX, VENUS_RDPM_MX, VENUS_GCC, VENUS_WINDOW_COUNT
++};
++enum venus_clock_provider { VENUS_GPUCC_PROVIDER, VENUS_GCC_PROVIDER, VENUS_AOP_PROVIDER };
++enum venus_clock_user { VENUS_FOR_GPU = 1, VENUS_FOR_GMU = 2, VENUS_FOR_SMMU = 4 };
++struct venus_clock_requirement {
++    const char *name;
++    enum venus_clock_provider provider;
++    uint32_t dt_clock_id, branch_byte_offset, users;
++    bool has_branch_offset; /* AOP QDSS is a firmware protocol, not an MMIO recipe. */
++};
++struct venus_stream_requirement { const char *name; uint32_t id, mask; };
++struct venus_irq_requirement { const char *name; uint32_t spi, intid, gic_flags; };
++struct venus_gpu_descriptor {
++    uint32_t expected_chipid, expected_gpu_id, expected_gmem_size;
++    uint32_t highest_bank_bit, ubwc_mode, pas_id;
++    struct venus_range windows[VENUS_WINDOW_COUNT], zap_reserved, cmd_db_reserved;
++    uint64_t cx_gdsc_pa, gx_gdsc_pa, cx_hw_control_pa, gx_domain_pa, gx_reset_pa;
++    struct venus_stream_requirement streams[4];
++    struct venus_irq_requirement irqs[3];
++    const struct venus_clock_requirement *clocks;
++    size_t clock_count;
++    const char *cx_rail, *mx_rail, *gfx_rail;
++    const char *dt_sha256, *vendor_commit;
++    uint32_t expected_width, expected_height, expected_bgra_fourcc;
++    bool dt_declared, source_declared, runtime_verified;
++    bool smmu_skip_init, smmu_split_tables, smmu_three_level;
++    /* Deliberately no context-bank, SMR slot, APID, IOVA, voltage or speed-bin assignment. */
++};
++extern const struct venus_gpu_descriptor venus_a660_expected;
++
++/* boot-video input must come from a verified handoff, not this descriptor.
++ * The caller must supply approved owned RAM and all other reserved/excluded ranges.
++ * This geometry/bounds check grants neither framebuffer ownership nor DPU readiness. */
++struct venus_fb_input {
++    uint64_t physical, allocation_bytes;
++    uint32_t width, height, row_bytes, fourcc;
++};
++enum venus_result venus_gpu_validate_fb(const struct venus_fb_input *fb,
++    const struct venus_range *approved_memory, size_t memory_count,
++    const struct venus_range *excluded_memory, size_t excluded_count,
++    struct venus_error *error);
++
++/* Subtraction-based range checks also reject zero and wrapping regions. */
++bool venus_range_valid(struct venus_range region);
++bool venus_range_contains(struct venus_range region, uint64_t base, uint64_t size);
++bool venus_ranges_overlap(struct venus_range a, struct venus_range b);
++const char *venus_result_name(enum venus_result result);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gpu_fw.c
+@@ -0,0 +1,328 @@
++#include "venus_gpu_fw.h"
++
++/* Format evidence: MiCode adreno_a6xx_gmu.{c,h}, adreno.c get_ucode_version,
++ * peripheral-loader.c segment_is_loadable/pil_load_seg and mdt_loader.c metadata.
++ * New defensive parser implementation, not the vendor's unchecked casts/copies. */
++static void clear_bytes(void *out, size_t size)
++{ uint8_t *p = out; for (size_t i = 0; i < size; ++i) p[i] = 0; }
++static enum venus_result result(void *out, size_t size, struct venus_error *e,
++    enum venus_result code, uint64_t at, uint32_t index)
++{
++    if (code != VENUS_OK && out) clear_bytes(out, size);
++    if (e) { e->code = code; e->offset = at; e->index = index; }
++    return code;
++}
++static uint16_t le16(const uint8_t *p)
++{ return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8)); }
++static uint32_t le32(const uint8_t *p)
++{ return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
++static uint64_t le64(const uint8_t *p)
++{ return (uint64_t)le32(p) | ((uint64_t)le32(p + 4) << 32); }
++static bool slice(size_t total, uint64_t start, uint64_t length)
++{ return start <= total && length <= (uint64_t)total - start; }
++static bool same(const uint8_t *a, const uint8_t *b, size_t n)
++{ for (size_t i = 0; i < n; ++i) if (a[i] != b[i]) return false; return true; }
++const struct venus_range venus_a660_gmu_vma[4] = {
++    { 0, 0x4000 }, { 0x4000, 0x00ffc000 },
++    { 0x10004000, 0x4000 }, { 0x60000000, 0x20000000 }
++};
++static enum venus_result gmu_region(uint32_t address, uint32_t size, enum venus_gmu_region *id)
++{
++    if (!size) return VENUS_RANGE;
++    if ((uint64_t)address + size > UINT32_MAX) return VENUS_OVERFLOW;
++    for (size_t i = 0; i < 4; ++i) {
++        if (venus_range_contains(venus_a660_gmu_vma[i], address, size)) { *id = (enum venus_gmu_region)i; return VENUS_OK; }
++    }
++    return VENUS_RANGE;
++}
++#define FAIL(code, at, index) return result(out, sizeof(*out), error, code, at, index)
++
++enum venus_result venus_gmu_validate(struct venus_blob f, struct venus_gmu_plan *out,
++    struct venus_error *error)
++{
++    size_t at = 0;
++    bool data_begun = false, entry_present = false;
++    if (!out) return result(NULL, 0, error, VENUS_ARGUMENT, 0, 0);
++    clear_bytes(out, sizeof(*out));
++    if (!f.bytes || !f.size) { FAIL(VENUS_MISSING, 0, 0); }
++    if (f.size > VENUS_FW_MAX_BYTES) { FAIL(VENUS_LIMIT, 0, 0); }
++    while (at < f.size) {
++        struct venus_gmu_record r;
++        uint32_t idx = out->count;
++        enum venus_result rc;
++        clear_bytes(&r, sizeof(r));
++        if (idx >= VENUS_GMU_RECORDS) { FAIL(VENUS_LIMIT, at, idx); }
++        if (!slice(f.size, at, 16)) { FAIL(VENUS_TRUNCATED, at, idx); }
++        r.address = le32(f.bytes + at); r.size = le32(f.bytes + at + 4);
++        r.type = le32(f.bytes + at + 8); r.value = le32(f.bytes + at + 12);
++        /* Vendor load_fw ignores type/value for every nonzero payload.
++         * Only zero-size metadata records have a type interpretation. */
++        if (!r.size && r.type > 7) { FAIL(VENUS_UNKNOWN, at, idx); }
++        r.payload_offset = at + 16;
++        if (!slice(f.size, r.payload_offset, r.size)) { FAIL(VENUS_TRUNCATED, at, idx); }
++        if (!r.size) {
++            if (data_begun) { FAIL(VENUS_ORDER, at, idx); }
++            if (r.type == 1 || r.type == 7) {
++                rc = gmu_region(r.address, r.value, &r.region);
++                if (rc != VENUS_OK) { FAIL(rc, at, idx); }
++                if (r.address & 3) { FAIL(VENUS_ALIGNMENT, at, idx); }
++                if (r.region != VENUS_ITCM && r.region != VENUS_DTCM) {
++                    uint64_t rounded = ((uint64_t)r.value + 4095) & ~UINT64_C(4095);
++                    if (r.address & 4095) { FAIL(VENUS_ALIGNMENT, at, idx); }
++                    if (rounded > UINT32_MAX) { FAIL(VENUS_OVERFLOW, at, idx); }
++                    rc = gmu_region(r.address, (uint32_t)rounded, &r.region);
++                    if (rc != VENUS_OK) { FAIL(rc, at, idx); }
++                    r.allocation_bytes = (uint32_t)rounded;
++                    if (++out->backing_count > VENUS_GMU_PREALLOCS) { FAIL(VENUS_LIMIT, at, idx); }
++                    /* Host policy ceilings, not claimed hardware limits. */
++                    if (rounded > VENUS_GMU_MAX_PREALLOC_BYTES ||
++                        rounded > VENUS_GMU_MAX_BACKING_BYTES - out->backing_bytes) { FAIL(VENUS_LIMIT, at, idx); }
++                    out->backing_bytes += rounded;
++                }
++                for (uint32_t j = 0; j < idx; ++j) {
++                    const struct venus_gmu_record *p = &out->records[j];
++                    if ((p->type == 1 || p->type == 7) &&
++                        venus_ranges_overlap((struct venus_range){ p->address, p->allocation_bytes ? p->allocation_bytes : p->value },
++                            (struct venus_range){ r.address, r.allocation_bytes ? r.allocation_bytes : r.value })) {
++                        FAIL(VENUS_OVERLAP, at, idx);
++                    }
++                }
++            } else if (r.type >= 2 && r.type <= 6) {
++                uint32_t bit = UINT32_C(1) << (r.type - 2);
++                if (out->version_mask & bit) { FAIL(VENUS_DUPLICATE, at, idx); }
++                out->version_mask |= bit; out->versions[r.type - 2] = r.value;
++            } else { FAIL(VENUS_FORMAT, at, idx); }
++        } else {
++            /* Payload type/value are preserved as opaque raw fields. */
++            if ((r.address | r.size) & 3) { FAIL(VENUS_ALIGNMENT, at, idx); }
++            rc = gmu_region(r.address, r.size, &r.region);
++            if (rc != VENUS_OK) { FAIL(rc, at, idx); }
++            for (uint32_t j = 0; j < idx; ++j) {
++                const struct venus_gmu_record *p = &out->records[j];
++                if (p->size && venus_ranges_overlap((struct venus_range){ p->address, p->size },
++                    (struct venus_range){ r.address, r.size })) { FAIL(VENUS_OVERLAP, at, idx); }
++            }
++            data_begun = true; ++out->data_count;
++            entry_present |= r.region == VENUS_ITCM && r.address == 0;
++        }
++        out->records[out->count++] = r;
++        at = r.payload_offset + r.size; /* bounds checked before the addition */
++    }
++    if (!out->data_count || !entry_present) { FAIL(VENUS_INCOMPLETE, at, out->count); }
++    for (uint32_t i = 0; i < out->count; ++i) {
++        const struct venus_gmu_record *r = &out->records[i];
++        bool backed = false;
++        if (!r->size || r->region == VENUS_ITCM || r->region == VENUS_DTCM) continue;
++        /* Vendor reserves all CACHE only when no non-TCM preallocations exist. */
++        if (r->region == VENUS_CACHE && !out->backing_count) {
++            out->cache_fallback_required = true;
++            out->backing_bytes = venus_a660_gmu_vma[VENUS_CACHE].size;
++            continue;
++        }
++        for (uint32_t j = 0; j < out->count; ++j) {
++            const struct venus_gmu_record *p = &out->records[j];
++            if (p->allocation_bytes && venus_range_contains((struct venus_range){ p->address, p->allocation_bytes },
++                r->address, r->size)) backed = true;
++        }
++        if (!backed) { FAIL(VENUS_BACKING, r->payload_offset, i); }
++    }
++    out->structurally_valid = true;
++    return result(out, sizeof(*out), error, VENUS_OK, 0, 0);
++}
++
++enum venus_result venus_sqe_validate(struct venus_blob f, struct venus_sqe_plan *out,
++    struct venus_error *error)
++{
++    if (!out) return result(NULL, 0, error, VENUS_ARGUMENT, 0, 0);
++    clear_bytes(out, sizeof(*out));
++    if (!f.bytes || !f.size) { FAIL(VENUS_MISSING, 0, 0); }
++    if (f.size < 8) { FAIL(VENUS_TRUNCATED, f.size, 0); }
++    if (f.size > VENUS_SQE_MAX_BYTES) { FAIL(VENUS_LIMIT, 0, 0); }
++    if (f.size & 3) { FAIL(VENUS_ALIGNMENT, f.size, 0); }
++    out->discarded_header_word = le32(f.bytes);
++    out->raw_version = le32(f.bytes + 4); out->decoded_version = out->raw_version;
++    if ((out->raw_version & 15) == 10) {
++        if (f.size < 16) { FAIL(VENUS_TRUNCATED, f.size, 3); }
++        out->decoded_version = (out->raw_version & ~UINT32_C(0xfff)) | ((le32(f.bytes + 12) & 0xfff000) >> 12);
++    }
++    out->payload_offset = 4; out->payload_bytes = f.size - 4;
++    out->payload_words = out->payload_bytes / 4;
++    out->structurally_valid = true;
++    return result(out, sizeof(*out), error, VENUS_OK, 0, 0);
++}
++
++struct phdr { uint32_t type, flags; uint64_t offset, vaddr, paddr, filesz, memsz, align; };
++static struct phdr read_phdr(const uint8_t *p, uint8_t cls)
++{
++    struct phdr h;
++    h.type = le32(p);
++    if (cls == 1) {
++        h.offset = le32(p + 4); h.vaddr = le32(p + 8); h.paddr = le32(p + 12);
++        h.filesz = le32(p + 16); h.memsz = le32(p + 20); h.flags = le32(p + 24); h.align = le32(p + 28);
++    } else {
++        h.flags = le32(p + 4); h.offset = le64(p + 8); h.vaddr = le64(p + 16);
++        h.paddr = le64(p + 24); h.filesz = le64(p + 32); h.memsz = le64(p + 40); h.align = le64(p + 48);
++    }
++    return h;
++}
++enum venus_result venus_zap_validate(struct venus_blob f, enum venus_zap_layout layout,
++    const struct venus_zap_part *parts, size_t nparts, struct venus_zap_plan *out,
++    struct venus_error *error)
++{
++    uint8_t cls;
++    uint16_t phnum, phsize;
++    uint64_t header_size, phoff, entry, min_address = UINT64_MAX;
++    bool relocation_seen = false, fixed_seen = false, entry_found = false, file_payload = false;
++    struct phdr head, hash;
++    if (!out) return result(NULL, 0, error, VENUS_ARGUMENT, 0, 0);
++    clear_bytes(out, sizeof(*out));
++    if (!f.bytes || !f.size) { FAIL(VENUS_MISSING, 0, 0); }
++    if (nparts && !parts) { FAIL(VENUS_ARGUMENT, 0, 0); }
++    if (nparts > VENUS_ZAP_SEGMENTS || f.size > VENUS_FW_MAX_BYTES) { FAIL(VENUS_LIMIT, 0, 0); }
++    if (layout != VENUS_ZAP_SPLIT_MDT && layout != VENUS_ZAP_EMBEDDED_ELF) { FAIL(VENUS_ARGUMENT, 0, 0); }
++    if (layout == VENUS_ZAP_EMBEDDED_ELF && nparts) { FAIL(VENUS_ARGUMENT, 0, 0); }
++    if (f.size < 16) { FAIL(VENUS_TRUNCATED, f.size, 0); }
++    if (f.bytes[0] != 0x7f || f.bytes[1] != 'E' || f.bytes[2] != 'L' || f.bytes[3] != 'F' ||
++        (f.bytes[4] != 1 && f.bytes[4] != 2) || f.bytes[5] != 1 || f.bytes[6] != 1) {
++        FAIL(VENUS_FORMAT, 0, 0);
++    }
++    cls = f.bytes[4]; header_size = cls == 1 ? 52 : 64;
++    if (f.size < header_size) { FAIL(VENUS_TRUNCATED, f.size, 0); }
++    if (le16(f.bytes + 16) != 2 || le32(f.bytes + 20) != 1) { FAIL(VENUS_FORMAT, 16, 0); }
++    if (cls == 1) {
++        entry = le32(f.bytes + 24); phoff = le32(f.bytes + 28);
++        if (le16(f.bytes + 40) != header_size) { FAIL(VENUS_FORMAT, 40, 0); }
++        phsize = le16(f.bytes + 42); phnum = le16(f.bytes + 44);
++    } else {
++        entry = le64(f.bytes + 24); phoff = le64(f.bytes + 32);
++        if (le16(f.bytes + 52) != header_size) { FAIL(VENUS_FORMAT, 52, 0); }
++        phsize = le16(f.bytes + 54); phnum = le16(f.bytes + 56);
++    }
++    if (phoff != header_size || phsize != (cls == 1 ? 32 : 56)) { FAIL(VENUS_FORMAT, phoff, 0); }
++    if (phnum < 3 || phnum > VENUS_ZAP_SEGMENTS) { FAIL(VENUS_LIMIT, phoff, phnum); }
++    if (!slice(f.size, phoff, (uint64_t)phsize * phnum)) { FAIL(VENUS_TRUNCATED, phoff, phnum); }
++    head = read_phdr(f.bytes + (size_t)phoff, cls);
++    hash = read_phdr(f.bytes + (size_t)phoff + phsize, cls);
++    /* Qualcomm MDT metadata: non-load header and a separate non-load hash PHDR. */
++    if (head.type != 0 || head.offset != 0 || head.filesz < phoff + (uint64_t)phsize * phnum ||
++        hash.type != 0 || (hash.flags & 0x07000000u) != 0x02000000u || !hash.filesz) {
++        FAIL(VENUS_FORMAT, phoff, 0);
++    }
++    if (head.filesz > f.size) { FAIL(VENUS_TRUNCATED, 0, 0); }
++    out->header_bytes = head.filesz; out->hash_bytes = hash.filesz;
++    if (layout == VENUS_ZAP_SPLIT_MDT) {
++        if (hash.filesz > UINT64_MAX - head.filesz) { FAIL(VENUS_OVERFLOW, phoff, 1); }
++        if (head.filesz + hash.filesz != f.size) { FAIL(VENUS_TRUNCATED, head.filesz, 1); }
++        out->hash_offset = head.filesz;
++    } else {
++        if (!slice(f.size, hash.offset, hash.filesz)) { FAIL(VENUS_TRUNCATED, hash.offset, 1); }
++        if (hash.offset < head.filesz) { FAIL(VENUS_OVERLAP, hash.offset, 1); }
++        out->hash_offset = hash.offset;
++    }
++    for (size_t p = 0; p < nparts; ++p) {
++        if (parts[p].phdr_index >= phnum) { FAIL(VENUS_UNKNOWN, 0, parts[p].phdr_index); }
++        if (!parts[p].file.bytes || !parts[p].file.size) { FAIL(VENUS_MISSING, 0, parts[p].phdr_index); }
++        for (size_t q = 0; q < p; ++q)
++            if (parts[p].phdr_index == parts[q].phdr_index) { FAIL(VENUS_DUPLICATE, 0, parts[p].phdr_index); }
++        if (parts[p].phdr_index < 2) {
++            uint64_t start = parts[p].phdr_index ? out->hash_offset : 0;
++            uint64_t size = parts[p].phdr_index ? hash.filesz : head.filesz;
++            if (parts[p].file.size != size || !same(parts[p].file.bytes, f.bytes + (size_t)start, (size_t)size)) {
++                FAIL(VENUS_FORMAT, start, parts[p].phdr_index);
++            }
++        }
++    }
++    for (uint32_t i = 2; i < phnum; ++i) {
++        struct phdr h = read_phdr(f.bytes + (size_t)phoff + (size_t)i * phsize, cls);
++        struct venus_zap_segment *s = &out->segments[out->load_count];
++        if (h.type != 1 || (h.flags & 0x07000000u) || (h.flags & ~UINT32_C(0x08000007))) {
++            FAIL(VENUS_UNKNOWN, phoff + (uint64_t)i * phsize, i);
++        }
++        if (!h.memsz || h.filesz > h.memsz) { FAIL(VENUS_FORMAT, phoff, i); }
++        {
++            uint64_t maximum = cls == 1 ? UINT32_MAX : UINT64_MAX;
++            if (h.paddr > maximum - h.memsz || h.offset > maximum - h.filesz) {
++                FAIL(VENUS_OVERFLOW, phoff, i);
++            }
++        }
++        /* PIL treats p_align as an allocation-size hint, not mmap-style
++         * vaddr/file-offset congruence or a promise about reserved target PA.
++         * The actual A660 image declares 1 MiB for its 1976-byte payload. */
++        if ((h.paddr & 3) || (h.align > 1 && (h.align & (h.align - 1)))) {
++            FAIL(VENUS_ALIGNMENT, phoff, i);
++        }
++        s->phdr_index = i; s->flags = h.flags; s->original_address = h.paddr;
++        s->memory_bytes = h.memsz; s->file_bytes = h.filesz; s->elf_alignment = h.align;
++        file_payload |= h.filesz != 0;
++        s->external_part = layout == VENUS_ZAP_SPLIT_MDT;
++        s->source_offset = s->external_part ? 0 : h.offset;
++        if (h.filesz && s->external_part) {
++            const struct venus_blob *part = NULL;
++            for (size_t p = 0; p < nparts; ++p) if (parts[p].phdr_index == i) part = &parts[p].file;
++            if (!part) { FAIL(VENUS_MISSING, 0, i); }
++            if (part->size != h.filesz) { FAIL(VENUS_TRUNCATED, part->size, i); }
++        } else if (h.filesz) {
++            if (!slice(f.size, h.offset, h.filesz)) { FAIL(VENUS_TRUNCATED, h.offset, i); }
++            if (h.offset < head.filesz || venus_ranges_overlap((struct venus_range){ h.offset, h.filesz },
++                (struct venus_range){ out->hash_offset, out->hash_bytes })) { FAIL(VENUS_OVERLAP, h.offset, i); }
++        }
++        if (!h.filesz) {
++            for (size_t p = 0; p < nparts; ++p)
++                if (parts[p].phdr_index == i) { FAIL(VENUS_FORMAT, 0, i); }
++        }
++        for (uint32_t j = 0; j < out->load_count; ++j) {
++            const struct venus_zap_segment *p = &out->segments[j];
++            if (venus_ranges_overlap((struct venus_range){ p->original_address, p->memory_bytes },
++                (struct venus_range){ h.paddr, h.memsz })) { FAIL(VENUS_OVERLAP, phoff, i); }
++            if (!s->external_part && h.filesz && p->file_bytes &&
++                venus_ranges_overlap((struct venus_range){ p->source_offset, p->file_bytes },
++                    (struct venus_range){ h.offset, h.filesz })) { FAIL(VENUS_OVERLAP, h.offset, i); }
++        }
++        if (h.flags & 0x08000000u) relocation_seen = true; else fixed_seen = true;
++        if (h.paddr < min_address) min_address = h.paddr;
++        ++out->load_count;
++    }
++    if (!out->load_count || !file_payload) { FAIL(VENUS_INCOMPLETE, phoff, 0); }
++    if (relocation_seen && fixed_seen) { FAIL(VENUS_UNSUPPORTED, phoff, 0); }
++    out->original_min = min_address; out->relocatable = relocation_seen;
++    for (uint32_t i = 0; i < out->load_count; ++i) {
++        struct venus_zap_segment *s = &out->segments[i];
++        uint64_t target = s->original_address;
++        if (relocation_seen) {
++            uint64_t offset = target - min_address;
++            if (offset > UINT64_MAX - venus_a660_expected.zap_reserved.base) { FAIL(VENUS_OVERFLOW, 0, s->phdr_index); }
++            target = venus_a660_expected.zap_reserved.base + offset;
++        }
++        if (!venus_range_contains(venus_a660_expected.zap_reserved, target, s->memory_bytes)) {
++            FAIL(VENUS_RANGE, 0, s->phdr_index);
++        }
++        s->target_address = target;
++        if (entry >= s->original_address && entry - s->original_address < s->memory_bytes) {
++            out->entry_target = target + (entry - s->original_address); entry_found = true;
++        }
++    }
++    if (!entry_found) { FAIL(VENUS_RANGE, entry, 0); }
++    out->elf_class = cls; out->machine = le16(f.bytes + 18); out->phdr_count = phnum;
++    out->vendor_loader_elf32 = cls == 1; /* observed native loader is ELF32 only */
++    out->structurally_valid = true;
++    return result(out, sizeof(*out), error, VENUS_OK, 0, 0);
++}
++
++enum venus_result venus_bundle_validate(struct venus_blob gmu, struct venus_blob sqe,
++    struct venus_blob zap, enum venus_zap_layout layout, const struct venus_zap_part *parts,
++    size_t nparts, struct venus_bundle_plan *out, struct venus_error *error)
++{
++    enum venus_result rc;
++    if (!out) return result(NULL, 0, error, VENUS_ARGUMENT, 0, 0);
++    clear_bytes(out, sizeof(*out));
++    rc = venus_gmu_validate(gmu, &out->gmu, error);
++    if (rc != VENUS_OK) { clear_bytes(out, sizeof(*out)); return rc; }
++    rc = venus_sqe_validate(sqe, &out->sqe, error);
++    if (rc != VENUS_OK) { clear_bytes(out, sizeof(*out)); return rc; }
++    rc = venus_zap_validate(zap, layout, parts, nparts, &out->zap, error);
++    if (rc != VENUS_OK) { clear_bytes(out, sizeof(*out)); return rc; }
++    if (!out->zap.vendor_loader_elf32) { FAIL(VENUS_UNSUPPORTED, 4, 0); }
++    out->structurally_valid = true;
++    return result(out, sizeof(*out), error, VENUS_OK, 0, 0);
++}
++#undef FAIL
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gpu_fw.h
+@@ -0,0 +1,81 @@
++#ifndef VENUS_GPU_FW_H
++#define VENUS_GPU_FW_H
++#include "venus_gpu_descriptor.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Pure, bounded structural validators. Inputs must be immutable and not alias outputs.
++ * OK means format/policy accepted, NEVER authenticated, loaded or hardware ready.
++ * All output bytes are zero on failure. No allocation, OS/kernel API, or hardware access. */
++#define VENUS_GMU_RECORDS 128u
++#define VENUS_GMU_PREALLOCS 16u
++#define VENUS_GMU_MAX_PREALLOC_BYTES (16u * 1024u * 1024u)
++#define VENUS_GMU_MAX_BACKING_BYTES (32u * 1024u * 1024u)
++#define VENUS_ZAP_SEGMENTS 32u
++#define VENUS_FW_MAX_BYTES (4u * 1024u * 1024u)
++#define VENUS_SQE_MAX_BYTES (1024u * 1024u)
++struct venus_blob { const uint8_t *bytes; size_t size; };
++enum venus_gmu_region { VENUS_ITCM, VENUS_CACHE, VENUS_DTCM, VENUS_NONCACHED };
++enum venus_gmu_type {
++    VENUS_GMU_DATA = 0, VENUS_GMU_PREALLOC = 1, VENUS_GMU_CORE_VERSION = 2,
++    VENUS_GMU_CORE_DEV_VERSION = 3, VENUS_GMU_POWER_VERSION = 4,
++    VENUS_GMU_POWER_DEV_VERSION = 5, VENUS_GMU_HFI_VERSION = 6,
++    VENUS_GMU_PERSIST_PREALLOC = 7
++};
++extern const struct venus_range venus_a660_gmu_vma[4];
++struct venus_gmu_record {
++    uint32_t address, size, type, value; /* size>0 is DATA; type/value then opaque */
++    size_t payload_offset;
++    enum venus_gmu_region region;
++    uint32_t allocation_bytes; /* page-rounded prealloc request, never allocated here */
++};
++struct venus_gmu_plan {
++    bool structurally_valid, cache_fallback_required;
++    uint32_t count, data_count, backing_count, version_mask, versions[5];
++    uint64_t backing_bytes;
++    struct venus_gmu_record records[VENUS_GMU_RECORDS];
++};
++struct venus_sqe_plan {
++    bool structurally_valid;
++    uint32_t discarded_header_word, raw_version, decoded_version;
++    size_t payload_offset, payload_bytes, payload_words;
++};
++enum venus_zap_layout { VENUS_ZAP_SPLIT_MDT, VENUS_ZAP_EMBEDDED_ELF };
++struct venus_zap_part { uint32_t phdr_index; struct venus_blob file; };
++struct venus_zap_segment {
++    uint32_t phdr_index, flags;
++    uint64_t original_address, target_address, memory_bytes, file_bytes, source_offset;
++    uint64_t elf_alignment; /* PIL allocation hint; not verified target PA alignment */
++    bool external_part;
++};
++struct venus_zap_plan {
++    bool structurally_valid, relocatable, vendor_loader_elf32;
++    uint8_t elf_class;
++    uint16_t machine;
++    uint32_t phdr_count, load_count;
++    uint64_t entry_target, header_bytes, hash_offset, hash_bytes, original_min;
++    struct venus_zap_segment segments[VENUS_ZAP_SEGMENTS];
++};
++struct venus_bundle_plan {
++    bool structurally_valid; /* no readiness/authentication field by design */
++    struct venus_gmu_plan gmu;
++    struct venus_sqe_plan sqe;
++    struct venus_zap_plan zap;
++};
++enum venus_result venus_gmu_validate(struct venus_blob file, struct venus_gmu_plan *out,
++    struct venus_error *error);
++enum venus_result venus_sqe_validate(struct venus_blob file, struct venus_sqe_plan *out,
++    struct venus_error *error);
++enum venus_result venus_zap_validate(struct venus_blob file, enum venus_zap_layout layout,
++    const struct venus_zap_part *parts, size_t part_count, struct venus_zap_plan *out,
++    struct venus_error *error);
++/* Aggregate uses the native source's ELF32 profile. ELF64 is audit-only through
++ * venus_zap_validate until an actual Venus loader/firmware contract is established. */
++enum venus_result venus_bundle_validate(struct venus_blob gmu, struct venus_blob sqe,
++    struct venus_blob zap, enum venus_zap_layout layout, const struct venus_zap_part *parts,
++    size_t part_count, struct venus_bundle_plan *out, struct venus_error *error);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_hfi_v2.c
+@@ -0,0 +1,146 @@
++#include "venus_hfi_v2.h"
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
++#error HFI shared words require a reviewed little-endian access adapter
++#endif
++
++static void zero(void *pointer, size_t bytes)
++{ uint8_t *p = pointer; for (size_t i = 0; i < bytes; ++i) p[i] = 0; }
++static bool view(const struct vg2_hfi *h)
++{
++    return h && h->words && !((uintptr_t)h->words & 3u) && h->bytes >= VG2_HFI_PAGE_BYTES &&
++        h->bytes <= VG2_HFI_PAGE_BYTES && !(h->iova & 4095u) && h->iova >= 0x60000000u &&
++        h->iova <= 0x80000000u-VG2_HFI_PAGE_BYTES;
++}
++static bool callbacks(const struct vg2_hfi *h)
++{ return h->visibility.clean && h->visibility.invalidate && h->visibility.acquire && h->visibility.release; }
++static size_t qheader(uint32_t q) { return 6u+(size_t)q*12u; }
++static size_t qdata(uint32_t q) { return VG2_HFI_DATA_OFFSET/4u+(size_t)q*VG2_HFI_QUEUE_WORDS; }
++static uint32_t qtype(uint32_t q) { return q | ((q == 2u ? 40u : 10u) << 8); }
++static enum vg2_result check_header(const struct vg2_hfi *h, uint32_t q)
++{
++    const volatile uint32_t *p = h->words;
++    if (p[0] != 0 || p[1] != VG2_HFI_TABLE_BYTES/4u || p[2] != 6 || p[3] != 12 ||
++        p[4] != 3 || p[5] != 3) return VG2_FORMAT;
++    size_t b = qheader(q);
++    if (p[b] != 1 || p[b+1] != h->iova+VG2_HFI_DATA_OFFSET+q*VG2_HFI_QUEUE_BYTES ||
++        p[b+2] != qtype(q) || p[b+3] != VG2_HFI_QUEUE_WORDS || p[b+4] != 0) return VG2_FORMAT;
++    for (size_t i = 5; i < 10; ++i) if (p[b+i]) return VG2_FORMAT;
++    if (p[b+10] >= VG2_HFI_QUEUE_WORDS || p[b+11] >= VG2_HFI_QUEUE_WORDS) return VG2_RANGE;
++    if ((p[b+10] | p[b+11]) & 3u) return VG2_ALIGNMENT;
++    return VG2_OK;
++}
++enum vg2_result vg2_hfi_build(volatile uint32_t *p, size_t bytes, uint32_t iova)
++{
++    struct vg2_hfi h = { p, bytes, iova, { 0 } };
++    if (!view(&h)) return VG2_ARGUMENT;
++    for (size_t i = 0; i < bytes/4u; ++i) p[i] = 0;
++    p[1] = VG2_HFI_TABLE_BYTES/4u; p[2] = 6; p[3] = 12; p[4] = 3; p[5] = 3;
++    for (uint32_t q = 0; q < 3; ++q) {
++        size_t b = qheader(q);
++        p[b] = 1; p[b+1] = iova+VG2_HFI_DATA_OFFSET+q*VG2_HFI_QUEUE_BYTES;
++        p[b+2] = qtype(q); p[b+3] = VG2_HFI_QUEUE_WORDS;
++    }
++    return VG2_OK;
++}
++enum vg2_result vg2_hfi_validate(const struct vg2_hfi *h)
++{
++    if (!view(h)) return VG2_ARGUMENT;
++    for (uint32_t q = 0; q < 3; ++q) {
++        enum vg2_result r = check_header(h, q); if (r != VG2_OK) return r;
++    }
++    for (size_t i = 6u+3u*12u; i < VG2_HFI_TABLE_BYTES/4u; ++i)
++        if (h->words[i]) return VG2_FORMAT; /* inactive dispatch headers */
++    return VG2_OK;
++}
++static enum vg2_result snapshot(struct vg2_hfi *h, uint32_t q)
++{
++    if (!view(h) || !callbacks(h)) return VG2_ARGUMENT;
++    if (!h->visibility.invalidate(h->visibility.context, h->words, VG2_HFI_TABLE_BYTES) ||
++        !h->visibility.acquire(h->visibility.context)) return VG2_IO;
++    return check_header(h, q);
++}
++uint32_t vg2_hfi_header(uint32_t id, uint32_t words, uint32_t type, uint32_t sequence)
++{ return (id & 255u) | ((words & 255u) << 8) | ((type & 15u) << 16) | ((sequence & 4095u) << 20); }
++enum vg2_result vg2_hfi_enqueue(struct vg2_hfi *h, const uint32_t *packet, size_t n)
++{
++    if (!packet || n == 0 || n > VG2_HFI_MAX_WORDS || ((packet[0] >> 8) & 255u) != n ||
++        ((packet[0] >> 16) & 15u) != 0) return VG2_FORMAT;
++    enum vg2_result r = snapshot(h, 0); if (r != VG2_OK) return r;
++    size_t b = qheader(0), d = qdata(0);
++    uint32_t read = h->words[b+10], write = h->words[b+11];
++    /* Capture mutable peer indices once, then validate that exact snapshot. */
++    if (read >= VG2_HFI_QUEUE_WORDS || write >= VG2_HFI_QUEUE_WORDS) return VG2_RANGE;
++    if ((read | write) & 3u) return VG2_ALIGNMENT;
++    uint32_t padded = ((uint32_t)n+3u) & ~3u;
++    uint32_t free_words = write >= read ? VG2_HFI_QUEUE_WORDS-(write-read) : read-write;
++    if (free_words <= padded) return VG2_FULL; /* retain distinguishable empty slot */
++    for (uint32_t i = 0; i < padded; ++i)
++        h->words[d+(write+i)%VG2_HFI_QUEUE_WORDS] = i < n ? packet[i] : 0xfafafafau;
++    if (!h->visibility.clean(h->visibility.context, h->words+d, VG2_HFI_QUEUE_BYTES) ||
++        !h->visibility.release(h->visibility.context)) return VG2_IO;
++    h->words[b+11] = (write+padded)%VG2_HFI_QUEUE_WORDS;
++    if (!h->visibility.clean(h->visibility.context, h->words+b+11, 4) ||
++        !h->visibility.release(h->visibility.context)) return VG2_IO;
++    return VG2_OK; /* caller may ring doorbell only after this publication */
++}
++enum vg2_result vg2_hfi_dequeue(struct vg2_hfi *h, uint32_t q, uint32_t *packet, size_t cap, size_t *count)
++{
++    if (count) *count = 0;
++    if (packet && cap <= VG2_HFI_MAX_WORDS) zero(packet, cap*sizeof(*packet));
++    if (!packet || !count || !cap || cap > VG2_HFI_MAX_WORDS || q == 0 || q >= 3) return VG2_ARGUMENT;
++    enum vg2_result r = snapshot(h, q); if (r != VG2_OK) return r;
++    size_t b = qheader(q), d = qdata(q);
++    uint32_t read = h->words[b+10], write = h->words[b+11];
++    if (read >= VG2_HFI_QUEUE_WORDS || write >= VG2_HFI_QUEUE_WORDS) return VG2_RANGE;
++    if ((read | write) & 3u) return VG2_ALIGNMENT;
++    uint32_t available = (write+VG2_HFI_QUEUE_WORDS-read)%VG2_HFI_QUEUE_WORDS;
++    if (!available) return VG2_EMPTY;
++    if (!h->visibility.invalidate(h->visibility.context, h->words+d, VG2_HFI_QUEUE_BYTES) ||
++        !h->visibility.acquire(h->visibility.context)) return VG2_IO;
++    uint32_t header = h->words[d+read], n = (header >> 8) & 255u;
++    uint32_t padded = (n+3u) & ~3u;
++    if (!n) return VG2_FORMAT;
++    if (n > cap) return VG2_LIMIT;
++    if (padded > available) return VG2_TRUNCATED;
++    for (uint32_t i = 0; i < n; ++i) packet[i] = h->words[d+(read+i)%VG2_HFI_QUEUE_WORDS];
++    /* No index publication before all payload loads have completed. */
++    if (!h->visibility.release(h->visibility.context)) { zero(packet, cap*sizeof(*packet)); return VG2_IO; }
++    h->words[b+10] = (read+padded)%VG2_HFI_QUEUE_WORDS;
++    if (!h->visibility.clean(h->visibility.context, h->words+b+10, 4) ||
++        !h->visibility.release(h->visibility.context)) { zero(packet, cap*sizeof(*packet)); return VG2_IO; }
++    *count = n;
++    return VG2_OK;
++}
++enum vg2_result vg2_hfi_fwver_request(struct vg2_hfi_sequence *s, uint32_t version,
++    uint32_t packet[2], struct vg2_hfi_pending *p)
++{
++    if (packet) zero(packet, 2*sizeof(*packet));
++    if (!s || !packet || !p || !version) return VG2_ARGUMENT;
++    if (p->active) return VG2_STATE;
++    if (!s->next || s->next > 4095) return VG2_LIMIT;
++    packet[0] = vg2_hfi_header(VG2_HFI_FW_VER, 2, 0, s->next++); packet[1] = version;
++    p->request_header = packet[0]; p->supported_version = version; p->active = true;
++    return VG2_OK;
++}
++enum vg2_result vg2_hfi_fwver_ack(const uint32_t *packet, size_t n,
++    const struct vg2_hfi_pending *p, struct vg2_hfi_fw_ack *ack)
++{
++    if (ack) zero(ack, sizeof(*ack));
++    if (!packet || !p || !ack || !p->active) return VG2_ARGUMENT;
++    if (n != 4 || ((packet[0] >> 8) & 255u) != n || ((packet[0] >> 16) & 15u) != VG2_HFI_ACK_TYPE)
++        return VG2_FORMAT;
++    /* Vendor treats outer ACK id/sequence as opaque. Embedded complete request
++     * header must match, including id/size/type and the new host sequence. */
++    if (packet[1] != p->request_header) return VG2_STALE;
++    if (packet[2]) return VG2_REMOTE_ERROR;
++    if (!packet[3]) return VG2_FORMAT;
++    ack->remote_version = packet[3]; ack->remote_status = packet[2];
++    return VG2_OK;
++}
++const char *vg2_result_name(enum vg2_result r)
++{
++    static const char *const names[] = { "ok", "again", "disabled", "argument", "missing", "range",
++        "alignment", "overlap", "format", "limit", "policy", "io", "empty", "full", "truncated",
++        "stale", "remote-error", "timeout", "clock", "state", "hash" };
++    return (unsigned)r < sizeof(names)/sizeof(names[0]) ? names[r] : "unknown-result";
++}
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_hfi_v2.h
+@@ -0,0 +1,63 @@
++#ifndef VENUS_HFI_V2_H
++#define VENUS_HFI_V2_H
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* A660 vendor HFI v2 wire format. All sizes/indices below are explicit units.
++ * This library does not implement an interrupt, MMIO, clock or renderer driver. */
++#define VG2_HFI_PAGE_BYTES 16384u
++#define VG2_HFI_TABLE_BYTES 840u
++#define VG2_HFI_DATA_OFFSET 848u
++#define VG2_HFI_QUEUE_BYTES 4096u
++#define VG2_HFI_QUEUE_WORDS 1024u
++#define VG2_HFI_QUEUE_COUNT 3u
++#define VG2_HFI_MAX_WORDS 255u
++#define VG2_HFI_FW_VER 1u
++#define VG2_HFI_ACK_TYPE 1u
++enum vg2_result {
++    VG2_OK, VG2_AGAIN, VG2_DISABLED, VG2_ARGUMENT, VG2_MISSING, VG2_RANGE,
++    VG2_ALIGNMENT, VG2_OVERLAP, VG2_FORMAT, VG2_LIMIT, VG2_POLICY, VG2_IO,
++    VG2_EMPTY, VG2_FULL, VG2_TRUNCATED, VG2_STALE, VG2_REMOTE_ERROR,
++    VG2_TIMEOUT, VG2_CLOCK, VG2_STATE, VG2_HASH
++};
++/* Standalone wire APIs require private host RAM or a caller-held, irrevocable
++ * execution scope covering the entire call. They do not acquire ownership.
++ * release must order prior LOADS and STORES before publishing an index. */
++struct vg2_visibility {
++    void *context;
++    bool (*clean)(void *, const volatile void *, size_t);
++    bool (*invalidate)(void *, const volatile void *, size_t);
++    bool (*release)(void *);
++    bool (*acquire)(void *);
++};
++struct vg2_hfi {
++    volatile uint32_t *words; /* 4-byte aligned LE coherent/uncached shared RAM */
++    size_t bytes;
++    uint32_t iova;
++    struct vg2_visibility visibility;
++};
++struct vg2_hfi_sequence {
++    uint32_t next; /* 1..4095; never wrap/reuse within this fresh queue session */
++};
++struct vg2_hfi_pending { uint32_t request_header, supported_version; bool active; };
++struct vg2_hfi_fw_ack { uint32_t remote_version, remote_status; };
++
++enum vg2_result vg2_hfi_build(volatile uint32_t *words, size_t bytes, uint32_t iova);
++enum vg2_result vg2_hfi_validate(const struct vg2_hfi *hfi);
++enum vg2_result vg2_hfi_enqueue(struct vg2_hfi *hfi, const uint32_t *packet, size_t count);
++enum vg2_result vg2_hfi_dequeue(struct vg2_hfi *hfi, uint32_t queue,
++    uint32_t *packet, size_t capacity, size_t *count);
++enum vg2_result vg2_hfi_fwver_request(struct vg2_hfi_sequence *sequence,
++    uint32_t supported_version, uint32_t packet[2], struct vg2_hfi_pending *pending);
++enum vg2_result vg2_hfi_fwver_ack(const uint32_t *packet, size_t count,
++    const struct vg2_hfi_pending *pending, struct vg2_hfi_fw_ack *ack);
++uint32_t vg2_hfi_header(uint32_t id, uint32_t words, uint32_t type, uint32_t sequence);
++const char *vg2_result_name(enum vg2_result result);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_sha256.c
+@@ -0,0 +1,46 @@
++#include "venus_sha256.h"
++static uint32_t rotr(uint32_t x, unsigned n) { return (x >> n) | (x << (32u-n)); }
++static uint32_t big32(const uint8_t *p)
++{ return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
++static void compress(uint32_t state[8], const uint8_t block[64])
++{
++    static const uint32_t k[64] = {
++        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
++        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
++        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
++        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
++        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
++        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
++        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
++        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u };
++    uint32_t w[64];
++    for (size_t i = 0; i < 16; ++i) w[i] = big32(block+i*4);
++    for (size_t i = 16; i < 64; ++i) {
++        uint32_t a = w[i-15], b = w[i-2];
++        w[i] = w[i-16]+(rotr(a,7)^rotr(a,18)^(a >> 3))+w[i-7]+(rotr(b,17)^rotr(b,19)^(b >> 10));
++    }
++    uint32_t a=state[0],b=state[1],c=state[2],d=state[3],e=state[4],f=state[5],g=state[6],h=state[7];
++    for (size_t i = 0; i < 64; ++i) {
++        uint32_t t1=h+(rotr(e,6)^rotr(e,11)^rotr(e,25))+((e&f)^((~e)&g))+k[i]+w[i];
++        uint32_t t2=(rotr(a,2)^rotr(a,13)^rotr(a,22))+((a&b)^(a&c)^(b&c));
++        h=g;g=f;f=e;e=d+t1;d=c;c=b;b=a;a=t1+t2;
++    }
++    state[0]+=a;state[1]+=b;state[2]+=c;state[3]+=d;state[4]+=e;state[5]+=f;state[6]+=g;state[7]+=h;
++}
++bool vg2_sha256(const uint8_t *data, size_t n, uint8_t digest[32])
++{
++    if (!digest) return false;
++    for (size_t i=0;i<32;++i) digest[i]=0;
++    if ((!data && n) || n > 4u*1024u*1024u) return false;
++    uint32_t state[8]={0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
++    size_t at=0;
++    while (n-at >= 64) { compress(state,data+at);at+=64; }
++    uint8_t tail[128]={0}; size_t left=n-at;
++    for (size_t i=0;i<left;++i) tail[i]=data[at+i];
++    tail[left]=0x80; size_t blocks=left < 56 ? 64u : 128u;
++    uint64_t bits=(uint64_t)n*8u;
++    for (unsigned i=0;i<8;++i) tail[blocks-1u-i]=(uint8_t)(bits>>(8u*i));
++    compress(state,tail);if(blocks==128)compress(state,tail+64);
++    for(size_t i=0;i<8;++i)for(unsigned j=0;j<4;++j)digest[i*4u+j]=(uint8_t)(state[i]>>(24u-8u*j));
++    return true;
++}
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_sha256.h
+@@ -0,0 +1,14 @@
++#ifndef VENUS_SHA256_H
++#define VENUS_SHA256_H
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* Bounded, allocation-free SHA-256 for the approved firmware byte identity. */
++bool vg2_sha256(const uint8_t *data, size_t bytes, uint8_t digest[32]);
++#ifdef __cplusplus
++}
++#endif
++#endif
