@@ -1,0 +1,392 @@
+--- /dev/null
++++ b/bsd/dev/venus_gpu_resources.c
+@@ -0,0 +1,291 @@
++/*
++ * Venus GPU resource observation. No GPU/RSC/GIC/GPUCC/SMMU/clock/voltage write.
++ * Live DT 293dfa1058c1e5b11f707e5104aad2828e84944d15abae47172c2396b14ead90:
++ * /reserved-memory/reserved-memory@80860000, qcom,cmd-db, no-map, 0x20000 B.
++ * Wire: Venus MiCode 7db0abb6726f611eedbbe92bbf8a4291c0dcdb69 cmd-db.c.
++ * Consumers: actual Recovery Lineage 7ede20c8692e0e0fc044754429e33cfd1d75c40d
++ * adreno_a6xx_rpmh.c / adreno_a6xx_gmu.c. ARC values are RPMh levels, not mV.
++ */
++#include "venus_gpu_resources.h"
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(VENUS_GPU_RESOURCES_HOST_TEST) || defined(VENUS_GPU_RESOURCES_DECODER_ONLY)
++
++enum { VGR_ARC = 3, VGR_BCM = 5, VGR_ENTRY_BYTES = 24 };
++enum vgr_kind { VGR_ARC_TABLE, VGR_ARC_ADDRESS, VGR_BCM_TABLE, VGR_BCM_FIXED };
++struct vgr_query { char id[8]; unsigned slave; enum vgr_kind kind; };
++static const struct vgr_query vgr_queries[VGR_RESOURCE_COUNT] = {
++    { "gfx.lvl", VGR_ARC, VGR_ARC_TABLE },
++    { "cx.lvl", VGR_ARC, VGR_ARC_TABLE },
++    { "mx.lvl", VGR_ARC, VGR_ARC_TABLE },
++    { "xo.lvl", VGR_ARC, VGR_ARC_ADDRESS },
++    { "SH0", VGR_BCM, VGR_BCM_TABLE },
++    { "MC0", VGR_BCM, VGR_BCM_TABLE },
++    { "ACV", VGR_BCM, VGR_BCM_FIXED },
++    { "CN0", VGR_BCM, VGR_BCM_TABLE }
++};
++static void vgr_zero(void *p, size_t size)
++{ uint8_t *b = p; for (size_t i = 0; i < size; i++) { b[i] = 0; } }
++static uint16_t vgr_u16(const uint8_t *p)
++{ return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8)); }
++static uint32_t vgr_u32(const uint8_t *p)
++{ return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
++static bool vgr_equal(const uint8_t *a, const uint8_t *b, size_t n)
++{ for (size_t i = 0; i < n; i++) { if (a[i] != b[i]) { return false; } } return true; }
++static bool vgr_span(size_t size, uint32_t start, uint32_t length)
++{ return start <= size && length <= size - start; }
++static bool vgr_overlap(uint32_t a, uint32_t an, uint32_t b, uint32_t bn)
++{ return an && bn && (a <= b ? b - a < an : a - b < bn); }
++static enum vgr_result vgr_fail(struct vgr_report *out, struct vgr_error *e,
++    enum vgr_result result, uint32_t offset, int resource)
++{
++    if (out) { vgr_zero(out, sizeof(*out)); }
++    if (e) { *e = (struct vgr_error){ result, offset, resource }; }
++    return result;
++}
++const char *venus_gpu_resource_name(unsigned index)
++{ return index < VGR_RESOURCE_COUNT ? vgr_queries[index].id : NULL; }
++const char *venus_gpu_resources_result_name(enum vgr_result result)
++{
++    static const char *const names[] = { "ok", "argument", "range", "format", "unsupported-source", "limit", "conflicting-duplicate" };
++    return (unsigned)result < sizeof(names) / sizeof(names[0]) ? names[result] : "unknown";
++}
++static void vgr_decode_aux(struct vgr_resource *r, enum vgr_kind kind)
++{
++    if (r->state != VGR_OBSERVED || kind == VGR_ARC_ADDRESS) { return; }
++    if (kind == VGR_ARC_TABLE) {
++        if (!r->aux_bytes || (r->aux_bytes & 1u)) { r->state = VGR_BAD_AUX; return; }
++        bool positive = false, padding = false;
++        for (unsigned i = 0; i < r->aux_bytes / 2u; i++) {
++            uint16_t value = vgr_u16(r->aux + 2u * i);
++            if (padding) {
++                if (value) { r->state = VGR_BAD_AUX; return; }
++                continue;
++            }
++            if (!value && positive) { padding = true; continue; }
++            if (r->level_count && value < r->levels[r->level_count - 1u]) { r->state = VGR_BAD_AUX; return; }
++            r->levels[r->level_count++] = value;
++            positive |= value != 0;
++        }
++        if (!positive) { r->state = VGR_BAD_AUX; }
++    } else {
++        if (r->aux_bytes < 8u) { r->state = VGR_BAD_AUX; return; }
++        r->bcm_unit = vgr_u32(r->aux); r->bcm_width = vgr_u16(r->aux + 4);
++        r->bcm_vcd = r->aux[6]; r->bcm_reserved = r->aux[7];
++        /* A660 ACV uses a fixed 0x08 vote; native code never divides by its unit/width. */
++        if (kind != VGR_BCM_FIXED && (!r->bcm_unit || !r->bcm_width)) { r->state = VGR_BAD_AUX; }
++    }
++}
++enum vgr_result
++venus_gpu_resources_decode(const uint8_t *bytes, size_t size, struct vgr_report *out, struct vgr_error *error)
++{
++    if (error) { *error = (struct vgr_error){ VGR_OK, 0, -1 }; }
++    if (!out) { return vgr_fail(NULL, error, VGR_ARGUMENT, 0, -1); }
++    vgr_zero(out, sizeof(*out));
++    if (!bytes || size < VGR_HEADER_BYTES || size > VGR_DB_BYTES) { return vgr_fail(out, error, VGR_RANGE, 0, -1); }
++    if (vgr_u32(bytes) != 1u || vgr_u32(bytes + 4) != 0x0c0330dbu || vgr_u32(bytes + 140) != 0u) {
++        return vgr_fail(out, error, VGR_SOURCE, 0, -1);
++    }
++    uint32_t table_start[8] = { 0 }, table_bytes[8] = { 0 }, aux_start[8] = { 0 };
++    uint16_t slave[8] = { 0 }, count[8] = { 0 }, version[8] = { 0 };
++    uint32_t total = 0;
++    bool terminated = false;
++    for (unsigned s = 0; s < 8u; s++) {
++        uint32_t h = 8u + 16u * s;
++        slave[s] = vgr_u16(bytes + h); count[s] = vgr_u16(bytes + h + 6u);
++        if (!slave[s]) {
++            for (unsigned n = 0; n < 16u; n++) {
++                if (bytes[h + n]) { return vgr_fail(out, error, VGR_SOURCE, h, -1); }
++            }
++            terminated = true; continue;
++        }
++        /* Native lookup stops at the first empty slot. Do not accept hidden later resources. */
++        if (terminated || slave[s] < 3u || slave[s] > 5u) { return vgr_fail(out, error, VGR_SOURCE, h, -1); }
++        for (unsigned n = 10u; n < 16u; n++) {
++            if (bytes[h + n]) { return vgr_fail(out, error, VGR_SOURCE, h + n, -1); }
++        }
++        if (count[s] > VGR_MAX_ENTRIES - total) { return vgr_fail(out, error, VGR_LIMIT, h + 6u, -1); }
++        total += count[s];
++        table_start[s] = VGR_HEADER_BYTES + vgr_u16(bytes + h + 2u);
++        table_bytes[s] = (uint32_t)count[s] * VGR_ENTRY_BYTES;
++        aux_start[s] = VGR_HEADER_BYTES + vgr_u16(bytes + h + 4u);
++        version[s] = vgr_u16(bytes + h + 8u);
++        if ((table_start[s] & 3u) || !vgr_span(size, table_start[s], table_bytes[s]) || !vgr_span(size, aux_start[s], 0)) {
++            return vgr_fail(out, error, VGR_RANGE, h + 2u, -1);
++        }
++        for (unsigned p = 0; p < s; p++) {
++            if (vgr_overlap(table_start[p], table_bytes[p], table_start[s], table_bytes[s])) {
++                return vgr_fail(out, error, VGR_FORMAT, h + 2u, -1);
++            }
++        }
++        out->slave_headers++;
++    }
++    for (unsigned s = 0; s < 8u; s++) {
++        for (unsigned j = 0; j < count[s]; j++) {
++            uint32_t entry = table_start[s] + j * VGR_ENTRY_BYTES;
++            uint32_t length = vgr_u16(bytes + entry + 20u);
++            uint32_t data = aux_start[s] + vgr_u16(bytes + entry + 22u);
++            if (!vgr_span(size, data, length)) { return vgr_fail(out, error, VGR_RANGE, entry + 22u, -1); }
++            for (unsigned p = 0; p < 8u; p++) {
++                if (vgr_overlap(data, length, table_start[p], table_bytes[p])) {
++                    return vgr_fail(out, error, VGR_FORMAT, entry + 22u, -1);
++                }
++            }
++            out->entries_seen++;
++            for (unsigned q = 0; q < VGR_RESOURCE_COUNT; q++) {
++                if (!vgr_equal(bytes + entry, (const uint8_t *)vgr_queries[q].id, 8u)) { continue; }
++                if (slave[s] != vgr_queries[q].slave) { return vgr_fail(out, error, VGR_SOURCE, entry, (int)q); }
++                if (length > VGR_MAX_AUX_BYTES) { return vgr_fail(out, error, VGR_LIMIT, entry + 20u, (int)q); }
++                struct vgr_resource *r = &out->resources[q];
++                uint32_t address = vgr_u32(bytes + entry + 16u);
++                uint32_t priority0 = vgr_u32(bytes + entry + 8u), priority1 = vgr_u32(bytes + entry + 12u);
++                if (r->matches) {
++                    if (r->rpmh_address != address || r->aux_version != version[s] || r->aux_bytes != length ||
++                        r->priority[0] != priority0 || r->priority[1] != priority1 || !vgr_equal(r->aux, bytes + data, length)) {
++                        return vgr_fail(out, error, VGR_DUPLICATE, entry, (int)q);
++                    }
++                    r->matches++; continue;
++                }
++                r->rpmh_address = address; r->priority[0] = priority0; r->priority[1] = priority1;
++                r->matches = 1; r->slave_id = slave[s]; r->aux_version = version[s]; r->aux_bytes = (uint16_t)length;
++                r->first_header = (uint16_t)s; r->first_entry = (uint16_t)j;
++                for (unsigned n = 0; n < length; n++) { r->aux[n] = bytes[data + n]; }
++                r->state = address && !(address & 3u) && ((address >> 16) & 7u) == slave[s] ? VGR_OBSERVED : VGR_BAD_ADDRESS;
++            }
++        }
++    }
++    for (unsigned q = 0; q < VGR_RESOURCE_COUNT; q++) { vgr_decode_aux(&out->resources[q], vgr_queries[q].kind); }
++    out->version = vgr_u32(bytes); out->magic = vgr_u32(bytes + 4);
++    out->checksum_unused = vgr_u32(bytes + 136); out->reserved = vgr_u32(bytes + 140);
++    return VGR_OK;
++}
++
++#if !defined(VENUS_GPU_RESOURCES_DECODER_ONLY)
++#ifdef VENUS_GPU_RESOURCES_HOST_TEST
++#include "venus_gpu_resources_test_shim.h"
++#else
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++/* Exact XNU prototype; the BSD header view hides this MACH-private declaration. */
++extern vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
++#endif
++
++/* Fixed two-pass RAM snapshot: at most65536 aligned u32 reads /262144 bytes.
++ * No allocator, worker, repeat timer, alternate PA, lookup fallback or write API.
++ * Mapping and snapshot remain allocated for this one explicit boot observation. */
++static uint8_t vgr_snapshot[VGR_DB_BYTES];
++static struct vgr_report vgr_observation;
++static unsigned vgr_attempted;
++static bool vgr_clock_ok(uint64_t start, uint64_t *previous)
++{
++    uint64_t now = mach_absolute_time(), ns = 0;
++    if (now < *previous) { return false; }
++    *previous = now;
++    absolutetime_to_nanoseconds(now - start, &ns);
++    return ns <= 500000000u;
++}
++static uint32_t vgr_load(vm_offset_t base, uint32_t offset)
++{
++#ifdef VENUS_GPU_RESOURCES_HOST_TEST
++    return vgr_test_load(base, offset);
++#else
++    uint32_t word = *(const volatile uint32_t *)(base + offset);
++    __asm__ volatile("dmb oshld" ::: "memory");
++    return word;
++#endif
++}
++static void vgr_log_aux(unsigned q, const struct vgr_resource *r)
++{
++    for (unsigned first = 0; first < r->aux_bytes; first += 16u) {
++        char line[160];
++        int used = snprintf(line, sizeof(line), "VENUS GPUOBS: resource=%s aux_raw[%u]=", venus_gpu_resource_name(q), first);
++        if (used <= 0 || (size_t)used >= sizeof(line)) { return; }
++        for (unsigned n = first; n < r->aux_bytes && n < first + 16u; n++) {
++            int add = snprintf(line + used, sizeof(line) - (size_t)used, "%02x", (unsigned)r->aux[n]);
++            if (add < 0 || (size_t)add >= sizeof(line) - (size_t)used) { return; }
++            used += add;
++        }
++        printf("%s\n", line);
++    }
++}
++static void vgr_log_resource(unsigned q)
++{
++    const struct vgr_resource *r = &vgr_observation.resources[q];
++    const char *name = venus_gpu_resource_name(q);
++    if (r->state == VGR_MISSING) { printf("VENUS GPUOBS: resource=%s state=missing; no substitute\n", name); return; }
++    if (r->state != VGR_OBSERVED) {
++        printf("VENUS GPUOBS: resource=%s state=%s observed_addr=%#x aux_len=%u; no usable levels/votes\n",
++            name, r->state == VGR_BAD_ADDRESS ? "bad-address" : "bad-aux", r->rpmh_address, r->aux_bytes);
++        vgr_log_aux(q, r); return;
++    }
++    printf("VENUS GPUOBS: resource=%s state=observed rpmh_addr=%#x slave=%u aux_version=%#x aux_len=%u matches=%u first=%u/%u priority=%#x:%#x\n",
++        name, r->rpmh_address, r->slave_id, r->aux_version, r->aux_bytes, r->matches,
++        r->first_header, r->first_entry, r->priority[0], r->priority[1]);
++    vgr_log_aux(q, r);
++    if (vgr_queries[q].kind == VGR_ARC_TABLE) {
++        for (unsigned first = 0; first < r->level_count; first += 16u) {
++            char line[192];
++            int used = snprintf(line, sizeof(line), "VENUS GPUOBS: resource=%s arc_levels[%u]=", name, first);
++            if (used <= 0 || (size_t)used >= sizeof(line)) { return; }
++            for (unsigned n = first; n < r->level_count && n < first + 16u && used > 0 && (size_t)used < sizeof(line); n++) {
++                int add = snprintf(line + used, sizeof(line) - (size_t)used, "%s%u", n == first ? "" : ",", r->levels[n]);
++                if (add < 0 || (size_t)add >= sizeof(line) - (size_t)used) { break; }
++                used += add;
++            }
++            printf("%s (RPMh units, not mV)\n", line);
++        }
++    } else if (vgr_queries[q].kind == VGR_BCM_TABLE || vgr_queries[q].kind == VGR_BCM_FIXED) {
++        printf("VENUS GPUOBS: resource=%s bcm_unit=%u width=%u vcd=%u reserved=%u fixed_acv=%u extra_aux=%u\n",
++            name, r->bcm_unit, r->bcm_width, r->bcm_vcd, r->bcm_reserved,
++            (unsigned)(vgr_queries[q].kind == VGR_BCM_FIXED), r->aux_bytes - 8u);
++    }
++}
++void venus_gpu_resources_init(void)
++{
++    unsigned venus = 0, enabled = 0;
++    PE_parse_boot_argn("venus", &venus, sizeof(venus));
++    PE_parse_boot_argn("venusgpuobs", &enabled, sizeof(enabled));
++    if (venus != 1u || enabled != 1u) { return; }
++    if (__atomic_exchange_n(&vgr_attempted, 1u, __ATOMIC_ACQ_REL)) { return; }
++    printf("VENUS GPUOBS: read-only cmd-db RAM PA=%#llx bytes=%#x prot=READ; no RSC/GPU/clock/SMMU writes\n",
++        (unsigned long long)VGR_DB_PA, VGR_DB_BYTES);
++    uint64_t start = mach_absolute_time(), previous = start;
++    vm_offset_t mapping = ml_io_map_with_prot((vm_offset_t)VGR_DB_PA, VGR_DB_BYTES, VM_PROT_READ);
++    if (!mapping) { printf("VENUS GPUOBS: stop reason=map-failed reads=0\n"); return; }
++    uint32_t reads = 0;
++    for (unsigned pass = 0; pass < 2u; pass++) {
++        for (uint32_t off = 0; off < VGR_DB_BYTES; off += 4u) {
++            if (!(off & 511u) && !vgr_clock_ok(start, &previous)) {
++                printf("VENUS GPUOBS: stop reason=clock-or-budget reads=%u\n", reads); return;
++            }
++            if (reads >= VGR_MAX_MMIO_READS) { printf("VENUS GPUOBS: stop reason=read-limit reads=%u\n", reads); return; }
++            uint32_t word = vgr_load(mapping, off); reads++;
++            if (!pass) {
++                for (unsigned n = 0; n < 4u; n++) { vgr_snapshot[off + n] = (uint8_t)(word >> (8u * n)); }
++            } else if (word != vgr_u32(vgr_snapshot + off)) {
++                printf("VENUS GPUOBS: stop reason=unstable-snapshot offset=%#x reads=%u\n", off, reads); return;
++            }
++        }
++    }
++    printf("VENUS GPUOBS: snapshot two-pass-identical reads=%u version=%#x magic=%#x checksum_unused=%#x flags=%#x; checksum not verified\n",
++        reads, vgr_u32(vgr_snapshot), vgr_u32(vgr_snapshot + 4), vgr_u32(vgr_snapshot + 136), vgr_u32(vgr_snapshot + 140));
++    struct vgr_error error;
++    enum vgr_result result = venus_gpu_resources_decode(vgr_snapshot, sizeof(vgr_snapshot), &vgr_observation, &error);
++    if (result != VGR_OK) {
++        const char *name = error.resource >= 0 ? venus_gpu_resource_name((unsigned)error.resource) : "-";
++        printf("VENUS GPUOBS: stop reason=%s offset=%#x resource=%s; no usable resource report\n",
++            venus_gpu_resources_result_name(result), error.offset, name); return;
++    }
++    unsigned observed = 0, missing = 0, invalid = 0;
++    for (unsigned q = 0; q < VGR_RESOURCE_COUNT; q++) {
++        enum vgr_resource_state state = vgr_observation.resources[q].state;
++        observed += state == VGR_OBSERVED; missing += state == VGR_MISSING;
++        invalid += state == VGR_BAD_ADDRESS || state == VGR_BAD_AUX;
++        vgr_log_resource(q);
++    }
++    printf("VENUS GPUOBS: done reads=%u headers=%u entries=%u observed=%u missing=%u invalid=%u; observation only, GPU disabled\n",
++        reads, vgr_observation.slave_headers, vgr_observation.entries_seen, observed, missing, invalid);
++}
++#endif /* !DECODER_ONLY */
++#endif /* SWEET or host/decoder validation */
+--- /dev/null
++++ b/bsd/dev/venus_gpu_resources.h
+@@ -0,0 +1,55 @@
++#ifndef VENUS_GPU_RESOURCES_H
++#define VENUS_GPU_RESOURCES_H
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Observation only: fixed live-Venus cmd-db RAM, never RPMh command/MMIO writes. */
++#define VGR_DB_PA UINT64_C(0x80860000)
++#define VGR_DB_BYTES 0x20000u
++#define VGR_HEADER_BYTES 144u
++#define VGR_RESOURCE_COUNT 8u
++#define VGR_MAX_ENTRIES 4096u
++#define VGR_MAX_AUX_BYTES 256u
++#define VGR_MAX_ARC_LEVELS (VGR_MAX_AUX_BYTES / 2u)
++#define VGR_MAX_MMIO_READS (2u * VGR_DB_BYTES / 4u)
++
++enum vgr_result { VGR_OK, VGR_ARGUMENT, VGR_RANGE, VGR_FORMAT, VGR_SOURCE,
++    VGR_LIMIT, VGR_DUPLICATE };
++enum vgr_resource_state { VGR_MISSING, VGR_OBSERVED, VGR_BAD_ADDRESS, VGR_BAD_AUX };
++struct vgr_resource {
++    enum vgr_resource_state state;
++    uint32_t rpmh_address, priority[2], matches;
++    uint16_t slave_id, aux_version, aux_bytes, first_header, first_entry;
++    uint8_t aux[VGR_MAX_AUX_BYTES];
++    uint16_t levels[VGR_MAX_ARC_LEVELS];
++    uint16_t level_count, bcm_width;
++    uint32_t bcm_unit;
++    uint8_t bcm_vcd, bcm_reserved;
++};
++struct vgr_report {
++    uint32_t version, magic, checksum_unused, reserved;
++    uint32_t slave_headers, entries_seen;
++    struct vgr_resource resources[VGR_RESOURCE_COUNT];
++};
++struct vgr_error { enum vgr_result code; uint32_t offset; int resource; };
++
++/* Pure parser. Input must be immutable, valid for size, and not alias outputs.
++ * Header checksum has no specified algorithm in native cmd-db.c ("Unused");
++ * it is forwarded as raw metadata, NEVER marked verified or authenticated.
++ * OK means structural parse completed, not that every required resource exists.
++ * Each resource has explicit missing/bad-aux/observed state. No default address.
++ * Source-format/limit/conflicting-duplicate failures clear the whole report. */
++enum vgr_result venus_gpu_resources_decode(const uint8_t *bytes, size_t size,
++    struct vgr_report *report, struct vgr_error *error);
++const char *venus_gpu_resource_name(unsigned index);
++const char *venus_gpu_resources_result_name(enum vgr_result result);
++void venus_gpu_resources_init(void); /* exact venus=1 venusgpuobs=1 only; one attempt */
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -52,10 +52,11 @@
+ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+ extern void venus_touch_init(void);
+ extern void venus_keys_init(void);
++extern void venus_gpu_resources_init(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_cpufreq_init(void);
+ extern void sweet_gpu_init(void);
+ extern void sweet_wifi_init(void);
+ 
+@@ -738,10 +739,11 @@
+ 		printf("SWEET VENUS: Apollo-specific drivers disabled (venus=1)\n");
+ 		/* Independent, opt-in ST producer; never calls Apollo touch. */
+ 		venus_touch_init();
+ 		/* Default-off, SoC-register-only keys diagnosis; no legacy keys. */
+ 		venus_keys_init();
++		venus_gpu_resources_init();
+ 	} else {
+ 		/* CPU clock first: firmware leaves the cores slow (Apollo). */
+ 		sweet_cpufreq_init();
+ 		/* Adreno 650 probe; does nothing without boot-arg sweetgpu=N. */
+ 		sweet_gpu_init();
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -108,10 +108,11 @@
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/venus_touch.c			standard
+ bsd/dev/venus_keys.c			standard
++bsd/dev/venus_gpu_resources.c		standard
+ bsd/dev/venus_fts_events.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/sweet_cpufreq.c		standard
