@@ -1,0 +1,63 @@
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1847,6 +1847,19 @@
+ 	__builtin_unreachable();
+ }
+ 
++#if defined(SWEET)
++/* Read-only bring-up evidence. Each CPU writes only its own counter from
++ * masked IRQ context; readers use atomic relaxed snapshots. No IRQ logging. */
++static uint64_t sweet_timer_irqs[MAX_CPUS];
++uint64_t sweet_cpu_timer_count(unsigned int cpu);
++
++uint64_t
++sweet_cpu_timer_count(unsigned int cpu)
++{
++	return cpu < MAX_CPUS ? __atomic_load_n(&sweet_timer_irqs[cpu], __ATOMIC_RELAXED) : 0;
++}
++#endif
++
+ void
+ sleh_irq(arm_saved_state_t *state)
+ {
+@@ -1868,6 +1881,13 @@
+ 		return; /* spurious */
+ 	}
+ 	if (intid == sweet_vtimer_intid) {
++		unsigned int cpu = (unsigned int)cpu_number();
++		if (cpu < MAX_CPUS) {
++			uint64_t count = __atomic_load_n(&sweet_timer_irqs[cpu], __ATOMIC_RELAXED);
++			if (count != ~(uint64_t)0) {
++				__atomic_store_n(&sweet_timer_irqs[cpu], count + 1, __ATOMIC_RELAXED);
++			}
++		}
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
+ 		cdp->cpu_decrementer = -1; /* Large */
+ 		INTERRUPT_MASKED_DEBUG_START(rtclock_intr, DBG_INTR_TYPE_TIMER);
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -20,6 +20,7 @@
+ 
+ extern "C" void sweet_secondary_entry(void);
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
++extern "C" uint64_t sweet_cpu_timer_count(unsigned int cpu);
+ 
+ class SweetCPU;
+ static SweetCPU *sweet_cpus[MAX_CPUS];
+@@ -175,6 +176,16 @@
+ 	ml_set_max_cpus(topology->max_cpu_id + 1);
+ 	IOLog("SWEET CPU: %u/%u CPUs initialized, SGI1 verified\n",
+ 	    topology->num_cpus, topology->num_cpus);
++	/* Observe actual per-CPU virtual-timer IRQs outside interrupt context.
++	 * Three bounded snapshots support SMP bring-up without periodic noise. */
++	static const unsigned int observation_delays_ms[] = {1000, 4000, 25000};
++	for (unsigned int pass = 0; pass < 3; pass++) {
++		IOSleep(observation_delays_ms[pass]);
++		for (unsigned int i = 0; i < topology->num_cpus; i++) {
++			IOLog("SWEET CPU: timer observation %u cpu=%u mpidr=0x%x irq-count=%llu\n",
++			    pass, i, topology->cpus[i].phys_id, sweet_cpu_timer_count(i));
++		}
++	}
+ 	thread_terminate(current_thread());
+ }
+ 

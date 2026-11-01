@@ -1,0 +1,50 @@
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -10,9 +10,9 @@
+  * answer is kIOReturnNotFound; answering with a handle is the path a
+  * userspace reboot takes, so no bag file is needed.
+  *
+- * Every call is logged (selector, caller, argument shapes, result; key wraps only at first) so the
+- * next selectors the system needs show up on the console; unknown ones fail
+- * with kIOReturnUnsupported.
++ * Calls are logged by default (key wraps only at first). sweetakslog=0
++ * suppresses successful-call diagnostics before formatting, while failures
++ * remain visible. This flag does not alter selector results or key data.
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -24,6 +24,9 @@
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <libkern/c++/OSString.h>
+ #include <sys/proc.h>
++#include <pexpert/pexpert.h>
++
++static bool sweet_aks_log_success = true;
+ 
+ /* libaks selectors (AppleKeyStore.framework, iOS 16.7). */
+ enum {
+@@ -74,9 +77,13 @@
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
++	int log_success = 1;
++	(void)PE_parse_boot_argn("sweetakslog", &log_success, sizeof(log_success));
++	sweet_aks_log_success = log_success != 0;
+ 	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
+ 	registerService();
+-	IOLog("SWEET AKS: AppleKeyStore registered (no passcode, unlocked)\n");
++	IOLog("SWEET AKS: AppleKeyStore registered (no passcode, unlocked) success-log=%u\n",
++	    sweet_aks_log_success ? 1u : 0u);
+ 	return true;
+ }
+ 
+@@ -300,6 +307,9 @@
+ 		break;
+ 	}
+ 
++	if (ret == kIOReturnSuccess && !sweet_aks_log_success) {
++		return ret;
++	}
+ 	/* securityd wraps and unwraps for every keychain item: the first ones and the failures only */
+ 	static uint32_t wraps_said;
+ 	if ((selector == kAKSWrapKey || selector == kAKSUnwrapKey) && ret == kIOReturnSuccess &&

@@ -1,0 +1,406 @@
+--- a/bsd/dev/venus_touch.c
++++ b/bsd/dev/venus_touch.c
+@@ -18,7 +18,7 @@
+  * venustouchstage=2: vote only WRAP1 AHB/SE11, select XO <=7 MHz,
+  *   mux the four proven SPI pins, configure FIFO and read ID/sysinfo.
+  * venustouchstage=3: same transport, optional GPIO22 reset explicitly
+- *   selected by venustouchreset=1, resident-FW scan and bounded events.
++ *   selected by venustouchreset=1, resident-FW scan and HID events.
+  * venustouchavdd=1: stage3/reset only; hold reset22 low, enable GPIO132,
+  *   settle15ms, read back the pad, then release reset. This is GPIO-only;
+  *   by default it does not reproduce Linux's preceding L2C enable.
+@@ -30,9 +30,11 @@
+  * venustouchdelay=20..120 seconds (default20, lets persistent log start),
+  * venustouchdiv=3..64 (XO/div; default4 = 4.8 MHz),
+  * venustouchpoll=4..100 ms (default8),
+- * venustouchseconds=30..3600 (default600, bring-up session limit).
+- * Every hardware wait has both a deadline and an iteration limit. The
+- * event worker also stops after its configured session, releasing slots.
++ * venustouchseconds=30..3600 (default600, bring-up session limit), or
++ *   explicit 0 in stage3 for a permanent session with the same consumer.
++ * Every hardware wait has both a deadline and an iteration limit. All
++ * modes release slots and stop on consumer loss or a transport fault;
++ * no automatic hardware reinitialization or HID reconnect is attempted.
+  */
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(VENUS_TOUCH_HOST_TEST)
+@@ -181,13 +183,34 @@
+ #define VT_CONTACT_LOG_MAX   32u
+ #define VT_RAW_LOG_MAX       8u
+ 
++enum vt_stop_reason {
++	VT_STOP_NONE,
++	VT_STOP_PROBE_ONLY,
++	VT_STOP_SETUP,
++	VT_STOP_IDENTITY,
++	VT_STOP_HID_TIMEOUT,
++	VT_STOP_HID_CLOSED,
++	VT_STOP_DELIVERY_LOST,
++	VT_STOP_TRANSPORT,
++	VT_STOP_TRANSFER_LIMIT,
++	VT_STOP_SESSION_DEADLINE,
++	VT_STOP_SESSION_ITERATIONS,
++	VT_STOP_FIFO_DRAIN,
++	VT_STOP_CONTROLLER_RESET,
++	VT_STOP_CONTROLLER_ERROR,
++	VT_STOP_MALFORMED
++};
++
+ static struct {
+ 	vm_offset_t gcc, tlmm, se, wrap;
+ 	bool started, spi_ready, fragment_held, faulted, reset_held, ready_timeout;
++	bool delivery_lost;
++	enum vt_stop_reason stop_reason;
+ 	unsigned stage, start_delay, div, poll_ms, seconds, reset, avdd, vdd;
+ 	unsigned tx_depth, rx_depth, clk_sel;
+-	unsigned transfers, batches, records, callback_down, callback_move;
+-	unsigned callback_up, callback_dropped, contact_logs, raw_logs;
++	uint64_t transfers, batches, records, callback_down, callback_move;
++	uint64_t callback_up, callback_dropped;
++	unsigned contact_logs, raw_logs;
+ 	uint16_t emitted_mask;
+ 	uint8_t id[2], sysinfo[VT_SYSINFO_SIZE];
+ 	bool id_valid, sysinfo_valid, reference_fw;
+@@ -195,6 +218,61 @@
+ } vt;
+ 
+ static int vt_sleep_chan;
++
++static bool
++vt_permanent(void)
++{
++	return vt.stage == 3u && vt.seconds == 0u;
++}
++
++static void
++vt_count_add(uint64_t *counter, uint64_t amount)
++{
++	*counter = amount > UINT64_MAX - *counter ? UINT64_MAX : *counter + amount;
++}
++
++static void
++vt_stop(enum vt_stop_reason reason)
++{
++	/* Keep the first cause; cleanup may also observe a missing consumer. */
++	if (vt.stop_reason == VT_STOP_NONE) {
++		vt.stop_reason = reason;
++	}
++}
++
++static const char *
++vt_stop_name(void)
++{
++	switch (vt.stop_reason) {
++	case VT_STOP_NONE: return "none";
++	case VT_STOP_PROBE_ONLY: return "probe-only";
++	case VT_STOP_SETUP: return "setup";
++	case VT_STOP_IDENTITY: return "identity";
++	case VT_STOP_HID_TIMEOUT: return "hid-timeout";
++	case VT_STOP_HID_CLOSED: return "hid-closed";
++	case VT_STOP_DELIVERY_LOST: return "delivery-lost";
++	case VT_STOP_TRANSPORT: return "transport";
++	case VT_STOP_TRANSFER_LIMIT: return "transfer-limit";
++	case VT_STOP_SESSION_DEADLINE: return "session-deadline";
++	case VT_STOP_SESSION_ITERATIONS: return "session-iterations";
++	case VT_STOP_FIFO_DRAIN: return "fifo-drain";
++	case VT_STOP_CONTROLLER_RESET: return "controller-reset";
++	case VT_STOP_CONTROLLER_ERROR: return "controller-error";
++	case VT_STOP_MALFORMED: return "malformed";
++	default: return "unknown";
++	}
++}
++
++static bool
++vt_transfer_budget(unsigned needed)
++{
++	if (!vt_permanent() && (vt.transfers >= VT_MAX_TRANSFERS ||
++	    needed > VT_MAX_TRANSFERS - vt.transfers)) {
++		vt_stop(VT_STOP_TRANSFER_LIMIT);
++		return false;
++	}
++	return true;
++}
+ 
+ static uint32_t
+ vt_rd(vm_offset_t base, uint32_t off)
+@@ -559,6 +637,7 @@
+ 	}
+ 	vt.fragment_held = false;
+ 	vt.faulted = true;
++	vt_stop(VT_STOP_TRANSPORT);
+ 	printf("VENUS TOUCH: abort own SPI command stopped=%u status=%#x\n",
+ 	    stopped, vt_rd(vt.se, VT_STATUS));
+ }
+@@ -578,14 +657,18 @@
+ 	uint64_t deadline;
+ 	bool done = false;
+ 	if (!vt.spi_ready || vt.faulted || size == 0 || size > VT_MAX_REPLY ||
+-	    vt.transfers >= VT_MAX_TRANSFERS ||
+ 	    (opcode != VT_TX_ONLY && opcode != VT_RX_ONLY) ||
+ 	    (opcode == VT_TX_ONLY && !tx) || (opcode == VT_RX_ONLY && !rx)) {
++		vt_stop(VT_STOP_TRANSPORT);
++		return false;
++	}
++	if (!vt_transfer_budget(1u)) {
+ 		return false;
+ 	}
+ 	if (vt_rd(vt.se, VT_STATUS) & VT_ACTIVE) {
+ 		printf("VENUS TOUCH: SPI entry busy, no command issued\n");
+ 		vt.faulted = true;
++		vt_stop(VT_STOP_TRANSPORT);
+ 		return false;
+ 	}
+ 	old_tx = VT_TX_WORDS(vt_rd(vt.se, VT_TX_STATUS));
+@@ -593,13 +676,14 @@
+ 	if (old_tx || old_rx) {
+ 		printf("VENUS TOUCH: SPI entry FIFO nonempty tx=%u rx=%u\n", old_tx, old_rx);
+ 		vt.faulted = true;
++		vt_stop(VT_STOP_TRANSPORT);
+ 		return false;
+ 	}
+ 	vt_wr(vt.se, VT_M_IRQ_CLEAR, 0xffffffffu);
+ 	vt_wr(vt.se, VT_SPI_TX_LEN, opcode == VT_TX_ONLY ? size : 0u);
+ 	vt_wr(vt.se, VT_SPI_RX_LEN, opcode == VT_RX_ONLY ? size : 0u);
+ 	clock_interval_to_deadline(VT_XFER_MS, NSEC_PER_MSEC, &deadline);
+-	vt.transfers++;
++	vt_count_add(&vt.transfers, 1u);
+ 	vt_wr(vt.se, VT_M_CMD, (opcode << VT_OPCODE_SHIFT) | (keep_cs ? VT_FRAGMENT : 0u));
+ 	for (unsigned polls = 0; polls < VT_XFER_POLLS; ++polls) {
+ 		bool all_data;
+@@ -692,6 +776,10 @@
+ 	    command_size == 0 || command_size > 5u) {
+ 		return false;
+ 	}
++	/* Reserve both phases before asserting CS in diagnostic mode. */
++	if (!vt_transfer_budget(2u)) {
++		return false;
++	}
+ 	if (!vt_transfer(VT_TX_ONLY, command, NULL, command_size, true) ||
+ 	    !vt_transfer(VT_RX_ONLY, NULL, reply, size + 1u, false)) {
+ 		return false;
+@@ -932,8 +1020,9 @@
+ 	uint16_t bit = (uint16_t)(1u << slot);
+ 	bool was_down = (vt.emitted_mask & bit) != 0;
+ 	(void)context;
+-	if (!sweet_hid_touch_ready()) {
+-		vt.callback_dropped++;
++	if (vt.delivery_lost || !sweet_hid_touch_ready()) {
++		vt.delivery_lost = true;
++		vt_count_add(&vt.callback_dropped, 1u);
+ 		/* Clear the service's retained slot even if its last consumer closed.
+ 		 * sweet_hid_touch itself safely checks that the service exists. */
+ 		if (!down) {
+@@ -945,13 +1034,13 @@
+ 	if (down) {
+ 		vt.emitted_mask |= bit;
+ 		if (was_down) {
+-			vt.callback_move++;
++			vt_count_add(&vt.callback_move, 1u);
+ 		} else {
+-			vt.callback_down++;
++			vt_count_add(&vt.callback_down, 1u);
+ 		}
+ 	} else {
+ 		vt.emitted_mask &= (uint16_t)~bit;
+-		vt.callback_up++;
++		vt_count_add(&vt.callback_up, 1u);
+ 	}
+ 	if ((!down || !was_down) && vt.contact_logs < VT_CONTACT_LOG_MAX) {
+ 		printf("VENUS TOUCH: HID %s slot=%u x=%u y=%u\n", down ? "down" : "up", slot, x, y);
+@@ -1001,21 +1090,29 @@
+ 	static const uint8_t sense_on[] = {0xa0, 0x00, 0x01};
+ 	uint8_t events[VENUS_FTS_FIFO_DEPTH * VENUS_FTS_EVENT_SIZE];
+ 	unsigned size, processed, malformed = 0;
+-	unsigned irq_cfg, periodic, max_looks;
++	unsigned irq_cfg, periodic, phase = 0, remaining = 0;
+ 	bool empty = false, use_irq;
+-	uint64_t deadline;
+-	if (!vt.id_valid || !vt.sysinfo_valid || !vt.reference_fw || !vt_wait_hid()) {
+-		printf("VENUS TOUCH: stage3 identity/sysinfo/HID precondition failed; no sensing command\n");
+-		return;
++	bool permanent = vt_permanent();
++	uint64_t deadline = 0;
++	if (!vt.id_valid || !vt.sysinfo_valid || !vt.reference_fw) {
++		printf("VENUS TOUCH: stage3 identity/sysinfo precondition failed; no sensing command\n");
++		vt_stop(VT_STOP_IDENTITY);
++		goto out;
++	}
++	if (!vt_wait_hid()) {
++		vt_stop(VT_STOP_HID_TIMEOUT);
++		goto out;
+ 	}
+ 	if (!venus_fts_init(&vt.parser, 1440u, 3200u, vt_emit, NULL)) {
+-		return;
++		vt_stop(VT_STOP_SETUP);
++		goto out;
+ 	}
+ 	/* Remove a finite amount of old, untracked FIFO state before scanning.
+ 	 * Old touches are not forwarded; stationary contacts can yield motion
+ 	 * after scan resumes. No reset, calibration or flash recovery is tried. */
+ 	for (unsigned drain = 0; drain < 4u; ++drain) {
+ 		if (!vt_read_batch(events, &size)) {
++			vt_stop(VT_STOP_TRANSPORT);
+ 			goto out;
+ 		}
+ 		if (events[0] == 0) {
+@@ -1025,10 +1122,12 @@
+ 	}
+ 	if (!empty) {
+ 		printf("VENUS TOUCH: pre-scan FIFO did not become empty in4 batches; stop\n");
++		vt_stop(VT_STOP_FIFO_DRAIN);
+ 		goto out;
+ 	}
+ 	printf("VENUS TOUCH: stage3 before resident-FW scan A0 00 01\n");
+ 	if (!vt_transfer(VT_TX_ONLY, sense_on, NULL, sizeof(sense_on), false)) {
++		vt_stop(VT_STOP_TRANSPORT);
+ 		goto out;
+ 	}
+ 	delay(10);
+@@ -1038,56 +1137,82 @@
+ 	if (!periodic) {
+ 		periodic = 1u;
+ 	}
+-	max_looks = vt.seconds * 1000u / vt.poll_ms;
+-	clock_interval_to_deadline(vt.seconds * 1000u, NSEC_PER_MSEC, &deadline);
+-	printf("VENUS TOUCH: bounded event loop seconds=%u poll_ms=%u irq23_low=%u fallback_ms=%u\n",
+-	    vt.seconds, vt.poll_ms, use_irq, periodic * vt.poll_ms);
+-	for (unsigned look = 0; look < max_looks; ++look) {
++	if (!permanent) {
++		remaining = vt.seconds * 1000u / vt.poll_ms;
++		clock_interval_to_deadline(vt.seconds * 1000u, NSEC_PER_MSEC, &deadline);
++	}
++	printf("VENUS TOUCH: event loop permanent=%u seconds=%u poll_ms=%u irq23_low=%u fallback_ms=%u\n",
++	    permanent, vt.seconds, vt.poll_ms, use_irq, periodic * vt.poll_ms);
++	for (;;) {
+ 		bool irq_low;
+-		if (mach_absolute_time() >= deadline || vt.faulted) {
++		if (vt.faulted) {
++			vt_stop(VT_STOP_TRANSPORT);
+ 			break;
++		}
++		if (!permanent) {
++			if (mach_absolute_time() >= deadline) {
++				vt_stop(VT_STOP_SESSION_DEADLINE);
++				break;
++			}
++			if (remaining == 0u) {
++				vt_stop(VT_STOP_SESSION_ITERATIONS);
++				break;
++			}
++			remaining--;
+ 		}
+ 		if (!sweet_hid_touch_ready()) {
+ 			printf("VENUS TOUCH: HID consumer became unavailable; stop\n");
++			vt_stop(VT_STOP_HID_CLOSED);
+ 			break;
+ 		}
+ 		irq_low = !(vt_rd(vt.tlmm, VT_PIN_IO(VT_IRQ_GPIO)) & VT_PIN_IN);
+-		if (!use_irq || irq_low || look % periodic == 0u) {
++		if (!use_irq || irq_low || phase == 0u) {
+ 			unsigned result;
+ 			if (!vt_read_batch(events, &size)) {
+ 				printf("VENUS TOUCH: event FIFO transfer loss; release tracked slots and stop\n");
++				vt_stop(VT_STOP_TRANSPORT);
+ 				break;
+ 			}
+-			vt.batches++;
++			vt_count_add(&vt.batches, 1u);
+ 			if (events[0] != 0 && vt.raw_logs < VT_RAW_LOG_MAX) {
+ 				vt_hex("event-first", events, 8u);
+ 				vt.raw_logs++;
+ 			}
+ 			result = venus_fts_process_batch(&vt.parser, events, size, &processed);
+-			vt.records += processed;
++			vt_count_add(&vt.records, processed);
+ 			if (result & (VENUS_FTS_RESET | VENUS_FTS_ERROR)) {
+ 				printf("VENUS TOUCH: controller reset/error result=%#x; stop, no automatic reinit\n", result);
++				vt_stop((result & VENUS_FTS_RESET) ? VT_STOP_CONTROLLER_RESET : VT_STOP_CONTROLLER_ERROR);
+ 				break;
+ 			}
+ 			if (result & VENUS_FTS_MALFORMED) {
+ 				venus_fts_release_all(&vt.parser);
+ 				if (++malformed >= 3u) {
+-					printf("VENUS TOUCH: three malformed batches; stop\n");
++					printf("VENUS TOUCH: three consecutive malformed batches; stop\n");
++					vt_stop(VT_STOP_MALFORMED);
+ 					break;
+ 				}
++			} else {
++				malformed = 0;
+ 			}
+-			if (vt.callback_dropped) {
++			if (vt.delivery_lost) {
+ 				printf("VENUS TOUCH: HID callback was dropped; stop\n");
++				vt_stop(VT_STOP_DELIVERY_LOST);
+ 				break;
+ 			}
+ 		}
++		/* A bounded scheduling phase cannot wrap over a long session. */
++		if (++phase == periodic) {
++			phase = 0;
++		}
+ 		vt_sleep(vt.poll_ms);
+ 	}
+ out:
+ 	venus_fts_release_all(&vt.parser);
+-	printf("VENUS TOUCH: event end batches=%u records=%u down=%u move=%u up=%u dropped=%u\n",
+-	    vt.batches, vt.records, vt.callback_down, vt.callback_move,
+-	    vt.callback_up, vt.callback_dropped);
++	printf("VENUS TOUCH: event end reason=%s batches=%llu records=%llu down=%llu move=%llu up=%llu dropped=%llu\n",
++	    vt_stop_name(), (unsigned long long)vt.batches, (unsigned long long)vt.records,
++	    (unsigned long long)vt.callback_down, (unsigned long long)vt.callback_move,
++	    (unsigned long long)vt.callback_up, (unsigned long long)vt.callback_dropped);
+ }
+ 
+ static void
+@@ -1113,6 +1238,7 @@
+ 	if (vt.vdd == 1u) {
+ 		(void)venus_rpmh_touch(0u);
+ 		printf("VENUS TOUCH: VDD diagnosis only; stop before GPIO/SPI writes\n");
++		vt_stop(VT_STOP_PROBE_ONLY);
+ 		goto out;
+ 	}
+ 	if (vt.stage == 1u) {
+@@ -1121,6 +1247,7 @@
+ 		} else {
+ 			printf("VENUS TOUCH: stage1 skipped SE/WRAP because clock conditions are insufficient; zero MMIO writes\n");
+ 		}
++		vt_stop(VT_STOP_PROBE_ONLY);
+ 		goto out;
+ 	}
+ 	/* Do not drive SPI into a controller whose observed enable is low. */
+@@ -1152,8 +1279,11 @@
+ 	}
+ 	if (vt.stage == 3u) {
+ 		vt_event_loop();
++	} else {
++		vt_stop(VT_STOP_PROBE_ONLY);
+ 	}
+ out:
++	vt_stop(VT_STOP_SETUP);
+ 	/* Never remove shared AHB votes, alter rails, or retry indefinitely. */
+ 	if (vt.spi_ready && vt.fragment_held) {
+ 		/* A failure before the RX phase may leave our own TX header holding
+@@ -1165,8 +1295,8 @@
+ 			printf("VENUS TOUCH: held-CS cleanup skipped: SE active\n");
+ 		}
+ 	}
+-	printf("VENUS TOUCH: worker stopped stage%u transfers=%u fault=%u; hardware acceptance pending\n",
+-	    vt.stage, vt.transfers, vt.faulted);
++	printf("VENUS TOUCH: worker stopped stage%u reason=%s transfers=%llu fault=%u delivery_lost=%u\n",
++	    vt.stage, vt_stop_name(), (unsigned long long)vt.transfers, vt.faulted, vt.delivery_lost);
+ 	(void)thread_terminate(current_thread());
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+@@ -1205,8 +1335,9 @@
+ 	(void)PE_parse_boot_argn("venustouchvdd", &vt.vdd, sizeof(vt.vdd));
+ 	if (vt.stage < 1u || vt.stage > 3u || vt.start_delay < 20u ||
+ 	    vt.start_delay > 120u || vt.div < 3u || vt.div > 64u ||
+-	    vt.poll_ms < 4u || vt.poll_ms > 100u || vt.seconds < 30u ||
+-	    vt.seconds > 3600u || vt.reset > 1u || (vt.reset && vt.stage != 3u) ||
++	    vt.poll_ms < 4u || vt.poll_ms > 100u ||
++	    (!vt_permanent() && (vt.seconds < 30u || vt.seconds > 3600u)) ||
++	    vt.reset > 1u || (vt.reset && vt.stage != 3u) ||
+ 	    vt.avdd > 1u || (vt.avdd && (vt.stage != 3u || vt.reset != 1u)) ||
+ 	    vt.vdd > 2u || (vt.vdd && (vt.stage != 3u || vt.reset != 1u || vt.avdd != 1u))) {
+ 		printf("VENUS TOUCH: invalid/out-of-stage boot argument; worker not started\n");
