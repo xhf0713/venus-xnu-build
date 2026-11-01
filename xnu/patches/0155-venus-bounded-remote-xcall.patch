@@ -585,3 +585,14 @@
 +}
 +#endif
 +#endif
+--- a/osfmk/arm/Makefile
++++ b/osfmk/arm/Makefile
+@@ -67,5 +67,8 @@
+ # These headers will be available with #include <arm/header_file.h>
+ EXPORT_MD_DIR = arm
+ 
++# Private shared declarations used by the Venus CPU observer.
++EXPORT_MD_LIST += venus_smp_probe.h
++
+ include $(MakeInc_rule)
+ include $(MakeInc_dir)
