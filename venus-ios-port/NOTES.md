@@ -1967,3 +1967,63 @@ A78's single15:20:31UTC boot. Its real readback, thenX1/all8, remain first when
 the user returns. G1 will target only freshFW_INIT and a new sequence-matched
 HFI version ACK. GX/CP/SQE/ZAP, the startup HFI vote packets, drawing and actual
 iOS acceleration remain unverified and outside this worker's execution path.
+
+### 0171 G1 image is independently unpacked and the runtime reader is sealed
+
+Main fetched only the unique kernel member from that exact successful CI:
+compressed6983571B, uncompressed18273032B,
+SHA206c805a2846dd8182f9dad28bfc842ffb7c600ec0cf666f3308dd1337e48e69.
+Actual LC_UUID is29e6b570-20db-3b95-96ed-8bd3feacb4a3. Six new artifact-boundary
+groups pass;166's old kernel is rejected. No old large suite was repeated.
+After the main fetch, one host prepare produced a55-g1 only, image25653248B
+SHAa2b0511be582ea87790586372aabbe793586b90549ac1a433090dec3ace80ed7.
+There is no new physical device action, identity, intent or acceptance.
+
+Main's verifier imports none of the packaging/device/ADT helpers. It directly
+re-inflates the compressed member, recomputes CRC/SHA, parses actual Mach-O
+UUID,37 unique executable definitions,9 segments and LC_UNIXTHREAD entry
+fffffe00074bd488; it then unpacks vendor header/gzip/newc and compares every
+payload segment. Both original143 and the separate Lineage header/DTB match.
+The575-byte command is exactly the frozen166 baseline minus readonly plus
+the three explicit driver gates. All seven gates are1, with2A55/10Hz and
+unchanged touch/default-disabled diagnostics. The independent rawADT decoder
+checks exact55256B firmware and776903B nativeDT bytes/hashes; removing their
+two added nodes and restoring root child count recovers all3191568 original
+bytes, including four root files/eight CPU nodes. EnhancedADT is4023928B.
+Payload memory/bootargs/entry/RAM bounds all pass without regenerating image.
+
+A separate actual-binary check finds the sole BL to worker_init at
+fffffe0007539e38 fromfffffe000751a488, inside sweet_ufs_rootdev+0x670 where
+the compiler inlined static sweet_ufs_init. Actual ADRP/ADD decoding recovers
+the seven gate names plus diagnostic; seven compare-to-one checks, the atomic
+attempt and one kernel_thread_start/thread_deallocate path remain. This is
+reachability/gate-shape evidence, not proof that the phone ran the code.
+
+Verifier and binary receipts are under /tmp/venus-gmu171-owner-review.
+The separate prepared-artifacts backup has18 files/75807708B, independently
+rehashed at source and destination. New runtime-reader semantics now pass
+five new pure boundary groups and independent read-only review;
+counters retain their actual meaning: write-attempts
+covers169 raw_write only, scopes is cumulative token_count, and retained
+means a prepared memory owner is present. None independently proves all
+hardware writes, current active scopes or a configured SMMU/held rail set.
+Only the complete fresh FW/HFI chain can establish the intended G1 result.
+
+The first parser run caught a real host-reader defect: the stage regex did
+not accept digits in p2/bind-p2. The narrow correction passes all five groups;
+the initial failed receipt is preserved. Epoch==nonce, power12 andP2state13
+are checked against the actual final169/161/162 sources, not fixture guesses.
+Absent CPU/touch/GPUOBS and directly printed kernel UUID stay unreported;
+explicit conflicts fail. A capture without a terminal, including an uncertain-
+release quiet exit, cannot pass. Raw capture/intent/Recovery/exception ASTs remain identical
+to166; no real reader or device helper was executed for these tests.
+
+Final G1 host seal SHA
+cdd1891cc099a16563db86300d3bc1454f5b394ec579b4868caf00278d1d4970
+contains55 files/76144445B. Main rehashed every entry and copied56 files
+including the seal/76154033B with independent source/destination readback;
+40 independent-review files are also rehashed. Review report SHA
+34d6d153c809629625b15125602f47fcdb6b16c67e1dd13fa45bb39f966664ba.
+The source/input pins and19 current Python syntax checks pass. No native-current,
+deployment, runtime directory or owner acceptance exists. Device actions remain
+pending the user's physical return; the original158 A78 readback takes priority.
