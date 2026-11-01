@@ -37,7 +37,7 @@ unverified.
 | iOS root and services | journaled HFSX mount and natural keychain database creation verified on 2026-11-01 UTC after restoring the original Keychains uid | matched persistent-log readback and raw catalog metadata; the earlier migration traps are absent in this captured run |
 | iOS UI | **interactive home screen and Settings verified with 0147 on 2026-11-01 UTC** | user confirms click and scroll but severe lag; root snapshot and matching persistent-log readback preserved; GPU acceleration and performance remain unverified |
 | Touch hardware | XNU 0147 verifies fresh L2C ACKs, ST 36/39 ID, sysinfo and real HID down/move/up including multitouch | user confirms UI response; 0148 continuous mode passes host checks but needs more than 600 seconds of real touch acceptance |
-| CPU concurrency | 0147 ran CPU0 only; live DT/PSCI/GIC map supports a bounded CPU0/CPU1 trial | 0150 adds limited per-CPU timer evidence; CPU1 startup, SGI, timer progress and UI effect remain unverified |
+| CPU concurrency | 0150 dual20 verifies CPU1 CPU_ON rc0, 2/2 initialization, self SGI and timer IRQ counts 56→283→1710 | user observes black screen; backend reaches SpringBoard/backboardd, then display off after one swap; performance/stability acceptance failed; single10 control booted |
 
 ## Known blockers
 

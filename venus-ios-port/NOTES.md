@@ -1494,3 +1494,29 @@ preserved. CPU1 must show CPU_ON success, SGI success and increasing actual
 timer counts; touch must last beyond 600 seconds and the UI improvement
 must be observed. Public HID allocation failure, consumer reconnect and
 sleep recovery are still unresolved boundaries.
+
+0150 dual20 booted at 2026-11-01T09:06:02.976804+00:00. The user observed
+black with no Apple logo, so UI acceptance failed. Recovery and double tail
+readback completed once; matching tail SHA-256:
+e7496a7a6f7103e2e8d331185e007e501aa38109047851abee0718b355f0a4f5.
+The actual log verifies CPU1 CPU_ON rc0, both self SGIs, 2/2 initialization
+and timer counts CPU0 13/45/231, CPU1 56/283/1710. The second core did start;
+these counts do not establish all workloads or sustained system stability.
+AKS reports success-log0, sampler lines are absent, permanent stage3 starts
+with new L2C ACKs and real ST/HID data. No panic, UI-process crash or touch
+worker stop was captured. Backboardd submits one surface and display off
+follows, with no second display on. The cause remains unknown. Background
+crashes include 36 extension check-in timeouts, two missing BookCore cases
+and one driverkitd event. These cannot be treated as the screen's cause.
+
+All dual20 runtime and recovery records are preserved and backup hashes
+match. The new Recovery DTB's 37 selected CPU/GIC/GENI/TLMM/RSC nodes match
+the previous boot. Single10 uses the same kernel/quiet/continuous settings,
+restoring one CPU and the original 10 Hz scheduling value. Its fresh
+Recovery/header preflight passed; B-slot flash and original shim boot each
+completed once at 2026-11-01T09:20:27.862697+00:00. Persistent-log
+readback for this control is pending. The user confirms it enters
+the desktop but remains very laggy. This shows that the log reductions alone
+are insufficient; it does not isolate CPU rendering, clock state or another
+component as the dominant cost. Touch beyond 600 seconds is being checked.
+No root-volume repair was rerun.
