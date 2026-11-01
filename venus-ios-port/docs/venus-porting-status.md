@@ -31,22 +31,29 @@ unverified.
 | Parse memory/GIC/PSCI/UFS map | done for Recovery DTB | redacted `fdt_inventory.py` output and `venus_hw_summary.py` |
 | GPU/GMU/SMMU inventory | Recovery DTB plus KGSL runtime registration done | KGSL, GMU, GPUCC, SMMU registers/IRQs, GPU carve-out and `Adreno660v2` sysfs readback |
 | Host shim checks | done for the diagnostic artifact | Homebrew LLVM cross-build, zero C `ABS64` relocations, zero unresolved symbols, and host framebuffer render |
-| XNU build for `venus` | a public plain-arm64 SWEET artifact is available; timer guard 0136 is source-only | full Xcode/iig or CI build with patches 0135–0136, then `tools/build-venus-payload.sh` |
+| XNU build for `venus` | CI run 41159917002, commit f72d542, built patches through 0143; its build job passed | use the verified kernel and Venus ADT; the separate advisory validate job failed |
 | Diagnostic shim temporary boot | passed | `fastboot boot` returned `OKAY`; user photo shows shim loader and read-only UFS/GPT probe |
 | XNU temporary boot | **done 2026-10-30**: public arm64 SWEET kernel + binary `0136` patch boots on venus to BSD userland (`execve("/sbin/launchd")`) | screen photos transcribed in `NOTES.md` |
-| iOS UI | **reached 2026-10-30**: launchd (PID 1), the early-boot tasks and SpringBoard all run on venus; the boot then dies in a **kernel data abort inside a display-path driver** while SpringBoard draws | symbolicate the backtrace, then bring up the venus display path (or stub the fb blit to keep running headless) |
+| iOS root and services | journaled HFSX mount and natural keychain database creation verified on 2026-11-01 UTC after restoring the original Keychains uid | matched persistent-log readback and raw catalog metadata; the earlier migration traps are absent in this captured run |
+| iOS UI | **visible lock screen verified 2026-11-01 UTC**; user photo and advancing clock establish refreshing UI | touch does not respond; interactive desktop remains unverified |
+| Touch hardware | Recovery binds ST FTS on SE11/SPI at 0xa8c000 and produces press/release events; ABS ranges 0..1439 / 0..3199 | the current iOS image skips touch initialization; a separate Venus driver and HID geometry adaptation are in progress |
 
 ## Known blockers
 
-- No public `venus` iOS build is being treated as verified here.
-- The public trial still panics in `_fiq_context_init` at `CNTP_CTL_EL0`; the
-  source guard in patch 0136 has not yet been included in a device image.
-- Mi 11's Adreno 660, 2K panel and touch controller are different from the
-  `apollo` baseline and need their own driver work.
-- A stock Android DTB is still required for final panel, touch and firmware
-  selection; the Recovery DTB intentionally selects a simulator DSI panel.
-- The initial target will be a diagnostic XNU boot. It will not promise Wi-Fi,
-  cellular, camera, audio, App Store or Apple account support.
+- This remains a research port. The verified UI milestone is a refreshing
+  lock screen, not an interactive desktop or a daily-use ROM.
+- Patch 0135 intentionally excludes Apollo hardware initializers on Venus.
+  Its Novatek touch driver must not be enabled on the Venus ST controller;
+  the shared HID layer also needs to use the actual 1440x3200 display size.
+- Recovery confirms working resident touch firmware, but fastboot-handoff
+  clocks, pin state and power must be checked in the new XNU driver. Recovery
+  lacks CONFIG_DEVMEM and CONFIG_DEBUG_FS; its register state is not claimed.
+- Mi 11's Adreno 660, panel power control and remaining input/peripheral
+  drivers still need their own verified implementations. The visible UI uses
+  the framebuffer path; it does not establish GPU acceleration.
+- The Recovery DTB intentionally selects a simulator DSI panel. Stock panel
+  timing/selection remains unverified. Wi-Fi, cellular, camera, audio, App
+  Store and Apple account support have not been established.
 
 ## GPU work order
 

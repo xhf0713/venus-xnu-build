@@ -1,0 +1,1661 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -108,6 +108,8 @@
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
++bsd/dev/venus_touch.c			standard
++bsd/dev/venus_fts_events.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -52,6 +52,7 @@
+ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
++extern void venus_touch_init(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_cpufreq_init(void);
+ extern void sweet_gpu_init(void);
+@@ -734,6 +735,8 @@
+ 	PE_parse_boot_argn("venus", &venus, sizeof(venus));
+ 	if (venus) {
+ 		printf("SWEET VENUS: Apollo-specific drivers disabled (venus=1)\n");
++		/* Independent, opt-in ST producer; never calls Apollo touch. */
++		venus_touch_init();
+ 	} else {
+ 		/* CPU clock first: firmware leaves the cores slow (Apollo). */
+ 		sweet_cpufreq_init();
+--- /dev/null
++++ b/bsd/dev/venus_touch.c
+@@ -0,0 +1,1070 @@
++/*
++ * Venus ST FTS bring-up, deliberately separate from Apollo/Novatek.
++ *
++ * Venus live DT: SE11/WRAP1 S3 at 0xa8c000, CS0, mode 0,
++ * 7 MHz maximum, GPIO48..51 qup11, reset22, IRQ23 active low,
++ * 1440x3200. GPIO132 controls AVDD but is NEVER written here. PMIC
++ * regulators are not implemented: this driver needs rails left powered.
++ *
++ * Sources: Xiaomi venus-r-oss gcc-lahaina.c, pinctrl-lahaina.c,
++ * spi-msm-geni.c, msm-geni-se.c and fts_spi; WRAP1 AHB CBCR definitions
++ * are also confirmed in Android common gcc-sm8350.c, commit
++ * babebaeb5f48ad1bfe4342959149a5180af96c47, lines 2254..2281:
++ * https://android.googlesource.com/kernel/common/+/babebaeb5f48ad1bfe4342959149a5180af96c47/drivers/clk/qcom/gcc-sm8350.c
++ *
++ * venustouch=1 AND venus=1 opt in. Default is OFF; stage defaults to 1.
++ * venustouchstage=1: read GCC/TLMM; read SE only if clock checks pass.
++ * venustouchstage=2: vote only WRAP1 AHB/SE11, select XO <=7 MHz,
++ *   mux the four proven SPI pins, configure FIFO and read ID/sysinfo.
++ * venustouchstage=3: same transport, optional GPIO22 reset explicitly
++ *   selected by venustouchreset=1, resident-FW scan and bounded events.
++ * No firmware image, flash command, PMIC write or calibration exists here.
++ *
++ * venustouchdelay=20..120 seconds (default20, lets persistent log start),
++ * venustouchdiv=3..64 (XO/div; default4 = 4.8 MHz),
++ * venustouchpoll=4..100 ms (default8),
++ * venustouchseconds=30..3600 (default600, bring-up session limit).
++ * Every hardware wait has both a deadline and an iteration limit. The
++ * event worker also stops after its configured session, releasing slots.
++ */
++
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(VENUS_TOUCH_HOST_TEST)
++
++#ifdef VENUS_TOUCH_HOST_TEST
++#include "venus_touch_test_shim.h"
++#else
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#endif
++
++#include "venus_fts_events.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++extern void sweet_hid_touch(int, int, int, int);
++extern int sweet_hid_touch_ready(void);
++void venus_touch_init(void);
++
++#define VT_GCC_PA            0x00100000u
++#define VT_GCC_SIZE          0x00060000u
++#define VT_TLMM_PA           0x0f100000u /* TLMM+0x100000, Lahaina pin base */
++#define VT_TLMM_SIZE         0x00090000u /* Only documented pin regs read */
++#define VT_SE_PA             0x00a8c000u
++#define VT_SE_SIZE           0x00004000u
++#define VT_WRAP_PA           0x00ac0000u
++#define VT_WRAP_SIZE         0x00002000u
++
++#define VT_GCC_VOTE          0x52008u
++#define VT_AHB_VOTES         ((1u << 20) | (1u << 21))
++#define VT_SE_VOTE           (1u << 25)
++#define VT_VOTES             (VT_AHB_VOTES | VT_SE_VOTE)
++#define VT_M_AHB_CBCR        0x18004u
++#define VT_S_AHB_CBCR        0x18008u
++#define VT_SE_CBCR           0x1839cu
++#define VT_RCG               0x183a0u
++#define VT_RCG_CFG           (VT_RCG + 4u)
++#define VT_RCG_DFS           (VT_RCG + 0x14u)
++#define VT_RCG_LEVEL(n)      (VT_RCG + 0x1cu + 4u * (n))
++#define VT_CLK_OFF           (1u << 31)
++#define VT_HWCG              (1u << 1)
++#define VT_RCG_UPDATE        (1u << 0)
++#define VT_RCG_HW_CTRL       (1u << 20)
++#define VT_RCG_RATE_MASK     0x0000371fu /* mode, source, HID divider */
++/* Lahaina xo_board=38.4MHz, clk-rpmh.c bi_tcxo has fixed divisor2;
++ * gcc-lahaina.c's QUP source table also explicitly lists19.2MHz. */
++#define VT_XO_HZ             19200000u
++
++#define VT_PIN_CFG(n)        ((n) * 0x1000u)
++#define VT_PIN_IO(n)         (VT_PIN_CFG(n) + 4u)
++#define VT_PIN_INTR(n)       (VT_PIN_CFG(n) + 8u)
++#define VT_PIN_CFG_MASK      0x3ffu
++#define VT_PIN_FUNC_MASK     (0xfu << 2)
++#define VT_PIN_OE            (1u << 9)
++#define VT_PIN_OUT           (1u << 1)
++#define VT_PIN_IN            (1u << 0)
++#define VT_SPI_CFG           ((1u << 2) | (2u << 6)) /* qup11,6mA,no pull */
++#define VT_RESET_GPIO        22u
++#define VT_IRQ_GPIO          23u
++#define VT_AVDD_GPIO         132u
++
++/* Common GENI offsets, msm-geni-se.h. Never read FIFO in stage1. */
++#define VT_FORCE_DEFAULT     0x020u
++#define VT_OUTPUT_CTRL       0x024u
++#define VT_CGC_CTRL          0x028u
++#define VT_STATUS            0x040u
++#define VT_M_CLK_CFG         0x048u
++#define VT_CLK_CTRL_RO       0x060u
++#define VT_FIFO_DISABLE      0x064u
++#define VT_FW_REV            0x068u
++#define VT_FW_S_REV          0x06cu
++#define VT_CLK_SEL           0x07cu
++#define VT_BYTE_GRAN         0x254u
++#define VT_DMA_MODE          0x258u
++#define VT_TX_PACK0          0x260u
++#define VT_TX_PACK1          0x264u
++#define VT_RX_PACK0          0x284u
++#define VT_RX_PACK1          0x288u
++#define VT_M_CMD             0x600u
++#define VT_M_CTRL            0x604u
++#define VT_M_IRQ             0x610u
++#define VT_M_IRQ_EN          0x614u
++#define VT_M_IRQ_CLEAR       0x618u
++#define VT_S_IRQ_EN          0x644u
++#define VT_S_IRQ_CLEAR       0x648u
++#define VT_TX_FIFO           0x700u
++#define VT_RX_FIFO           0x780u
++#define VT_TX_STATUS         0x800u
++#define VT_RX_STATUS         0x804u
++#define VT_TX_WM             0x80cu
++#define VT_RX_WM             0x810u
++#define VT_RX_RFR_WM         0x814u
++#define VT_GSI_EVENT_EN      0xe18u
++#define VT_IRQ_EN            0xe1cu
++#define VT_HW0               0xe24u
++#define VT_HW1               0xe28u
++#define VT_DMA_GENERAL       0xe30u
++
++/* SPI registers, spi-msm-geni.c. */
++#define VT_SPI_CPHA          0x224u
++#define VT_SPI_LOOPBACK      0x22cu
++#define VT_SPI_CPOL          0x230u
++#define VT_SPI_CS_INV        0x24cu
++#define VT_SPI_CS_SEL        0x250u
++#define VT_SPI_TRANS_CFG     0x25cu
++#define VT_SPI_WORD_LEN      0x268u
++#define VT_SPI_TX_LEN        0x26cu
++#define VT_SPI_RX_LEN        0x270u
++#define VT_SPI_DELAYS        0x278u
++
++/* SPI starts only the main sequencer. A pre-existing secondary command
++ * (bit12, used by UART RX in Linux) is conservatively an unknown owner;
++ * do not abort it or overwrite its setup. No S command is issued here. */
++#define VT_ACTIVE           ((1u << 0) | (1u << 12))
++#define VT_DONE             (1u << 0)
++#define VT_ERRORS           (0x3eu | (3u << 24) | (3u << 28))
++#define VT_RX_EVENTS        ((1u << 26) | (1u << 27))
++#define VT_TX_EVENT         (1u << 30)
++#define VT_M_EVENTS         (VT_DONE | VT_ERRORS | VT_RX_EVENTS | VT_TX_EVENT)
++#define VT_TX_WORDS(v)      ((v) & 0x0fffffffu)
++#define VT_RX_WORDS(v)      ((v) & 0x01ffffffu)
++#define VT_RX_LAST          (1u << 31)
++#define VT_RX_VALID(v)      (((v) >> 28) & 7u)
++#define VT_ABORT            (1u << 1)
++#define VT_TX_ONLY          1u
++#define VT_RX_ONLY          2u
++#define VT_FRAGMENT        (1u << 2)
++#define VT_OPCODE_SHIFT     27u
++/* se_get_packing_config(8,4,true), four MSB-first bytes per FIFO word. */
++#define VT_PACK0            0x0007f8feu
++#define VT_PACK1            0x000ffefeu
++
++#define VT_WAIT_MS           10u
++#define VT_WAIT_POLLS        10000u
++#define VT_XFER_MS           100u
++#define VT_XFER_POLLS        20000u
++#define VT_MAX_REPLY         256u
++#define VT_SYSINFO_SIZE      208u
++#define VT_MAX_TRANSFERS     3000000u
++#define VT_CONTACT_LOG_MAX   32u
++#define VT_RAW_LOG_MAX       8u
++
++static struct {
++	vm_offset_t gcc, tlmm, se, wrap;
++	bool started, spi_ready, fragment_held, faulted;
++	unsigned stage, start_delay, div, poll_ms, seconds, reset;
++	unsigned tx_depth, rx_depth, clk_sel;
++	unsigned transfers, batches, records, callback_down, callback_move;
++	unsigned callback_up, callback_dropped, contact_logs, raw_logs;
++	uint16_t emitted_mask;
++	uint8_t id[2], sysinfo[VT_SYSINFO_SIZE];
++	bool id_valid, sysinfo_valid, reference_fw;
++	struct venus_fts_state parser;
++} vt;
++
++static int vt_sleep_chan;
++
++static uint32_t
++vt_rd(vm_offset_t base, uint32_t off)
++{
++#ifdef VENUS_TOUCH_HOST_TEST
++	return venus_test_mmio_read(base, off);
++#else
++	uint32_t value = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return value;
++#endif
++}
++
++static void
++vt_wr(vm_offset_t base, uint32_t off, uint32_t value)
++{
++#ifdef VENUS_TOUCH_HOST_TEST
++	venus_test_mmio_write(base, off, value);
++#else
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = value;
++	__asm__ volatile("dsb osh" ::: "memory");
++#endif
++}
++
++static void
++vt_sleep(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&vt_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++vt_wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(VT_WAIT_MS, NSEC_PER_MSEC, &deadline);
++	for (unsigned i = 0; i < VT_WAIT_POLLS; ++i) {
++		if ((vt_rd(base, off) & mask) == 0) {
++			return true;
++		}
++		if (mach_absolute_time() >= deadline) {
++			break;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++vt_hex(const char *label, const uint8_t *bytes, unsigned size)
++{
++	/* Only used on bounded probe data / first eight events. */
++	static const char digits[] = "0123456789abcdef";
++	char line[16u * 3u + 1u];
++	for (unsigned offset = 0; offset < size; offset += 16u) {
++		unsigned count = size - offset;
++		if (count > 16u) {
++			count = 16u;
++		}
++		for (unsigned i = 0; i < count; ++i) {
++			line[i * 3u] = digits[bytes[offset + i] >> 4];
++			line[i * 3u + 1u] = digits[bytes[offset + i] & 15u];
++			line[i * 3u + 2u] = ' ';
++		}
++		line[count * 3u] = 0;
++		printf("VENUS TOUCH: %s +%u %s\n", label, offset, line);
++	}
++}
++
++static uint16_t
++vt_le16(const uint8_t *p)
++{
++	return (uint16_t)((unsigned)p[0] | ((unsigned)p[1] << 8));
++}
++
++/* AHB HWCG bit1 is source-confirmed; SE11 has no HWCG exception. */
++static bool
++vt_branch_ready(uint32_t cbcr, bool ahb)
++{
++	if (cbcr == 0xffffffffu) {
++		return false;
++	}
++	return !(cbcr & VT_CLK_OFF) || (ahb && (cbcr & VT_HWCG));
++}
++
++static bool
++vt_clocks_readable(bool log)
++{
++	uint32_t vote = vt_rd(vt.gcc, VT_GCC_VOTE);
++	uint32_t mahb = vt_rd(vt.gcc, VT_M_AHB_CBCR);
++	uint32_t sahb = vt_rd(vt.gcc, VT_S_AHB_CBCR);
++	uint32_t se = vt_rd(vt.gcc, VT_SE_CBCR);
++	bool ready = vote != 0xffffffffu && (vote & VT_VOTES) == VT_VOTES &&
++	    vt_branch_ready(mahb, true) && vt_branch_ready(sahb, true) &&
++	    vt_branch_ready(se, false);
++	if (log) {
++		printf("VENUS TOUCH: GCC vote=%#x mahb=%#x sahb=%#x se11=%#x readable=%u\n",
++		    vote, mahb, sahb, se, ready);
++		printf("VENUS TOUCH: GCC rcg=%#x cfg=%#x dfs=%#x\n",
++		    vt_rd(vt.gcc, VT_RCG), vt_rd(vt.gcc, VT_RCG_CFG),
++		    vt_rd(vt.gcc, VT_RCG_DFS));
++	}
++	return ready;
++}
++
++static bool
++vt_wait_branch(uint32_t offset, bool ahb)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(VT_WAIT_MS, NSEC_PER_MSEC, &deadline);
++	for (unsigned i = 0; i < VT_WAIT_POLLS; ++i) {
++		if (vt_branch_ready(vt_rd(vt.gcc, offset), ahb)) {
++			return true;
++		}
++		if (mach_absolute_time() >= deadline) {
++			break;
++		}
++		delay(1);
++	}
++	printf("VENUS TOUCH: clock branch +%#x not ready (%#x)\n",
++	    offset, vt_rd(vt.gcc, offset));
++	return false;
++}
++
++static void
++vt_gpio_snapshot(void)
++{
++	static const unsigned pins[] = {22, 23, 48, 49, 50, 51, 132};
++	for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); ++i) {
++		unsigned pin = pins[i];
++		printf("VENUS TOUCH: TLMM before gpio%u @%#x\n", pin,
++		    VT_TLMM_PA + VT_PIN_CFG(pin));
++		printf("VENUS TOUCH: gpio%u cfg=%#x io=%#x\n", pin,
++		    vt_rd(vt.tlmm, VT_PIN_CFG(pin)), vt_rd(vt.tlmm, VT_PIN_IO(pin)));
++	}
++	printf("VENUS TOUCH: irq23 config=%#x; PMIC rails not implemented, GPIO132 read-only\n",
++	    vt_rd(vt.tlmm, VT_PIN_INTR(VT_IRQ_GPIO)));
++}
++
++static bool
++vt_map_and_read_se(void)
++{
++	uint32_t wrapper_version, fw, fifo_disable, status, hw0, hw1;
++	bool usable;
++	/* Caller must first prove the GCC condition; no speculative SE access. */
++	if (!vt_clocks_readable(false)) {
++		printf("VENUS TOUCH: clock precondition failed; no SE/WRAP access\n");
++		return false;
++	}
++	if (!vt.se) {
++		vt.se = ml_io_map(VT_SE_PA, VT_SE_SIZE);
++	}
++	if (!vt.wrap) {
++		vt.wrap = ml_io_map(VT_WRAP_PA, VT_WRAP_SIZE);
++	}
++	if (!vt.se || !vt.wrap) {
++		printf("VENUS TOUCH: SE/WRAP map failed\n");
++		return false;
++	}
++	printf("VENUS TOUCH: before WRAP1 HW version @%#x\n", VT_WRAP_PA + 4u);
++	wrapper_version = vt_rd(vt.wrap, 4u);
++	printf("VENUS TOUCH: wrapper raw=%#x major=%u minor=%u step=%u\n",
++	    wrapper_version, wrapper_version >> 28, (wrapper_version >> 16) & 0xfffu,
++	    wrapper_version & 0xffffu);
++	printf("VENUS TOUCH: before SE11 common registers @%#x\n", VT_SE_PA);
++	fw = vt_rd(vt.se, VT_FW_REV);
++	fifo_disable = vt_rd(vt.se, VT_FIFO_DISABLE);
++	status = vt_rd(vt.se, VT_STATUS);
++	printf("VENUS TOUCH: SE status=%#x fw=%#x sfw=%#x proto=%u fifo-disable=%#x\n",
++	    status, fw, vt_rd(vt.se, VT_FW_S_REV), (fw >> 8) & 0xffu, fifo_disable);
++	printf("VENUS TOUCH: before SE11 capability registers\n");
++	hw0 = vt_rd(vt.se, VT_HW0);
++	hw1 = vt_rd(vt.se, VT_HW1);
++	vt.tx_depth = (hw0 >> 16) & 0x3fu;
++	vt.rx_depth = (hw1 >> 16) & 0x3fu;
++	printf("VENUS TOUCH: hw0=%#x hw1=%#x txdepth=%u rxdepth=%u width=%u/%u mclk=%#x sel=%#x clkctrl=%#x\n",
++	    hw0, hw1, vt.tx_depth, vt.rx_depth, (hw0 >> 24) & 0x3fu,
++	    (hw1 >> 24) & 0x3fu, vt_rd(vt.se, VT_M_CLK_CFG),
++	    vt_rd(vt.se, VT_CLK_SEL), vt_rd(vt.se, VT_CLK_CTRL_RO));
++	if (((fw >> 8) & 0xffu) != 1u) {
++		printf("VENUS TOUCH: unexpected GENI protocol; no SPI-specific access\n");
++		return false;
++	}
++	printf("VENUS TOUCH: before SE11 SPI status registers\n");
++	printf("VENUS TOUCH: cpha=%#x cpol=%#x csinv=%#x cssel=%#x word=%#x dma=%#x txstatus=%#x rxstatus=%#x\n",
++	    vt_rd(vt.se, VT_SPI_CPHA), vt_rd(vt.se, VT_SPI_CPOL),
++	    vt_rd(vt.se, VT_SPI_CS_INV), vt_rd(vt.se, VT_SPI_CS_SEL),
++	    vt_rd(vt.se, VT_SPI_WORD_LEN), vt_rd(vt.se, VT_DMA_MODE),
++	    vt_rd(vt.se, VT_TX_STATUS), vt_rd(vt.se, VT_RX_STATUS));
++	usable = wrapper_version != 0 && wrapper_version != 0xffffffffu &&
++	    ((fw >> 8) & 0xffu) == 1u && !(fifo_disable & 1u) &&
++	    !(status & VT_ACTIVE) && vt.tx_depth >= 2u && vt.rx_depth >= 2u &&
++	    ((hw0 >> 24) & 0x3fu) == 32u && ((hw1 >> 24) & 0x3fu) == 32u;
++	printf("VENUS TOUCH: FIFO transport candidate=%u (not chip/touch acceptance)\n", usable);
++	return usable;
++}
++
++static bool
++vt_enable_clocks(void)
++{
++	uint32_t vote = vt_rd(vt.gcc, VT_GCC_VOTE);
++	uint32_t dfs, cfg;
++	if (vote == 0xffffffffu) {
++		return false;
++	}
++	printf("VENUS TOUCH: stage2 before WRAP1 AHB+SE11 vote only mask=%#x\n", VT_VOTES);
++	vt_wr(vt.gcc, VT_GCC_VOTE, vote | VT_VOTES);
++	if ((vt_rd(vt.gcc, VT_GCC_VOTE) & VT_VOTES) != VT_VOTES ||
++	    !vt_wait_branch(VT_M_AHB_CBCR, true) ||
++	    !vt_wait_branch(VT_S_AHB_CBCR, true)) {
++		return false;
++	}
++	dfs = vt_rd(vt.gcc, VT_RCG_DFS);
++	cfg = vt_rd(vt.gcc, VT_RCG_CFG);
++	if (dfs == 0xffffffffu || cfg == 0xffffffffu) {
++		return false;
++	}
++	if (dfs & 1u) {
++		bool found = false;
++		for (unsigned level = 0; level < 8u; ++level) {
++			uint32_t value = vt_rd(vt.gcc, VT_RCG_LEVEL(level));
++			printf("VENUS TOUCH: DFS level%u cfg=%#x\n", level, value);
++			if (!found && (value & VT_RCG_RATE_MASK) == 1u) {
++				vt.clk_sel = level;
++				found = true;
++			}
++		}
++		if (!found) {
++			printf("VENUS TOUCH: no existing XO/1 DFS level; clock table unchanged, stop\n");
++			return false;
++		}
++	} else {
++		/* Lahaina HW_CLK_CTRL_MODE, parent0=19.2MHz XO, HID1=/1. */
++		uint32_t target = (cfg & ~(VT_RCG_RATE_MASK | VT_RCG_HW_CTRL)) |
++		    VT_RCG_HW_CTRL | 1u;
++		printf("VENUS TOUCH: before SE11 RCG XO config %#x -> %#x\n", cfg, target);
++		if (target != cfg) {
++			vt_wr(vt.gcc, VT_RCG_CFG, target);
++			vt_wr(vt.gcc, VT_RCG, vt_rd(vt.gcc, VT_RCG) | VT_RCG_UPDATE);
++			if (!vt_wait_clear(vt.gcc, VT_RCG, VT_RCG_UPDATE)) {
++				printf("VENUS TOUCH: RCG update timeout; no SE access\n");
++				return false;
++			}
++		}
++		if ((vt_rd(vt.gcc, VT_RCG_CFG) & VT_RCG_RATE_MASK) != 1u) {
++			return false;
++		}
++		vt.clk_sel = 0;
++	}
++	if (!vt_wait_branch(VT_SE_CBCR, false) || !vt_clocks_readable(true)) {
++		return false;
++	}
++	printf("VENUS TOUCH: clock source XO/%u selected level%u; SCLK <=%u Hz (QUPv1 oversampling may halve it)\n",
++	    vt.div, vt.clk_sel, VT_XO_HZ / vt.div);
++	return true;
++}
++
++static bool
++vt_mux_spi(void)
++{
++	printf("VENUS TOUCH: stage2 before GPIO48..51 qup11 mux\n");
++	for (unsigned pin = 48u; pin <= 51u; ++pin) {
++		uint32_t old = vt_rd(vt.tlmm, VT_PIN_CFG(pin));
++		uint32_t value, actual;
++		if (old == 0xffffffffu) {
++			printf("VENUS TOUCH: gpio%u unreadable cfg=%#x; stop\n", pin, old);
++			return false;
++		}
++		value = (old & ~VT_PIN_CFG_MASK) | VT_SPI_CFG;
++		/* pinctrl-msm.c: enable eGPIO if this Lahaina pin advertises it. */
++		if (old & (1u << 11)) {
++			value |= 1u << 12;
++		}
++		vt_wr(vt.tlmm, VT_PIN_CFG(pin), value);
++		actual = vt_rd(vt.tlmm, VT_PIN_CFG(pin));
++		printf("VENUS TOUCH: gpio%u cfg %#x -> %#x\n", pin, old, actual);
++		if ((actual & VT_PIN_CFG_MASK) != VT_SPI_CFG) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++vt_spi_setup(void)
++{
++	uint32_t tx, rx;
++	if (vt_rd(vt.se, VT_STATUS) & VT_ACTIVE) {
++		printf("VENUS TOUCH: SE became busy; not reconfiguring it\n");
++		return false;
++	}
++	printf("VENUS TOUCH: stage2 before GENI FIFO setup (interrupt output disabled)\n");
++	vt_wr(vt.se, VT_GSI_EVENT_EN, 0);
++	vt_wr(vt.se, VT_IRQ_EN, 0); /* polling: do not raise unhandled GIC IRQs */
++	vt_wr(vt.se, VT_M_IRQ_EN, 0);
++	vt_wr(vt.se, VT_S_IRQ_EN, 0);
++	vt_wr(vt.se, VT_M_IRQ_CLEAR, 0xffffffffu);
++	vt_wr(vt.se, VT_S_IRQ_CLEAR, 0xffffffffu);
++	vt_wr(vt.se, VT_DMA_MODE, vt_rd(vt.se, VT_DMA_MODE) & ~1u);
++	vt_wr(vt.se, VT_CGC_CTRL, vt_rd(vt.se, VT_CGC_CTRL) | 0x7fu);
++	vt_wr(vt.se, VT_DMA_GENERAL, vt_rd(vt.se, VT_DMA_GENERAL) | 0x0fu);
++	vt_wr(vt.se, VT_OUTPUT_CTRL, 0x7fu);
++	vt_wr(vt.se, VT_FORCE_DEFAULT, 1u);
++	vt_wr(vt.se, VT_CLK_SEL, vt.clk_sel);
++	vt_wr(vt.se, VT_M_CLK_CFG, (vt.div << 4) | 1u);
++	vt_wr(vt.se, VT_SPI_LOOPBACK, vt_rd(vt.se, VT_SPI_LOOPBACK) & ~3u);
++	vt_wr(vt.se, VT_SPI_CPHA, vt_rd(vt.se, VT_SPI_CPHA) & ~1u);
++	vt_wr(vt.se, VT_SPI_CPOL, vt_rd(vt.se, VT_SPI_CPOL) & ~(1u << 2));
++	vt_wr(vt.se, VT_SPI_CS_INV, 0);
++	vt_wr(vt.se, VT_SPI_CS_SEL, 0);
++	vt_wr(vt.se, VT_SPI_TRANS_CFG, vt_rd(vt.se, VT_SPI_TRANS_CFG) & ~1u);
++	vt_wr(vt.se, VT_SPI_WORD_LEN, (vt_rd(vt.se, VT_SPI_WORD_LEN) & ~0x3ffu) | 4u);
++	vt_wr(vt.se, VT_SPI_DELAYS, 0);
++	vt_wr(vt.se, VT_BYTE_GRAN, 0);
++	vt_wr(vt.se, VT_TX_PACK0, VT_PACK0);
++	vt_wr(vt.se, VT_TX_PACK1, VT_PACK1);
++	vt_wr(vt.se, VT_RX_PACK0, VT_PACK0);
++	vt_wr(vt.se, VT_RX_PACK1, VT_PACK1);
++	vt_wr(vt.se, VT_TX_WM, 0);
++	vt_wr(vt.se, VT_RX_WM, 0);
++	vt_wr(vt.se, VT_RX_RFR_WM, vt.rx_depth - 2u);
++	vt_wr(vt.se, VT_M_IRQ_EN, VT_M_EVENTS);
++	if (vt_rd(vt.se, VT_STATUS) & VT_ACTIVE) {
++		return false;
++	}
++	tx = VT_TX_WORDS(vt_rd(vt.se, VT_TX_STATUS));
++	rx = VT_RX_WORDS(vt_rd(vt.se, VT_RX_STATUS));
++	if (tx || rx) {
++		/* No speculative draining of a previous owner's data. */
++		printf("VENUS TOUCH: residual GENI FIFO tx=%u rx=%u; stop\n", tx, rx);
++		return false;
++	}
++	vt.spi_ready = true;
++	printf("VENUS TOUCH: FIFO configured mclk=%#x sel=%#x packs=%#x/%#x\n",
++	    vt_rd(vt.se, VT_M_CLK_CFG), vt_rd(vt.se, VT_CLK_SEL),
++	    vt_rd(vt.se, VT_TX_PACK0), vt_rd(vt.se, VT_TX_PACK1));
++	return true;
++}
++
++/* Only called for a command started by this worker. Never abort on entry. */
++static void
++vt_abort_owned_command(void)
++{
++	bool stopped;
++	vt_wr(vt.se, VT_M_CTRL, VT_ABORT);
++	stopped = vt_wait_clear(vt.se, VT_STATUS, VT_ACTIVE);
++	vt_wr(vt.se, VT_M_IRQ_CLEAR, 0xffffffffu);
++	if (stopped) {
++		/* GENI force-default releases outputs; no command sent to ST. */
++		vt_wr(vt.se, VT_FORCE_DEFAULT, 1u);
++	}
++	vt.fragment_held = false;
++	vt.faulted = true;
++	printf("VENUS TOUCH: abort own SPI command stopped=%u status=%#x\n",
++	    stopped, vt_rd(vt.se, VT_STATUS));
++}
++
++/*
++ * One GENI TX-only or RX-only operation. A retained-CS TX header followed
++ * by RX matches fts_writeRead()'s two-transfer SPI message. The non-final
++ * operation uses FRAGMENTATION, exactly as Linux setup_fifo_xfer().
++ */
++static bool
++vt_transfer(unsigned opcode, const uint8_t *tx, uint8_t *rx,
++    unsigned size, bool keep_cs)
++{
++	unsigned tx_pos = 0, rx_pos = 0;
++	uint32_t irq = 0;
++	uint32_t old_tx, old_rx;
++	uint64_t deadline;
++	bool done = false;
++	if (!vt.spi_ready || vt.faulted || size == 0 || size > VT_MAX_REPLY ||
++	    vt.transfers >= VT_MAX_TRANSFERS ||
++	    (opcode != VT_TX_ONLY && opcode != VT_RX_ONLY) ||
++	    (opcode == VT_TX_ONLY && !tx) || (opcode == VT_RX_ONLY && !rx)) {
++		return false;
++	}
++	if (vt_rd(vt.se, VT_STATUS) & VT_ACTIVE) {
++		printf("VENUS TOUCH: SPI entry busy, no command issued\n");
++		vt.faulted = true;
++		return false;
++	}
++	old_tx = VT_TX_WORDS(vt_rd(vt.se, VT_TX_STATUS));
++	old_rx = VT_RX_WORDS(vt_rd(vt.se, VT_RX_STATUS));
++	if (old_tx || old_rx) {
++		printf("VENUS TOUCH: SPI entry FIFO nonempty tx=%u rx=%u\n", old_tx, old_rx);
++		vt.faulted = true;
++		return false;
++	}
++	vt_wr(vt.se, VT_M_IRQ_CLEAR, 0xffffffffu);
++	vt_wr(vt.se, VT_SPI_TX_LEN, opcode == VT_TX_ONLY ? size : 0u);
++	vt_wr(vt.se, VT_SPI_RX_LEN, opcode == VT_RX_ONLY ? size : 0u);
++	clock_interval_to_deadline(VT_XFER_MS, NSEC_PER_MSEC, &deadline);
++	vt.transfers++;
++	vt_wr(vt.se, VT_M_CMD, (opcode << VT_OPCODE_SHIFT) | (keep_cs ? VT_FRAGMENT : 0u));
++	for (unsigned polls = 0; polls < VT_XFER_POLLS; ++polls) {
++		bool all_data;
++		uint32_t handled_fifo;
++		irq = vt_rd(vt.se, VT_M_IRQ);
++		if (irq & VT_ERRORS) {
++			break;
++		}
++		if (opcode == VT_TX_ONLY && tx_pos < size) {
++			uint32_t words = VT_TX_WORDS(vt_rd(vt.se, VT_TX_STATUS));
++			unsigned free_words;
++			if (words > vt.tx_depth) {
++				break;
++			}
++			free_words = vt.tx_depth - words;
++			for (unsigned w = 0; w < free_words && tx_pos < size; ++w) {
++				uint32_t value = 0;
++				for (unsigned b = 0; b < 4u && tx_pos < size; ++b) {
++					value |= (uint32_t)tx[tx_pos++] << (8u * b);
++				}
++				vt_wr(vt.se, VT_TX_FIFO, value);
++			}
++		}
++		if (opcode == VT_RX_ONLY) {
++			uint32_t status = vt_rd(vt.se, VT_RX_STATUS);
++			unsigned words = VT_RX_WORDS(status);
++			unsigned last = VT_RX_VALID(status);
++			if (words > vt.rx_depth || ((status & VT_RX_LAST) && last > 4u)) {
++				break;
++			}
++			for (unsigned w = 0; w < words; ++w) {
++				unsigned valid = 4u;
++				uint32_t value;
++				if (w + 1u == words && (status & VT_RX_LAST) && last != 0u) {
++					valid = last;
++				}
++				if (valid > size - rx_pos) {
++					printf("VENUS TOUCH: unexpected RX length pos=%u valid=%u wanted=%u\n",
++					    rx_pos, valid, size);
++					vt_abort_owned_command();
++					return false;
++				}
++				value = vt_rd(vt.se, VT_RX_FIFO);
++				for (unsigned b = 0; b < valid; ++b) {
++					rx[rx_pos++] = (uint8_t)(value >> (8u * b));
++				}
++			}
++		}
++		irq = vt_rd(vt.se, VT_M_IRQ);
++		if (irq & VT_ERRORS) {
++			break;
++		}
++		if (irq & VT_DONE) {
++			done = true;
++		}
++		/* Linux acks serviced FIFO indications on every IRQ. Even while
++		 * polling, clear these latched bits after servicing their FIFOs;
++		 * retain DONE/error until completion or the abort path handles it. */
++		handled_fifo = irq & (VT_RX_EVENTS | VT_TX_EVENT);
++		if (handled_fifo) {
++			vt_wr(vt.se, VT_M_IRQ_CLEAR, handled_fifo);
++		}
++		all_data = opcode == VT_TX_ONLY ? tx_pos == size : rx_pos == size;
++		if (done && all_data && !(vt_rd(vt.se, VT_STATUS) & VT_ACTIVE)) {
++			vt_wr(vt.se, VT_M_IRQ_CLEAR, 0xffffffffu);
++			vt.fragment_held = keep_cs;
++			return true;
++		}
++		if (mach_absolute_time() >= deadline) {
++			break;
++		}
++		delay(1);
++	}
++	printf("VENUS TOUCH: SPI failure op=%u len=%u tx=%u rx=%u done=%u irq=%#x\n",
++	    opcode, size, tx_pos, rx_pos, done, irq);
++	vt_abort_owned_command();
++	return false;
++}
++
++static bool
++vt_st_read(const uint8_t *command, unsigned command_size,
++    uint8_t *out, unsigned size)
++{
++	uint8_t reply[VT_MAX_REPLY];
++	if (!command || !out || size == 0 || size + 1u > sizeof(reply) ||
++	    command_size == 0 || command_size > 5u) {
++		return false;
++	}
++	if (!vt_transfer(VT_TX_ONLY, command, NULL, command_size, true) ||
++	    !vt_transfer(VT_RX_ONLY, NULL, reply, size + 1u, false)) {
++		return false;
++	}
++	/* Source SPI_DELAY_CS is 10 us; no next message before this interval. */
++	delay(10);
++	for (unsigned i = 0; i < size; ++i) {
++		out[i] = reply[i + 1u];
++	}
++	return true;
++}
++
++static bool
++vt_st_fifo(uint8_t *events, unsigned count)
++{
++	static const uint8_t command[] = {0x87};
++	if (count == 0 || count > 31u) {
++		return false;
++	}
++	return vt_st_read(command, sizeof(command), events, count * 8u);
++}
++
++static bool
++vt_power_visibly_off(unsigned pin)
++{
++	uint32_t cfg = vt_rd(vt.tlmm, VT_PIN_CFG(pin));
++	uint32_t io = vt_rd(vt.tlmm, VT_PIN_IO(pin));
++	return !(cfg & VT_PIN_FUNC_MASK) && (cfg & VT_PIN_OE) && !(io & VT_PIN_OUT);
++}
++
++static bool
++vt_reset_explicit(void)
++{
++	uint32_t cfg, io, target;
++	uint64_t deadline;
++	uint8_t event[8];
++	if (vt.stage != 3u || vt.reset != 1u) {
++		return true;
++	}
++	cfg = vt_rd(vt.tlmm, VT_PIN_CFG(VT_RESET_GPIO));
++	io = vt_rd(vt.tlmm, VT_PIN_IO(VT_RESET_GPIO));
++	if (cfg == 0xffffffffu) {
++		return false;
++	}
++	target = (cfg & ~VT_PIN_CFG_MASK) | VT_PIN_OE | (3u << 6);
++	if (cfg & (1u << 11)) {
++		target |= 1u << 12;
++	}
++	printf("VENUS TOUCH: explicit stage3 GPIO22 reset, low10ms then high; no power rail writes\n");
++	vt_wr(vt.tlmm, VT_PIN_IO(VT_RESET_GPIO), io & ~VT_PIN_OUT);
++	vt_wr(vt.tlmm, VT_PIN_CFG(VT_RESET_GPIO), target);
++	vt_sleep(10);
++	vt_wr(vt.tlmm, VT_PIN_IO(VT_RESET_GPIO), io | VT_PIN_OUT);
++	vt_sleep(10);
++	clock_interval_to_deadline(1500, NSEC_PER_MSEC, &deadline);
++	for (unsigned attempt = 0; attempt < 100u; ++attempt) {
++		if (!vt_st_fifo(event, 1u)) {
++			return false;
++		}
++		if (event[0] == 0x03) {
++			vt_hex("controller-ready", event, sizeof(event));
++			return true;
++		}
++		if (attempt < 3u) {
++			vt_hex("reset-wait", event, sizeof(event));
++		}
++		if (mach_absolute_time() >= deadline) {
++			break;
++		}
++		vt_sleep(10);
++	}
++	printf("VENUS TOUCH: controller-ready timeout after explicit reset\n");
++	return false;
++}
++
++static bool
++vt_probe_identity(void)
++{
++	static const uint8_t id_command[] = {0xfb, 0x20, 0x00, 0x00, 0x00};
++	static const uint8_t sys_command[] = {0xa7, 0x00, 0x00};
++	uint8_t second_id[2];
++	uint16_t fw, cfg;
++	printf("VENUS TOUCH: stage2 before ST read-only FB chip ID\n");
++	if (!vt_st_read(id_command, sizeof(id_command), vt.id, sizeof(vt.id))) {
++		return false;
++	}
++	vt_sleep(10);
++	if (!vt_st_read(id_command, sizeof(id_command), second_id, sizeof(second_id))) {
++		return false;
++	}
++	vt.id_valid = vt.id[0] == second_id[0] && vt.id[1] == second_id[1] &&
++	    !((vt.id[0] == 0 && vt.id[1] == 0) ||
++	    (vt.id[0] == 0xff && vt.id[1] == 0xff));
++	printf("VENUS TOUCH: actual ID bytes=%02x %02x le16=%04x repeat=%02x %02x stable_nonempty=%u (no compiled-ID gate)\n",
++	    vt.id[0], vt.id[1], vt_le16(vt.id), second_id[0], second_id[1], vt.id_valid);
++	printf("VENUS TOUCH: stage2 before ST read-only A7 cached sysinfo (no reload)\n");
++	if (!vt_st_read(sys_command, sizeof(sys_command), vt.sysinfo, sizeof(vt.sysinfo))) {
++		return false;
++	}
++	vt_hex("sysinfo", vt.sysinfo, sizeof(vt.sysinfo));
++	vt.sysinfo_valid = vt.sysinfo[0] == 0xa5 && vt.sysinfo[1] == 0x01;
++	if (!vt.sysinfo_valid) {
++		printf("VENUS TOUCH: cached host data is not A5/01 sysinfo: %02x/%02x; no automatic reload/reset\n",
++		    vt.sysinfo[0], vt.sysinfo[1]);
++		return true; /* Probe completed, contents explicitly not accepted. */
++	}
++	fw = vt_le16(vt.sysinfo + 16);
++	cfg = vt_le16(vt.sysinfo + 20);
++	printf("VENUS TOUCH: sys chip0=%04x ver=%04x chip1=%04x ver=%04x fw=%04x cfg=%04x svn=%04x protocol=%02x\n",
++	    vt_le16(vt.sysinfo + 10), vt_le16(vt.sysinfo + 8),
++	    vt_le16(vt.sysinfo + 14), vt_le16(vt.sysinfo + 12), fw, cfg,
++	    vt_le16(vt.sysinfo + 18), vt.sysinfo[31]);
++	printf("VENUS TOUCH: sys internal_res=%u/%u tx/rx=%u/%u; raw event bounds remain DT 1440/3200, no axis swap\n",
++	    vt_le16(vt.sysinfo + 80), vt_le16(vt.sysinfo + 82), vt.sysinfo[84], vt.sysinfo[85]);
++	vt.reference_fw = fw == 0x0084u && cfg == 0x0048u && vt.sysinfo[31] == 0;
++	printf("VENUS TOUCH: resident FW matches captured protocol/version=%u\n", vt.reference_fw);
++	return true;
++}
++
++static void
++vt_emit(void *context, unsigned slot, int down, unsigned x, unsigned y)
++{
++	uint16_t bit = (uint16_t)(1u << slot);
++	bool was_down = (vt.emitted_mask & bit) != 0;
++	(void)context;
++	if (!sweet_hid_touch_ready()) {
++		vt.callback_dropped++;
++		/* Clear the service's retained slot even if its last consumer closed.
++		 * sweet_hid_touch itself safely checks that the service exists. */
++		if (!down) {
++			vt.emitted_mask &= (uint16_t)~bit;
++			sweet_hid_touch((int)slot, 0, (int)x, (int)y);
++		}
++		return;
++	}
++	if (down) {
++		vt.emitted_mask |= bit;
++		if (was_down) {
++			vt.callback_move++;
++		} else {
++			vt.callback_down++;
++		}
++	} else {
++		vt.emitted_mask &= (uint16_t)~bit;
++		vt.callback_up++;
++	}
++	if ((!down || !was_down) && vt.contact_logs < VT_CONTACT_LOG_MAX) {
++		printf("VENUS TOUCH: HID %s slot=%u x=%u y=%u\n", down ? "down" : "up", slot, x, y);
++		vt.contact_logs++;
++	}
++	sweet_hid_touch((int)slot, down, (int)x, (int)y);
++}
++
++static bool
++vt_wait_hid(void)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(120000, NSEC_PER_MSEC, &deadline);
++	for (unsigned attempt = 0; attempt < 1200u; ++attempt) {
++		if (sweet_hid_touch_ready()) {
++			return true;
++		}
++		if (mach_absolute_time() >= deadline) {
++			break;
++		}
++		vt_sleep(100);
++	}
++	printf("VENUS TOUCH: HID consumer not ready within120s; no scan enabled\n");
++	return false;
++}
++
++static bool
++vt_read_batch(uint8_t *events, unsigned *size)
++{
++	unsigned remaining = 0;
++	if (!vt_st_fifo(events, 1u) || !venus_fts_remaining(events, 8u, &remaining)) {
++		return false;
++	}
++	if (remaining > 31u) {
++		return false;
++	}
++	if (remaining && !vt_st_fifo(events + 8u, remaining)) {
++		return false;
++	}
++	*size = (remaining + 1u) * 8u;
++	return true;
++}
++
++static void
++vt_event_loop(void)
++{
++	static const uint8_t sense_on[] = {0xa0, 0x00, 0x01};
++	uint8_t events[VENUS_FTS_FIFO_DEPTH * VENUS_FTS_EVENT_SIZE];
++	unsigned size, processed, malformed = 0;
++	unsigned irq_cfg, periodic, max_looks;
++	bool empty = false, use_irq;
++	uint64_t deadline;
++	if (!vt.id_valid || !vt.sysinfo_valid || !vt.reference_fw || !vt_wait_hid()) {
++		printf("VENUS TOUCH: stage3 identity/sysinfo/HID precondition failed; no sensing command\n");
++		return;
++	}
++	if (!venus_fts_init(&vt.parser, 1440u, 3200u, vt_emit, NULL)) {
++		return;
++	}
++	/* Remove a finite amount of old, untracked FIFO state before scanning.
++	 * Old touches are not forwarded; stationary contacts can yield motion
++	 * after scan resumes. No reset, calibration or flash recovery is tried. */
++	for (unsigned drain = 0; drain < 4u; ++drain) {
++		if (!vt_read_batch(events, &size)) {
++			goto out;
++		}
++		if (events[0] == 0) {
++			empty = true;
++			break;
++		}
++	}
++	if (!empty) {
++		printf("VENUS TOUCH: pre-scan FIFO did not become empty in4 batches; stop\n");
++		goto out;
++	}
++	printf("VENUS TOUCH: stage3 before resident-FW scan A0 00 01\n");
++	if (!vt_transfer(VT_TX_ONLY, sense_on, NULL, sizeof(sense_on), false)) {
++		goto out;
++	}
++	delay(10);
++	irq_cfg = vt_rd(vt.tlmm, VT_PIN_CFG(VT_IRQ_GPIO));
++	use_irq = !(irq_cfg & (VT_PIN_FUNC_MASK | VT_PIN_OE));
++	periodic = (32u + vt.poll_ms - 1u) / vt.poll_ms;
++	if (!periodic) {
++		periodic = 1u;
++	}
++	max_looks = vt.seconds * 1000u / vt.poll_ms;
++	clock_interval_to_deadline(vt.seconds * 1000u, NSEC_PER_MSEC, &deadline);
++	printf("VENUS TOUCH: bounded event loop seconds=%u poll_ms=%u irq23_low=%u fallback_ms=%u\n",
++	    vt.seconds, vt.poll_ms, use_irq, periodic * vt.poll_ms);
++	for (unsigned look = 0; look < max_looks; ++look) {
++		bool irq_low;
++		if (mach_absolute_time() >= deadline || vt.faulted) {
++			break;
++		}
++		if (!sweet_hid_touch_ready()) {
++			printf("VENUS TOUCH: HID consumer became unavailable; stop\n");
++			break;
++		}
++		irq_low = !(vt_rd(vt.tlmm, VT_PIN_IO(VT_IRQ_GPIO)) & VT_PIN_IN);
++		if (!use_irq || irq_low || look % periodic == 0u) {
++			unsigned result;
++			if (!vt_read_batch(events, &size)) {
++				printf("VENUS TOUCH: event FIFO transfer loss; release tracked slots and stop\n");
++				break;
++			}
++			vt.batches++;
++			if (events[0] != 0 && vt.raw_logs < VT_RAW_LOG_MAX) {
++				vt_hex("event-first", events, 8u);
++				vt.raw_logs++;
++			}
++			result = venus_fts_process_batch(&vt.parser, events, size, &processed);
++			vt.records += processed;
++			if (result & (VENUS_FTS_RESET | VENUS_FTS_ERROR)) {
++				printf("VENUS TOUCH: controller reset/error result=%#x; stop, no automatic reinit\n", result);
++				break;
++			}
++			if (result & VENUS_FTS_MALFORMED) {
++				venus_fts_release_all(&vt.parser);
++				if (++malformed >= 3u) {
++					printf("VENUS TOUCH: three malformed batches; stop\n");
++					break;
++				}
++			}
++			if (vt.callback_dropped) {
++				printf("VENUS TOUCH: HID callback was dropped; stop\n");
++				break;
++			}
++		}
++		vt_sleep(vt.poll_ms);
++	}
++out:
++	venus_fts_release_all(&vt.parser);
++	printf("VENUS TOUCH: event end batches=%u records=%u down=%u move=%u up=%u dropped=%u\n",
++	    vt.batches, vt.records, vt.callback_down, vt.callback_move,
++	    vt.callback_up, vt.callback_dropped);
++}
++
++static void
++vt_worker(void *argument, wait_result_t wait_result)
++{
++	bool clocks_ready;
++	(void)argument;
++	(void)wait_result;
++	vt_sleep(vt.start_delay * 1000u);
++	printf("VENUS TOUCH: start stage%u after%us, separate Venus worker\n", vt.stage, vt.start_delay);
++	printf("VENUS TOUCH: before GCC mapping/read @%#x\n", VT_GCC_PA);
++	vt.gcc = ml_io_map(VT_GCC_PA, VT_GCC_SIZE);
++	if (!vt.gcc) {
++		goto out;
++	}
++	clocks_ready = vt_clocks_readable(true);
++	printf("VENUS TOUCH: before Lahaina TLMM mapping @%#x\n", VT_TLMM_PA);
++	vt.tlmm = ml_io_map(VT_TLMM_PA, VT_TLMM_SIZE);
++	if (!vt.tlmm) {
++		goto out;
++	}
++	vt_gpio_snapshot();
++	if (vt.stage == 1u) {
++		if (clocks_ready) {
++			(void)vt_map_and_read_se();
++		} else {
++			printf("VENUS TOUCH: stage1 skipped SE/WRAP because clock conditions are insufficient; zero MMIO writes\n");
++		}
++		goto out;
++	}
++	/* Do not drive SPI into a controller whose observed enable is low. */
++	if (vt_power_visibly_off(VT_AVDD_GPIO)) {
++		printf("VENUS TOUCH: GPIO132 AVDD-enable is visibly low; cannot reproduce power, stop without changing it\n");
++		goto out;
++	}
++	if (vt_power_visibly_off(VT_RESET_GPIO) && !(vt.stage == 3u && vt.reset == 1u)) {
++		printf("VENUS TOUCH: reset22 held low; no implicit reset/power write\n");
++		goto out;
++	}
++	/* If already readable, never change an actively running SE's clock. */
++	if (clocks_ready && !vt_map_and_read_se()) {
++		goto out;
++	}
++	if (!vt_enable_clocks() || !vt_map_and_read_se() ||
++	    !vt_mux_spi() || !vt_spi_setup()) {
++		goto out;
++	}
++	if (!vt_reset_explicit() || !vt_probe_identity()) {
++		goto out;
++	}
++	if (vt.stage == 3u) {
++		vt_event_loop();
++	}
++out:
++	/* Never remove shared AHB votes, alter rails, or retry indefinitely. */
++	if (vt.spi_ready && vt.fragment_held) {
++		/* A failure before the RX phase may leave our own TX header holding
++		 * CS. Restore idle outputs only if the sequencer is already idle. */
++		if (!(vt_rd(vt.se, VT_STATUS) & VT_ACTIVE)) {
++			vt_wr(vt.se, VT_FORCE_DEFAULT, 1u);
++			vt.fragment_held = false;
++		} else {
++			printf("VENUS TOUCH: held-CS cleanup skipped: SE active\n");
++		}
++	}
++	printf("VENUS TOUCH: worker stopped stage%u transfers=%u fault=%u; hardware acceptance pending\n",
++	    vt.stage, vt.transfers, vt.faulted);
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++venus_touch_init(void)
++{
++	int venus = 0, enabled = 0;
++	thread_t thread;
++	kern_return_t kr;
++	if (vt.started) {
++		return;
++	}
++	vt.started = true;
++	(void)PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	(void)PE_parse_boot_argn("venustouch", &enabled, sizeof(enabled));
++	if (venus != 1 || enabled != 1) {
++		printf("VENUS TOUCH: disabled (requires venus=1 venustouch=1)\n");
++		return;
++	}
++	vt.stage = 1u;
++	vt.start_delay = 20u;
++	vt.div = 4u;
++	vt.poll_ms = 8u;
++	vt.seconds = 600u;
++	vt.reset = 0u;
++	(void)PE_parse_boot_argn("venustouchstage", &vt.stage, sizeof(vt.stage));
++	(void)PE_parse_boot_argn("venustouchdelay", &vt.start_delay, sizeof(vt.start_delay));
++	(void)PE_parse_boot_argn("venustouchdiv", &vt.div, sizeof(vt.div));
++	(void)PE_parse_boot_argn("venustouchpoll", &vt.poll_ms, sizeof(vt.poll_ms));
++	(void)PE_parse_boot_argn("venustouchseconds", &vt.seconds, sizeof(vt.seconds));
++	(void)PE_parse_boot_argn("venustouchreset", &vt.reset, sizeof(vt.reset));
++	if (vt.stage < 1u || vt.stage > 3u || vt.start_delay < 20u ||
++	    vt.start_delay > 120u || vt.div < 3u || vt.div > 64u ||
++	    vt.poll_ms < 4u || vt.poll_ms > 100u || vt.seconds < 30u ||
++	    vt.seconds > 3600u || vt.reset > 1u || (vt.reset && vt.stage != 3u)) {
++		printf("VENUS TOUCH: invalid/out-of-stage boot argument; worker not started\n");
++		return;
++	}
++	kr = kernel_thread_start(vt_worker, NULL, &thread);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("VENUS TOUCH: kernel_thread_start failed %d\n", kr);
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET || VENUS_TOUCH_HOST_TEST */
+--- /dev/null
++++ b/bsd/dev/venus_fts_events.c
+@@ -0,0 +1,188 @@
++#include "venus_fts_events.h"
++
++static int
++venus_fts_valid(const struct venus_fts_state *state)
++{
++	return state && state->emit && state->width && state->height &&
++	    state->width <= VENUS_FTS_COORD_LIMIT &&
++	    state->height <= VENUS_FTS_COORD_LIMIT;
++}
++
++int
++venus_fts_init(struct venus_fts_state *state, unsigned width,
++    unsigned height, venus_fts_emit_fn emit, void *context)
++{
++	unsigned i;
++
++	if (!state) {
++		return 0;
++	}
++	state->width = 0;
++	state->height = 0;
++	state->active_mask = 0;
++	state->skip_extension = 0;
++	state->emit = 0;
++	state->context = 0;
++	for (i = 0; i < VENUS_FTS_CONTACTS; ++i) {
++		state->slots[i].x = 0;
++		state->slots[i].y = 0;
++	}
++	if (!width || !height || width > VENUS_FTS_COORD_LIMIT ||
++	    height > VENUS_FTS_COORD_LIMIT || !emit) {
++		return 0;
++	}
++	state->width = (uint16_t)width;
++	state->height = (uint16_t)height;
++	state->emit = emit;
++	state->context = context;
++	return 1;
++}
++
++int
++venus_fts_remaining(const uint8_t *event, unsigned size, unsigned *remaining)
++{
++	if (!event || size != VENUS_FTS_EVENT_SIZE || !remaining) {
++		return 0;
++	}
++	*remaining = event[7] & 0x1fu;
++	return 1;
++}
++
++static unsigned
++venus_fts_release_slot(struct venus_fts_state *state, unsigned slot)
++{
++	uint16_t bit = (uint16_t)(1u << slot);
++
++	if (!(state->active_mask & bit)) {
++		return 0;
++	}
++	state->active_mask &= (uint16_t)~bit;
++	state->emit(state->context, slot, 0, state->slots[slot].x,
++	    state->slots[slot].y);
++	return 1;
++}
++
++unsigned
++venus_fts_release_all(struct venus_fts_state *state)
++{
++	unsigned slot, released = 0;
++
++	if (!venus_fts_valid(state)) {
++		return 0;
++	}
++	state->skip_extension = 0;
++	for (slot = 0; slot < VENUS_FTS_CONTACTS; ++slot) {
++		released += venus_fts_release_slot(state, slot);
++	}
++	return released;
++}
++
++unsigned
++venus_fts_process_event(struct venus_fts_state *state, const uint8_t *event,
++    unsigned size)
++{
++	unsigned event_class, slot, type, x, y, result;
++	uint16_t bit;
++
++	if (!venus_fts_valid(state) || !event || size != VENUS_FTS_EVENT_SIZE) {
++		return VENUS_FTS_MALFORMED;
++	}
++	/*
++	 * Xiaomi's 53 02 18 user report occupies a second FIFO record. That
++	 * continuation is data even if its first byte resembles a contact.
++	 * This state intentionally spans drain batches, as in both Linux trees.
++	 */
++	if (state->skip_extension) {
++		state->skip_extension = 0;
++		return VENUS_FTS_IGNORED;
++	}
++	if (event[0] == 0) {
++		return VENUS_FTS_NOEVENT;
++	}
++	if (event[0] == 0x03) {
++		return VENUS_FTS_RESET |
++		    (venus_fts_release_all(state) ? VENUS_FTS_EMITTED : 0);
++	}
++	event_class = event[0] >> 4;
++	if (event_class == 0x0f) {
++		return VENUS_FTS_ERROR |
++		    (venus_fts_release_all(state) ? VENUS_FTS_EMITTED : 0);
++	}
++	if (event_class < 1 || event_class > 3) {
++		if (event[0] == 0x53 && event[1] == 0x02 && event[2] == 0x18) {
++			state->skip_extension = 1;
++		}
++		return VENUS_FTS_IGNORED;
++	}
++	/* Bits 2..3 carry area, but contact type markers retain low bits 0b11. */
++	if ((event[0] & 3u) != 3u) {
++		return VENUS_FTS_MALFORMED;
++	}
++	slot = event[1] >> 4;
++	type = event[1] & 0x0fu;
++	if (slot >= VENUS_FTS_CONTACTS) {
++		return VENUS_FTS_MALFORMED | VENUS_FTS_BAD_ID;
++	}
++	result = VENUS_FTS_CONTACT;
++	if (type != 1 && type != 2) {
++		result |= VENUS_FTS_UNSUPPORTED;
++	}
++	if (event_class == 3 || (result & VENUS_FTS_UNSUPPORTED)) {
++		return result | (venus_fts_release_slot(state, slot) ?
++		    VENUS_FTS_EMITTED : VENUS_FTS_IGNORED);
++	}
++
++	x = ((unsigned)(event[3] & 0x0fu) << 8) | event[2];
++	y = ((unsigned)event[4] << 4) | (event[3] >> 4);
++	if (x >= state->width) {
++		x = state->width - 1u;
++		result |= VENUS_FTS_CLAMPED;
++	}
++	if (y >= state->height) {
++		y = state->height - 1u;
++		result |= VENUS_FTS_CLAMPED;
++	}
++	bit = (uint16_t)(1u << slot);
++	if ((state->active_mask & bit) && state->slots[slot].x == x &&
++	    state->slots[slot].y == y) {
++		return result | VENUS_FTS_IGNORED;
++	}
++	state->slots[slot].x = (uint16_t)x;
++	state->slots[slot].y = (uint16_t)y;
++	state->active_mask |= bit;
++	state->emit(state->context, slot, 1, x, y);
++	return result | VENUS_FTS_EMITTED;
++}
++
++unsigned
++venus_fts_process_batch(struct venus_fts_state *state, const uint8_t *events,
++    unsigned size, unsigned *processed)
++{
++	unsigned remaining, count, i, result = 0;
++
++	if (processed) {
++		*processed = 0;
++	}
++	if (!venus_fts_valid(state) || !events || size == 0 ||
++	    size > VENUS_FTS_FIFO_DEPTH * VENUS_FTS_EVENT_SIZE ||
++	    size % VENUS_FTS_EVENT_SIZE != 0 ||
++	    !venus_fts_remaining(events, VENUS_FTS_EVENT_SIZE, &remaining)) {
++		return VENUS_FTS_MALFORMED;
++	}
++	count = size / VENUS_FTS_EVENT_SIZE;
++	if (count != remaining + 1u) {
++		return VENUS_FTS_MALFORMED;
++	}
++	for (i = 0; i < count; ++i) {
++		unsigned current = venus_fts_process_event(state,
++		    events + i * VENUS_FTS_EVENT_SIZE, VENUS_FTS_EVENT_SIZE);
++		result |= current;
++		if (processed) {
++			*processed = i + 1u;
++		}
++		if (current & (VENUS_FTS_NOEVENT | VENUS_FTS_RESET | VENUS_FTS_ERROR)) {
++			break;
++		}
++	}
++	return result;
++}
+--- /dev/null
++++ b/bsd/dev/venus_fts_events.h
+@@ -0,0 +1,103 @@
++/*
++ * Pure, allocation-free parser for the Venus ST FTS normal 12-bit event
++ * format. No SPI, MMIO, firmware, timing or HID dependencies.
++ *
++ * One serialized caller owns each state. emit() runs synchronously and
++ * must not re-enter the parser. Set up the HID consumer before starting
++ * input; an emitter that silently drops events will lose slot state.
++ */
++#ifndef VENUS_FTS_EVENTS_H
++#define VENUS_FTS_EVENTS_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define VENUS_FTS_EVENT_SIZE 8u
++#define VENUS_FTS_FIFO_DEPTH 32u
++#define VENUS_FTS_CONTACTS 10u
++#define VENUS_FTS_COORD_LIMIT 4096u
++
++typedef void (*venus_fts_emit_fn)(void *context, unsigned slot, int down,
++    unsigned x, unsigned y);
++
++struct venus_fts_slot {
++	uint16_t x, y;
++};
++
++struct venus_fts_state {
++	uint16_t width, height;
++	uint16_t active_mask;
++	uint8_t skip_extension;
++	struct venus_fts_slot slots[VENUS_FTS_CONTACTS];
++	venus_fts_emit_fn emit;
++	void *context;
++};
++
++enum venus_fts_result {
++	VENUS_FTS_CONTACT = 1u << 0,   /* Recognized ordinary contact record. */
++	VENUS_FTS_EMITTED = 1u << 1,   /* One or more callbacks were delivered. */
++	VENUS_FTS_NOEVENT = 1u << 2,
++	VENUS_FTS_IGNORED = 1u << 3,
++	VENUS_FTS_UNSUPPORTED = 1u << 4,
++	VENUS_FTS_MALFORMED = 1u << 5,
++	VENUS_FTS_RESET = 1u << 6,
++	VENUS_FTS_ERROR = 1u << 7,
++	VENUS_FTS_CLAMPED = 1u << 8,
++	VENUS_FTS_BAD_ID = 1u << 9
++};
++
++/*
++ * Width/height are sample counts, e.g. 1440 and 3200, not inclusive maxima.
++ * The normal format supports at most 4096 samples per axis. init() clears
++ * the state even on failure; release live contacts before reinitializing.
++ */
++int venus_fts_init(struct venus_fts_state *state, unsigned width,
++    unsigned height, venus_fts_emit_fn emit, void *context);
++
++/*
++ * Supply one exactly 8-byte event with the SPI dummy byte already removed.
++ * The count is the low five bits of byte 7 (0..31), as in the Linux driver.
++ * Do not infer the count from byte 0: an FOD continuation can start with
++ * zero even when more records follow. Invalid arguments return 0 and do
++ * not change *remaining.
++ */
++int venus_fts_remaining(const uint8_t *event, unsigned size,
++    unsigned *remaining);
++
++/* Releases only known active slots, retains last coordinates, clears FOD
++ * continuation state, and returns the number of up callbacks emitted.
++ * The transport must call this when FIFO data is lost or it stops input.
++ */
++unsigned venus_fts_release_all(struct venus_fts_state *state);
++
++/*
++ * Finger (1) and glove (2) are supported. Enter/motion records establish
++ * real contact state; repeated unchanged records do not emit callbacks.
++ * Unsupported types never establish contacts and release that slot if it
++ * was active. Leave releases an active valid slot regardless of its type.
++ * Reset and every controller-error event release all known contacts.
++ * User gestures/status/debug events never generate contacts or keys.
++ */
++unsigned venus_fts_process_event(struct venus_fts_state *state,
++    const uint8_t *event, unsigned size);
++
++/*
++ * Supply the complete first-event-plus-advertised-tail read, at most 32
++ * records, with all SPI dummy bytes removed. A truncated/oversized/count-
++ * mismatched buffer is rejected before any callbacks. Such transport
++ * loss still requires release_all() by the caller. Stops on no-event,
++ * reset or error; trailing records after reset/error must be discarded.
++ * Other malformed/unsupported records are ignored in order so a valid
++ * later leave can still be processed. *processed counts consumed records.
++ */
++unsigned venus_fts_process_batch(struct venus_fts_state *state,
++    const uint8_t *events, unsigned size, unsigned *processed);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* VENUS_FTS_EVENTS_H */
+--- /dev/null
++++ b/iokit/Kernel/arm/hid/SweetTouchGeometry.h
+@@ -0,0 +1,105 @@
++/*
++ * Pure geometry used by SweetHIDTouch and host tests.
++ *
++ * Keep the canvas selection identical to AppleCLCD::start() in
++ * SweetFramebuffer.cpp: pad to 1125x2436 only when both panel axes fit
++ * and sweetfb_native is false. No axis swap, rotation or physical-size
++ * assumption is made here.
++ */
++#ifndef SWEET_TOUCH_GEOMETRY_H
++#define SWEET_TOUCH_GEOMETRY_H
++
++#include <stdint.h>
++
++#define SWEET_TOUCH_DEFAULT_W 1080
++#define SWEET_TOUCH_DEFAULT_H 2400
++#define SWEET_TOUCH_CANVAS_W 1125
++#define SWEET_TOUCH_CANVAS_H 2436
++#define SWEET_TOUCH_EDGE_DEFAULT 48
++
++struct sweet_touch_geometry {
++	int32_t panel_w, panel_h;
++	int32_t logical_w, logical_h;
++	int32_t off_x, off_y;
++	int32_t edge_x, edge_y;
++};
++
++struct sweet_touch_point {
++	int32_t x, y;
++	int32_t nx, ny; /* 16.16 normalized position, as used by IOFixed. */
++	int from_edge;
++};
++
++/* Failure leaves *geometry unchanged; callers must check the result. */
++static inline int
++sweet_touch_geometry_init(struct sweet_touch_geometry *geometry,
++    uint64_t panel_w, uint64_t panel_h, int native)
++{
++	struct sweet_touch_geometry value;
++
++	if (!geometry || !panel_w || !panel_h ||
++	    panel_w > INT32_MAX || panel_h > INT32_MAX) {
++		return 0;
++	}
++	value.panel_w = (int32_t)panel_w;
++	value.panel_h = (int32_t)panel_h;
++	value.logical_w = value.panel_w;
++	value.logical_h = value.panel_h;
++	if (!native && value.panel_w <= SWEET_TOUCH_CANVAS_W &&
++	    value.panel_h <= SWEET_TOUCH_CANVAS_H) {
++		value.logical_w = SWEET_TOUCH_CANVAS_W;
++		value.logical_h = SWEET_TOUCH_CANVAS_H;
++	}
++	value.off_x = (value.logical_w - value.panel_w) / 2;
++	value.off_y = (value.logical_h - value.panel_h) / 2;
++	/*
++	 * Preserve Apollo's 48 px policy; scale in panel coordinates on other
++	 * sizes (64 px for Venus). This is a software threshold, not a measured
++	 * millimetre value. Tiny panels must not have overlapping edge bands.
++	 */
++	value.edge_x = (int32_t)((int64_t)SWEET_TOUCH_EDGE_DEFAULT *
++	    value.panel_w / SWEET_TOUCH_DEFAULT_W);
++	value.edge_y = (int32_t)((int64_t)SWEET_TOUCH_EDGE_DEFAULT *
++	    value.panel_h / SWEET_TOUCH_DEFAULT_H);
++	if (value.edge_x > (value.panel_w - 1) / 2) {
++		value.edge_x = (value.panel_w - 1) / 2;
++	}
++	if (value.edge_y > (value.panel_h - 1) / 2) {
++		value.edge_y = (value.panel_h - 1) / 2;
++	}
++	*geometry = value;
++	return 1;
++}
++
++/* Coordinates at or beyond an axis limit map to its last physical pixel. */
++static inline int
++sweet_touch_geometry_point(const struct sweet_touch_geometry *geometry,
++    int32_t x, int32_t y, struct sweet_touch_point *point)
++{
++	if (!geometry || !point || geometry->panel_w <= 0 ||
++	    geometry->panel_h <= 0 || geometry->logical_w < geometry->panel_w ||
++	    geometry->logical_h < geometry->panel_h || geometry->off_x < 0 ||
++	    geometry->off_y < 0 ||
++	    geometry->off_x > geometry->logical_w - geometry->panel_w ||
++	    geometry->off_y > geometry->logical_h - geometry->panel_h ||
++	    geometry->edge_x < 0 || geometry->edge_y < 0 ||
++	    geometry->edge_x > (geometry->panel_w - 1) / 2 ||
++	    geometry->edge_y > (geometry->panel_h - 1) / 2) {
++		return 0;
++	}
++	point->x = x < 0 ? 0 :
++	    (x >= geometry->panel_w ? geometry->panel_w - 1 : x);
++	point->y = y < 0 ? 0 :
++	    (y >= geometry->panel_h ? geometry->panel_h - 1 : y);
++	point->nx = (int32_t)((((int64_t)point->x + geometry->off_x) << 16) /
++	    geometry->logical_w);
++	point->ny = (int32_t)((((int64_t)point->y + geometry->off_y) << 16) /
++	    geometry->logical_h);
++	point->from_edge = point->x < geometry->edge_x ||
++	    point->x > geometry->panel_w - 1 - geometry->edge_x ||
++	    point->y < geometry->edge_y ||
++	    point->y > geometry->panel_h - 1 - geometry->edge_y;
++	return 1;
++}
++
++#endif /* SWEET_TOUCH_GEOMETRY_H */
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -21,6 +21,7 @@
+ #include <IOKit/IOTimerEventSource.h>
+ #include <libkern/c++/OSArray.h>
+ #include <pexpert/pexpert.h>
++#include <os/atomic_private.h>
+ 
+ #include "IOHIDEventService.h"
+ #include "IOHIDEventServiceUserClient.h"
+@@ -28,6 +29,7 @@
+ #include "IOHIDKeys.h"
+ #include "IOHIDPrivateKeys.h"
+ #include "IOHIDUsageTables.h"
++#include "SweetTouchGeometry.h"
+ 
+ extern "C" uint64_t mach_absolute_time(void);
+ 
+@@ -349,25 +351,26 @@
+  */
+ #define SWEET_TOUCH_FINGERS 10
+ /*
+- * Contacts that start this close to a panel edge (pixels, ~3 mm) carry
++ * Contacts that start in the geometry helper's edge band carry
+  * kIOHIDDigitizerEventFromEdgeTip for their whole life, as Apple's touch
+  * firmware reports them. UIKit derives UITouch's edge type from that bit
+  * (_UIEventHIDTouchEdgeTypeForHIDEvent); without it there is no home or
+  * app-switcher gesture.
+  */
+-#define SWEET_TOUCH_EDGE_PX 48
+ class SweetHIDTouch : public IOHIDEventService {
+ 	OSDeclareDefaultStructors(SweetHIDTouch);
+ public:
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void touch(int finger, bool down, int x, int y);
++	/* handleIsOpen() snapshots the open-client state under _clientLock. */
++	bool hasClients() const { return handleIsOpen(NULL); }
+ protected:
+ 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Digitizer; }
+ 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Dig_TouchScreen; }
+ 	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 2; }
+ private:
+ 	IOLock *fLock;
+-	int fLogicalW, fLogicalH, fOffX, fOffY;
++	struct sweet_touch_geometry fGeometry;
+ 	bool fDown[SWEET_TOUCH_FINGERS];
+ 	bool fEdge[SWEET_TOUCH_FINGERS];
+ 	IOFixed fX[SWEET_TOUCH_FINGERS];
+@@ -428,23 +431,38 @@
+ bool
+ SweetHIDTouch::start(IOService *provider)
+ {
++	PE_Video video = {0};
++	int native = 0, venus = 0;
++
++	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
++	PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	PE_current_console(&video);
++	/* Preserve the old Apollo fallback only when no console size exists. */
++	if (!venus && video.v_width == 0 && video.v_height == 0) {
++		video.v_width = SWEET_TOUCH_DEFAULT_W;
++		video.v_height = SWEET_TOUCH_DEFAULT_H;
++		IOLog("SWEET HID: no console size; using Apollo touch defaults\n");
++	}
++	if (!sweet_touch_geometry_init(&fGeometry, video.v_width, video.v_height, native)) {
++		IOLog("SWEET HID: invalid touch/display geometry %lux%lu; touch service off\n",
++		    video.v_width, video.v_height);
++		return false;
++	}
+ 	fLock = IOLockAlloc();
+ 	if (!fLock || !IOHIDEventService::start(provider)) {
+ 		return false;
+ 	}
+-	int native = 0;
+-	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+-	fLogicalW = native ? 1080 : 1125;
+-	fLogicalH = native ? 2400 : 2436;
+-	fOffX = (fLogicalW - 1080) / 2;
+-	fOffY = (fLogicalH - 2400) / 2;
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+-	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
++	/* Legacy physical-size metadata is retained, not measured for Venus. */
++	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32); /* mm, 16.16 */
+ 	setProperty("SurfaceHeight", (unsigned long long)(151 << 16), 32);
+-	gSweetTouch = this;
+ 	registerService();
+-	IOLog("SWEET HID: touch registered\n");
++	/* Publish only after registration; acquire readers also see initialized locks. */
++	os_atomic_store(&gSweetTouch, this, release);
++	IOLog("SWEET HID: touch registered panel=%dx%d presented=%dx%d offset=%d,%d edge=%d,%d\n",
++	    fGeometry.panel_w, fGeometry.panel_h, fGeometry.logical_w, fGeometry.logical_h,
++	    fGeometry.off_x, fGeometry.off_y, fGeometry.edge_x, fGeometry.edge_y);
+ 	return true;
+ }
+ 
+@@ -458,22 +476,25 @@
+ 	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
+ 		return;
+ 	}
+-	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
+-	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
++	struct sweet_touch_point point;
++	if (!sweet_touch_geometry_point(&fGeometry, x, y, &point)) {
++		return;
++	}
++	x = point.x;
++	y = point.y;
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+-	/* Panel pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp). */
+-	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
+-	IOFixed ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
++	/* Use the same presented canvas and centered crop as AppleCLCD. */
++	IOFixed nx = (IOFixed)point.nx;
++	IOFixed ny = (IOFixed)point.ny;
+ 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+ 	if (was == down && !moved) {
+ 		IOLockUnlock(fLock);
+ 		return;
+ 	}
+ 	if (!was && down) {
+-		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX;
++		fEdge[finger] = point.from_edge != 0;
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
+@@ -555,7 +576,19 @@
+ extern "C" void
+ sweet_hid_touch(int finger, int down, int x, int y)
+ {
+-	if (gSweetTouch) {
+-		gSweetTouch->touch(finger, down != 0, x, y);
+-	}
+-}
++	SweetHIDTouch *touch = os_atomic_load(&gSweetTouch, acquire);
++	if (touch) {
++		touch->touch(finger, down != 0, x, y);
++	}
++}
++
++/* Readiness snapshot only: a consumer can close after this returns. The
++ * transport worker must wait before tracking contacts and release/reset
++ * its state if the consumer disappears. This built-in service is permanent.
++ */
++extern "C" int
++sweet_hid_touch_ready(void)
++{
++	SweetHIDTouch *touch = os_atomic_load(&gSweetTouch, acquire);
++	return touch && touch->hasClients();
++}

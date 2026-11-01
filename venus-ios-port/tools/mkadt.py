@@ -128,6 +128,9 @@ CRYPTEX_ROOT_FILES = frozenset((
 FILE_PATHS = CRYPTEX_ROOT_FILES | frozenset((
     '/System/Library/PrivateFrameworks/DataMigration.framework/XPCServices/com.apple.datamigrator.xpc/Info.plist',
     '/System/Library/PrivateFrameworks/DataMigration.framework/XPCServices/com.apple.migrationpluginwrapper.xpc/Info.plist',
+    # Exact target for a reversible fatal-error logging diagnostic and its
+    # byte-identical restore; do not open the rest of /usr/libexec.
+    '/usr/libexec/mobileactivationd',
 ))
 D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ipsw-x/d22ap.adt')
 

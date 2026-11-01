@@ -4,7 +4,145 @@
 > 工作目录：`/Users/xhf/Documents/ChatGPT/小米手机刷机IOS/venus-ios-port/`
 > 迁移环境：macOS 主机（无 Linux 机器），手机 = Xiaomi Mi 11 (venus, SM8350/Snapdragon 888)。
 
-## 最新实测覆盖说明（2026-10-31，0143 + 关闭 console 覆盖试验）
+## 当前状态（2026-11-01 UTC 04:28，锁屏可刷新，触控未接通）
+
+- 修复 Keychains uid 与 journal 后的首启已在 04:23 UTC 发出。用户照片
+  明确显示 iOS 锁屏，随后确认时钟会变化、触摸无反应。**尚未进入可操作
+  桌面**。本轮日志现已双读一致，确认 journaled 挂载，未再捕获先前迁移
+  trap；Keychains 已自然创建 uid64/0600 的数据库、WAL 和 SHM。
+- 本次锁屏的镜像、shim、用户照片、启动回执及修复后的启动前根卷克隆
+  已保存在 `backup/first-lockscreen-20261101/`。根卷预期 SHA-256 仍为
+  `8b878ad52b7bc71579fa1747f5029ad3b42a482c7c7695bce75a67d270896db7`。
+- 当前 `venus=1 sweettouch=0`，0135 还在 Venus 分支跳过整个
+  `sweet_touch_init()`。原驱动针对 Apollo NT36675，不能直接解除整组门控。
+  实机 Recovery DT 的 Venus 是 ST FTS：`spi@a8c000/fts@0`，reset GPIO22、
+  IRQ GPIO23、AVDD-enable GPIO132，1440x3200；现有 HID 坐标仍为 Apollo。
+- 当前手机在 Recovery，root ADB 已连接。其 `spi1.0`→fts/event3 可产生真实
+  触点，FW84.48，GENI TX/RX FIFO16、32bit；CONFIG_DEVMEM/DEBUG_FS 均未启用。
+  已开始独立 Venus 驱动与通用 HID 坐标修正，候选在 `/tmp/venus-touch144/`，
+  尚未上机。不要解除 Apollo 整组门控，也不要重跑已完成的根卷 apply。
+- 已保全成功锁屏后的完整根卷：SHA-256
+  `1b4e96758e2e505178b9e30293d1867b90d90fefdb4ea11663ed3b90f17ac07c`，
+  逐块和手机独立整卷哈希一致；在上述 backup 目录的
+  `post-lockscreen-capture/`。新日志位于 `lockscreen-readback/`，原生触控
+  信息位于 `native-readback/`。没有读取钥匙串内容。
+- **0144 已推 CI**：`92d05fdb345eddb63617edcba6400f64cbd9c6e7`，run
+  `41275868469` 正在构建。144 补丁 replay、ASan/UBSan host 检查和真实 XNU
+  单文件编译通过，独立审查无阻断项；尚未上机。打包使用
+  `/tmp/venus-touch144/fetch-kernel.py RUN` 与
+  `prepare-images.py KERNEL RUN`，保留锁屏版 ADT、文件和内存窗口。
+  第一触控测试计划为 stage3 + 显式 GPIO22 reset，先完成总线/ID/sysinfo
+  检查才扫描；当前为 600 秒诊断会话。若通过，仍需改为常驻并复测。
+
+## 前一阶段（2026-11-01 UTC，Keychains 所有者与内部 journal）
+
+- 同步诊断已从真机读回，9 次失败均为
+  `load_certificate(com.apple.mobileactivation.ucrt) -> -25291`
+  （errSecNotAvailable），向上包装为 keychain query / data migration /
+  Migration failed。诊断二进制已从手机按路径定点读回，哈希与候选一致。
+  日志 `/tmp/venus-nserror143/readback/console.txt`，关键最低层第 707 行。
+- **已查明目录元数据错误**：手机 `/private/var/Keychains` 为 uid0/gid0/0755，
+  没有 ACL 写授权、也没有数据库；securityd 使用 uid64/gid64。
+  原始 20H392 APFS（只读且 Owners Enabled）该目录为 **uid64/gid0/0755**。
+  与同版 Security-60420.140.26 的建库/错误映射源码相符。
+  `/Library/Keychains` 链接目标也核对一致。没有编辑激活状态或迁移完成标志。
+- 当前手机在 Recovery。已回写最新修复候选的 **100 个 4 KiB 块，400 KiB，
+  20 处范围**；每处原值先匹配、卷头最后写、全部回读匹配。Keychains 的
+  uid64/gid0/0755 和 8 MiB 内部 journal 已从手机读回；整卷独立 SHA-256
+  已匹配：`8b878ad52b7bc71579fa1747f5029ad3b42a482c7c7695bce75a67d270896db7`。
+- 最新原始快照 SHA-256：
+  `735cba975c615acf05aab16e8563af61a16c02d8196eed5194ad615676987c44`。
+  通过整卷分块哈希、变化块读回及独立手机整卷哈希保全；持久备份在
+  `backup/recovery-20261031/keychain-20261101/`。本地副本重新 fsck 修复、
+  仅恢复 Keychains uid，再用原生 diskutil 启用内部 journal；最终只读
+  fsck 与独立 journal 结构检查通过。详细资料 `/tmp/venus-keychain143/`。
+  原生命令还轮换了少量 FSEvents 日志、清理一个 HFS 临时孤儿，另有一块
+  未分配区的探测残留；完整范围审查排除了未知数据/权限改动。
+- **下一步首次启动这份修复后的根卷**：使用既有 nserror143 诊断 vendor
+  镜像和原 handoff shim。必须回读真实 `journaled` 挂载、钥匙串自然建库、
+  mobileactivationd 与 SpringBoard 的新状态，再看锁屏/桌面。还不能声称
+  运行时问题已解决。旧的两个 apply 脚本均已执行，不能原样重跑。
+
+## 此前轮次（2026-10-31 晚，Recovery 日志读回）
+
+- **当前在同步 NSError 诊断启动中**：新镜像
+  `/tmp/venus-nserror143/vendor_boot143-diagnostic.img`（SHA-256
+  `f969d1ce6cb392d6149373690b96929614731c096cb0d9aa7d0c1ad457e082cf`）
+  已刷 `vendor_boot_b` 并 boot 原 shim，尚待读取这次诊断日志。
+  保持原内核、cmdline 和 ADT 其他内容，仅通过 sweet-files 加入服务的
+  同步错误输出副本；它仍执行原迁移失败和 trap，不改变激活状态。
+  原件及完整恢复镜像已准备：
+  `/tmp/venus-nserror143/vendor_boot143-restore.img`。
+  **仅刷回旧 display 镜像不会恢复服务二进制**，需要启动上述 restore
+  镜像（或使用完整原件回写）。相关备份在 `backup/recovery-20261031/`。
+- **修复后的首次 iOS 测试仍然失败（UTC 2026-11-01 03:40）**：用户
+  仍观察到苹果标志后渐暗黑屏；新日志双读一致，6 次 mobileactivationd
+  仍在 `0x1bf3bc` trap，SpringBoard 仍在同一激活状态 XPC 等待链。
+  本次日志没有先前 HFS 分配错误或 kernel panic；卷头 attributes 为
+  `0x80000000`，不再带运行时不一致位。这不代替新一轮完整 fsck。
+  完整回执与日志在 `/tmp/venus-postrepair143/`。
+  Recovery 到 fastboot 的 USB 曾未重连，用户拔插后恢复；bootloader
+  重启瞬间的一次 set_active 报 USB pipe 错误，重新枚举后执行成功，
+  未重复刷写。后续 Recovery 切换也需要拔插 USB 才重新枚举。
+- **文件系统修复已回写并验证**：在 root ADB Recovery 保存完整
+  HFSX 原始快照（16,835,895,296 字节）并与
+  手机独立计算的 SHA-256 匹配：
+  `1a5ff5048c678a746461fb611dfecd3c92c64efec47913ef6b995402e45547dd`。
+  持久备份及回退差异放在 `backup/recovery-20261031/`（git 忽略），备份
+  文件另行计算哈希也一致。
+  本地副本经 `fsck_hfs -fy` 修复，独立 `-fn` 检查通过。只改 82 个
+  4 KiB 块（328 KiB，24 处范围）：38 块目录/分配记录，44 块用于把
+  重叠日志/临时数据移至空闲块并建立 DamagedFiles 链接。
+  使用 Recovery `dd` 按精确偏移写入，全部原值先核对，卷头最后写，
+  每处及最终全部改动块回读一致；没有格式化或重刷整个 userdata。
+  修复后整卷预期 SHA-256：
+  `205150e60894dd0c4c0cc9b4f2beb79dca5361a2649c6ed91bb60e3ac178eab4`。
+  设备整卷校验结果见 `/tmp/venus-readlog143-20261031/repaired-device-hash-receipt.json`。
+- **下一步读取同步诊断中的具体 NSError**，再决定修复哪个操作。
+  尚未改动激活/迁移状态文件；不要据文件系统修复或缺少 data_ark 就
+  声称迁移失败已解决。诊断候选只修改一个原 call、664 字节零填充区
+  和两页签名哈希；原 XML/DER entitlements 保持，独立静态审查和严格
+  签名检查通过。实际执行和输出仍需设备日志证明。
+- 从手机快照核验：19 个 Cryptex 文件的内容、uid/gid 和权限全部正确；
+  mobileactivationd 二进制与原始 20H392 完全相同。
+  原始 HFS catalog 证明该服务的容器
+  `CD1CFD4D-7260-4993-9411-968CA4049B7A/Library/internal` 为空，确实没有
+  `data_ark.plist`。Library 等目录 mode 000 配有 iOS systemusers
+  （gid 299，含 mobile）的 ACL；宿主 Mac 无法遍历不是手机权限错误。
+  原始目录解析和 25 份 .ips 在 `/tmp/venus-hfs-inspect/`，也已备份。
+  .ips 没有具体 NSError，只有 1 份与当前启动的 PID+PC 精确对应；
+  服务日志也只显示从空版本开始迁移。具体失败操作仍未确定。
+- 完整续测资料及脚本：`/tmp/venus-readlog143-20261031/`；
+  `apply-hfs-delta.py` 已成功执行，**不得原样重复执行**（原值已改变）。
+  原始快照还以只读方式挂载在 `/dev/disk13`、
+  `/tmp/venus-readlog143-20261031/mnt-original`。修复副本已卸载。
+
+- 手机已恢复 b 槽 Lineage `vendor_boot` 并进入 Recovery。ADB 重连后，
+  已两次只读提取 userdata 尾部 4,198,400 字节，内容完全一致；
+  SHA-256 `0e78d0f865ebac4b4f3f123b43e9e8af97bfc7c932aa2e9fb283b8608a45464f`。
+  日志为 162,067 字节，flush 59，未环绕；目录
+  `/tmp/venus-readlog143-20261031/`。这次终于取得了真机持久日志。
+- **黑屏直接原因已确认**：console 第 974 行 `SWEET FB: display off`；
+  此后 SpringBoard PID 26 与 backboardd PID 56 继续被采样，未见内核
+  panic。0079 的 off 路径逐步清黑 framebuffer，与用户观察的渐暗一致。
+  但锁屏/桌面仍未完成，不能将保持亮屏当作启动修复。
+- **SpringBoard 当前阻塞已符号化**：5 次主线程样本都在
+  `SBLockdownManager::_setupActivationState -> MAEGetActivationStateWithError
+  -> MadGate::getActivationState -> NSXPC 同步等待`。符号证据位于
+  `/tmp/venus-sb-symbols/main-thread-complete.json`，使用同版 20H392 的
+  dyld 局部及导出符号。它已经不是早期 DataMigration 的 semaphore 栈。
+- `mobileactivationd` 共崩溃 55 次，PC−mh 均为 `0x1bf3bc`。
+  它自己的 `performMigration`（`0x10001ab98`）返回失败后，main 经
+  `0x100050668` 进入 `Migration failed.` trap；发生在提供 XPC 服务及
+  后续通用 DataMigration 调用之前。需要手机自身的服务日志判断具体
+  NSError，不能仅凭此重写迁移完成/激活状态。
+- **同时发现 HFS 损坏**：日志有释放未分配块的告警（包括
+  `<2962347,1>`、`<2996850,5>`、`<2935514,8>`）。实机卷头 attributes
+  `0x80004000` 含 `kHFSVolumeInconsistentMask`，裸 HFSX 长度
+  16,835,895,296 字节。完整快照与修复结果见本节开头。
+  尚未对损坏与迁移失败作因果断言。
+
+## 前一轮实测（2026-10-31，0143 + 关闭 console 覆盖试验）
 
 - **当前启动的镜像**：`/tmp/venus-display143/vendor_boot143-display.img`，
   SHA-256 `e827c1f9ac052aeafffc5ccc8a2dc34fb0836fd132d5da2a1fdba083693e4312`。

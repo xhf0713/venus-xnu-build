@@ -975,3 +975,299 @@ slot b and partition capacity were rechecked. Flashing vendor_boot_b,
 rebooting the bootloader, activating b and booting the known handoff shim
 all succeeded. Screen verification remains pending; no kernel rebuild,
 driver change or userdata reflash was made.
+
+## Recovery log readback: display off and SpringBoard XPC wait (2026-10-31 evening)
+
+After restoring the known Lineage vendor_boot_b and enabling recovery ADB,
+the userdata tail was read twice without device writes. Both 4,198,400-byte
+reads have SHA-256
+`0e78d0f865ebac4b4f3f123b43e9e8af97bfc7c932aa2e9fb283b8608a45464f`.
+The SWEETLOG header is version 1, ring 4 MiB, total 162,067 bytes, sequence
+59, not wrapped. Binary reads, decoded console and receipt are retained at
+`/tmp/venus-readlog143-20261031/`. Remote dd statistics must be redirected
+away from exec-out; otherwise they append 83 bytes to this binary stream.
+
+The decoded boot args match the display experiment. At console line 974,
+`SWEET FB: display off` follows two logged GUI swaps; SpringBoard PID 26 and
+backboardd PID 56 continue to be sampled afterwards, with no captured kernel
+panic. Patch 0079 implements the observed gradual fade. This establishes
+why the panel turns black, not a working lock/home screen.
+
+All five SpringBoard main-thread samples resolve through
+`-[SBLockdownManager _setupActivationState]`, `MAEGetActivationStateWithError`,
+`-[MadGate getActivationState:]`, and a synchronous NSXPC reply wait. This
+uses the exact 20H392 shared cache's local and exported symbols; evidence
+and parser are under `/tmp/venus-sb-symbols/`. The wait is for
+com.apple.mobileactivationd, and differs from the older semaphore stack.
+
+The same log contains 55 mobileactivationd SIGTRAPs, all PC minus main image
+base 0x1bf3bc. Static analysis of the matching original executable confirms
+its own performMigration at 0x10001ab98 returns false before the service
+starts accepting XPC. Main calls it at 0x100050454, then takes the error path
+at 0x100050668 to Migration failed / __os_crash / brk. Possible nested errors
+include version/data migration, notification registration and XPC activity
+registration. The service's own log and current container must be inspected
+before changing migration state.
+
+The root is also inconsistent: HFS reports attempts to free unallocated
+blocks, including ranges 2962347+1, 2996850+5 and 2935514+8. The recovery-read
+HFSX header has attributes 0x80004000 (runtime inconsistency bit), allocation
+block size 4096 and totalBlocks 4110326, giving 16,835,895,296 bytes. A full
+read-only snapshot is being captured before any repair. An accidental
+Recovery restart interrupted the first copy at 2,543,321,088 bytes; the
+unchanged volume header and last 64 KiB were compared before resuming in
+bounded chunks. No userdata write has been made in this diagnostic pass.
+
+### HFS repair completed after the readback (2026-10-31 evening)
+
+The complete 16,835,895,296-byte snapshot has SHA-256
+`1a5ff5048c678a746461fb611dfecd3c92c64efec47913ef6b995402e45547dd`.
+An independent phone-side SHA-256 of exactly that prefix matches. A durable
+read-only clone plus logs, parsers and rollback are in
+`backup/recovery-20261031/`; the clone's separately computed digest matches.
+
+The original unbooted root passes fsck. The captured phone root has overlapping
+extents, invalid file/folder counts, under-allocated bitmap entries and a wrong
+free-block count. A local clone was repaired and independently checked clean.
+All 19 Cryptex repair files on the phone match their original hashes and
+root ownership/modes. The phone's mobileactivationd matches the static-analysis
+binary exactly, SHA-256 bacffe352e6768c47615ccf5a6823ba0d48984ead504e59dbce48cb4733e4a58.
+
+Only 82 blocks differ after fsck (335,872 bytes, 24 ranges): 38 metadata blocks
+and 44 blocks used to relocate overlapping log/temp data and create DamagedFiles
+links. All sparse RAW spans match the repaired clone, every DONT_CARE span
+matches the original, and reverse chunks are saved. Recovery preflight matched
+every original range before any write and confirmed userdata unmounted. The
+24 exact ranges were written with dd, headers last, with sync and per-range
+readback, then all changed ranges were read again. All matched. No format or
+whole-partition flash occurred. The expected repaired full-root digest is
+`205150e60894dd0c4c0cc9b4f2beb79dca5361a2649c6ed91bb60e3ac178eab4`;
+the phone's independent full digest receipt is
+`/tmp/venus-readlog143-20261031/repaired-device-hash-receipt.json`.
+
+Raw catalog traversal (668,366 leaf records with validated links/overflow)
+confirms mobileactivationd Library/internal is empty: no data_ark.plist.
+Directory mode 000 is intentional with systemusers gid 299 ACL including
+mobile, so the Mac traversal failure is not an iOS access failure. The service
+log only repeats Upgrade from empty versions to 20H392. Of 25 extracted crash
+reports, one matches this boot's PID+PC exactly; none contains the nested
+NSError. Version equality skips the legacy migration branch, but missing
+metadata does not prove why migration returns false. No activation or migration
+state was edited. Next: the first iOS boot after the verified HFS repair.
+
+### First boot after the HFS repair (2026-10-31 evening)
+
+Phone-side SHA-256 of the complete repaired HFSX prefix matches the expected
+`205150e60894dd0c4c0cc9b4f2beb79dca5361a2649c6ed91bb60e3ac178eab4`.
+The original display143 vendor image and handoff shim were hash-checked again.
+Recovery reboot did not initially enumerate over USB; the user reconnected
+the cable and confirmed fastboot. Product, b slot and vendor partition capacity
+then matched. The image was flashed once. An immediate set_active after
+bootloader reboot hit transient USB pipe errors; after enumeration completed,
+slot checks, set_active and boot all succeeded. No second flash was required.
+
+Host preflight, all fastboot steps including the failed command, and the
+successful boot timestamp are in `/tmp/venus-postrepair143/`. Only the repaired
+filesystem differs from the previous diagnostic run. No activation state,
+service binary or migration flags were changed. Screen evidence is pending;
+successful fastboot transport does not establish iOS migration or UI success.
+
+The user observed Apple logo then gradual dimming to black again. Fresh console
+readback was obtained twice with matching SHA-256
+`14a50793468f3f97892814952ad3aed655f8367fa40d30493fd08b55193d4d96`;
+67,452 log bytes, flush 9, no wrap. Six mobileactivationd crashes still resolve
+to relative PC 0x1bf3bc and the migration-fatal caller. SpringBoard sample 0,
+after subtracting cache slide 0x2e1bc000, retains the same activation-query XPC
+wait chain. Display-off is at line 936. No captured kernel panic or HFS runtime
+allocation warning appears. The new volume header is 0x80000000, with the
+runtime-inconsistent bit absent; no full post-boot fsck is claimed. HFS repair
+therefore did not resolve the observed service failure.
+
+### Synchronous NSError diagnostic prepared and booted
+
+The matching mobileactivationd's normal MALog output dispatches asynchronously,
+so its fatal error can be lost when it immediately traps. At file offset
+0x1bf3b4, x0 is already the wrapper NSError's UTF8String and x20 is the retained
+NSError. The local diagnostic replaces only that call to __os_crash with a
+call into 664 bytes of verified zero padding at 0x2000. The code opens /dev/null,
+synchronously writes the description and up to seven underlying NSError nodes,
+then restores callee-saved registers, x0 and the original LR and tail-calls
+__os_crash. The original migration branch and brk remain unchanged. sweetnull
+matches the full mobileactivationd process name and synchronously tees these
+writes into the persistent console. Output is capped at 4096 bytes per node;
+strlen still scans the valid NSString-provided string before that output cap.
+
+The candidate SHA-256 is
+`1c238a1d280d865d1226ec03d82958716ca77a9ea6bbeb4f75ef31ccb1119651`.
+It preserves file length, load commands, identifier, XML/DER entitlements and
+signature layout, updating only code-page hashes 2 and 447. All 572 code-page
+hashes and the strict host codesign check pass. A separate static review found
+no blocking ABI, pointer, branch, write-loop or signature defect. Runtime output
+has not yet been read; faults inside the thunk lack a compact-unwind entry.
+
+tools/mkadt.py adds only the exact /usr/libexec/mobileactivationd target for
+diagnostic deployment and restoration. New images keep all nine kernel segments,
+cmdline, prior three diagnostic plists and other ADT data unchanged, including
+the baseline random seed. Vendor payload roundtrip, source hash, root ownership,
+original DTB and partition capacity checks pass. All repository checks pass.
+The diagnostic vendor image SHA-256 is
+`f969d1ce6cb392d6149373690b96929614731c096cb0d9aa7d0c1ad457e082cf`;
+the original-binary restore image SHA-256 is
+`eb8701f2614c3dc9a94fb6aef1a8619fcef8c9701ff8aa4b34528b3ba8180cb5`.
+Both images, the original binary, source/validation scripts and independent
+review are backed up under backup/recovery-20261031. A plain older display
+payload will not restore the persisted diagnostic service; boot the explicit
+restore image to reinstall the complete original binary and its signature.
+
+At UTC 2026-11-01 03:50:42 the diagnostic image was flashed to vendor_boot_b,
+b activated, and the verified handoff shim booted successfully. Transport
+receipts are under /tmp/venus-nserror143. Actual NSError readback is pending.
+
+### Keychains directory owner identified; journaled repair written
+
+The diagnostic was accepted by the phone and its entire executable was read
+back through indexed HFS catalog lookups: SHA-256 matches the prepared candidate.
+The new console was read twice identically, SHA-256
+`773607caae5cf7a13d4ef4fa921e5ddcd60e352acdf7dc33041629b2c28ce960`.
+All nine failures have the same five-level NSError chain. The lowest level is
+`Failed to copy certificate (com.apple.mobileactivation.ucrt): -25291`, from
+load_certificate line 259, then perform_sydro_data_migration_tasks line 1041,
+perform_data_migration line 1516, performMigration_block_invoke line 1783.
+Long wrapper descriptions are truncated between 256-byte kernel tee fragments;
+the lowest-level certificate name and status are intact. This is an observed
+keychain-query failure, not evidence that an activation certificate is required
+to be fabricated or that migration-completed flags should be written.
+
+The exact SDK maps -25291 to errSecNotAvailable. Apple Security-60420.140.26
+matches the securityd source-version family and maps SQLite permissions/open
+failures to that status. Phone master.passwd/group and launchd configuration
+establish securityd uid/gid 64. Raw catalog and all 286,204 attribute records
+show Keychains uid0/gid0/mode0755, no Security ACL, and no keychain database.
+The original 20H392 APFS is mounted read-only with owners enabled and establishes
+the correct directory metadata as uid64/gid0/mode0755. The /Library/Keychains
+symlink matches. The initial blanket chown-to-root had lost this service owner.
+
+The diagnostic run also reintroduced HFS free-unallocated-block warnings.
+The previous short run had no warnings but no complete post-run fsck, so a
+single cause is not asserted. Current root is non-journaled; the dirty-root
+override permits RW after forced resets. Its bitmap uses deferred writes, and
+the console's device cache flush does not flush HFS/VM metadata. Actual kernel143
+includes the full internal-journal path and SCSI cache synchronization support.
+
+Before changing anything, the latest 16,835,895,296-byte root was preserved via
+4 MiB phone/host chunk hashes against the prior immutable image, reading all
+38 differing chunks. An independent full phone SHA-256 matches the reconstructed
+snapshot and its durable APFS clone:
+`735cba975c615acf05aab16e8563af61a16c02d8196eed5194ad615676987c44`.
+The original capture remains read-only. A separate work clone was repaired with
+native fsck and independently checked; Keychains uid alone was restored to 64;
+native diskutil enabled an 8 MiB internal journal. A subsequent read-only fsck
+reports Journaled HFS Plus / appears OK. Independent journal validation checks
+JIB, empty header/checksum, extents, allocation bitmap and retained geometry.
+Native journal files have uid501/gid20/mode000; the HFS code opens by CNID/device
+and protects these files, so uid0 is not an extra acceptance requirement.
+
+The complete difference is 100 blocks / 409,600 bytes / 20 ranges. Independent
+catalog and data-scope review explains all differences: fsck metadata, only
+Keychains uid restoration, journal/JIB, native FSEvents log/UUID rotation, one
+HFS Private Data orphan cleanup, and a free-block native probe residue. All
+other ordinary file data and uid/gid/mode are unchanged. Bitmap adds 2,052 blocks
+and frees 60, matching journal 2,048 + JIB 1 + new event logs 3 minus old event
+logs 45 and orphan 15. Source backup and reverse delta are durable under
+backup/recovery-20261031/keychain-20261101; working receipts are in
+/tmp/venus-keychain143. No whole-userdata flash, activation-state write, or
+migration-completed marker write occurred.
+
+Recovery preflight matched all 20 original ranges with the same boot ID and
+unmounted userdata. Exact-block writes completed with headers last, per-range
+and final changed-range readback all matching. Phone metadata now reads
+Keychains uid64/gid0/0755 plus the 8 MiB journal. The independent full phone
+digest matches the repaired image:
+`8b878ad52b7bc71579fa1747f5029ad3b42a482c7c7695bce75a67d270896db7`.
+Next acceptance requires an actual journaled mount, natural keychain creation,
+the service migration result, and SpringBoard UI evidence.
+
+### First visible lock screen; touch not connected (2026-11-01 UTC)
+
+The first boot after the Keychains owner/journal repair was sent at
+04:23:17 UTC, using the same nserror143 diagnostic vendor image and handoff
+shim. The user supplied a photo at 04:26 UTC showing the iOS lock screen:
+large clock/date, charging icon, camera shortcut and Home indicator. The user
+corrected the initial description from desktop to lock screen and reported
+that touch does not respond. At 04:28 UTC the user confirmed that the clock
+continues to advance. This verifies a refreshing visible lock screen, not an
+interactive app-grid desktop. New persistent-log and keychain/journal readback
+are still pending; no service-level migration conclusion is inferred solely
+from the photo.
+
+The exact vendor image, shim, photo, boot receipt and repaired pre-boot root
+clone are preserved under backup/first-lockscreen-20261101. The root's expected
+SHA-256 remains 8b878ad52b7bc71579fa1747f5029ad3b42a482c7c7695bce75a67d270896db7.
+
+Touch has a known missing initialization path: the current payload carries
+venus=1 sweettouch=0, and patch 0135 skips sweet_touch_init() for Venus even if
+the latter boot argument is changed. The existing producer is Apollo's
+Novatek NT36675 SPI implementation with SM8250-specific pins and registers.
+Do not enable the complete Apollo driver group on Venus. The live Recovery
+DT instead identifies ST FTS at /soc/spi@a8c000/fts@0, reset GPIO22, IRQ GPIO23,
+AVDD-enable GPIO132 and 1440x3200 coordinates. Controller runtime state,
+GENI protocol and FIFO availability need readback before the Venus branch is
+implemented. The existing HID input consumer was registered/opened in prior
+143 logs, but its fixed Apollo coordinate mapping also needs adaptation.
+
+Recovery readback of that lock-screen boot is now complete. Two independent
+tail reads match SHA-256
+707032043600bbc9bb4c15c94c5523b1a1dacae0586c7be19c10fe08d9c4eeab;
+the console contains 185,674 bytes, flush sequence 51, without wrapping.
+Line 269 confirms `(hfs, local, journaled, noatime)`. mobileactivationd is
+executed once; the previous Migration failed / repeated service traps and
+free-unallocated-block warnings do not occur in the captured log. Raw catalog
+lookups confirm Keychains uid64/gid0/0755 and naturally created keychain-2.db,
+-wal and -shm files owned by uid64 with mode0600. Only file metadata was read,
+not keychain contents. The new volume attributes are 0x80002000 (journaled,
+without the runtime-inconsistent bit); no complete post-run fsck is claimed.
+
+The complete post-lockscreen root is also preserved: 4,014 phone/host chunk
+hashes identified 116 changed 4 MiB chunks relative to the repaired pre-boot
+image. Reading those chunks reconstructed the snapshot, and an independent
+full phone SHA-256 matched
+1b4e96758e2e505178b9e30293d1867b90d90fefdb4ea11663ed3b90f17ac07c.
+Durable capture, native touch state and logs are all under
+backup/first-lockscreen-20261101; working copies are in /tmp/venus-touch144.
+
+The current Recovery binds `spi1.0` at a8c000 to `fts`, registers event3 with
+X 0..1439 / Y 0..3199 and logs real press/release events. It reports driver
+5.2.4.1, resident FW 0x0084/config0x0048, GENI TX/RX FIFOs of 16 words and width
+32 bits. This Recovery has neither CONFIG_DEVMEM nor CONFIG_DEBUG_FS, so its
+register state cannot be read using those interfaces. Native firmware-update
+attempts reject the bundled file's 36/39 target against the driver's 36/40
+macro before flash_burn; the final zero status refers to sensing init, not a
+successful firmware update. The port will use the already installed firmware;
+silicon ID and fastboot-handoff clock/power state still require a staged XNU
+probe. The sysinfo's internal 3199x1439 dimensions do not change Linux's
+documented 1440x3200 event coordinates.
+
+### Opt-in Venus ST touch candidate 0144 prepared
+
+Patch 0144 adds a separate Venus ST producer and leaves the Apollo hardware
+gate intact. It uses the live-DT/source-backed SE11, Lahaina clock/pin and ST
+protocol definitions; stage1 is read-only, stage2 prepares the bounded FIFO
+transport and reads ID/sysinfo, and stage3 optionally resets GPIO22, enables
+the resident firmware's scan mode and supplies real touch events to HID.
+GPIO132, PMIC and touch flash are not written. Stage3 currently has an explicit
+600-second diagnostic session limit and is not claimed as a permanent driver.
+The shared HID service now follows the actual framebuffer geometry and waits
+for an open consumer before input begins.
+
+The full 144-patch replay and script checks pass. Host ASan/UBSan checks cover
+9,390 geometry assertions, 92,268 parser assertions and 18 MMIO/timeout/transport
+scenarios. All changed kernel translation units also compile individually
+against the real generated XNU headers. Independent static review found no
+blocking defect; none of these checks constitutes hardware acceptance.
+
+CI repository commit 92d05fdb345eddb63617edcba6400f64cbd9c6e7 is pushed to main,
+run 41275868469 is in progress. Phone remains in root ADB Recovery. The next
+step is to verify that run's build job, fetch only its kernel ZIP member,
+preserve the successful lock-screen ADT/root files when packaging, then boot
+and verify actual ST -> HID -> UI response. Preparation and readback scripts
+are under /tmp/venus-touch144. Do not substitute CI success for touch success.
