@@ -1,0 +1,664 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -121,6 +121,7 @@
+ bsd/dev/venus_gpu/venus_gmu_transport_common.c	standard
+ bsd/dev/venus_gpu/venus_gmu_transport_qmp.c	standard
+ bsd/dev/venus_gpu/venus_gmu_transport_rsc.c	standard
++bsd/dev/venus_gpu/venus_gmu_bootstrap_rsc.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies_xnu.c	standard
+ bsd/dev/venus_gpu/venus_gmu_readonly.c	standard
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -1084,4 +1084,6 @@
+ enum vg2_result v163_arc_poll(const struct v163_scope *scope,uint64_t cookie,struct v161_delivery *delivery,uint64_t end)
+ {if(delivery)*delivery=(struct v161_delivery){0};enum vg2_result guard=rh_gpu_enter(scope,end);if(guard!=VG2_OK)return guard;return rh_gpu_result(v163_rsc_poll_impl(&rh_gpu.engine,scope,false,cookie,delivery,end));}
+ 
++#include "venus_gpu/venus_gmu_bootstrap.owner.inc"
++
+ #endif /* ARM64_BOARD_CONFIG_SWEET || VENUS_RPMH_HOST_TEST */
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_bootstrap.h
+@@ -0,0 +1,55 @@
++#ifndef VENUS_GMU_BOOTSTRAP167_H
++#define VENUS_GMU_BOOTSTRAP167_H
++#include "venus_gmu_dependencies.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define V167_XNU_DEFAULT_ENABLED 0
++#define V167_PROXY_MIN_LEVEL 384u
++#define V167_BOOTSTRAP_CAPS (V164_GPLL0|V164_XO|V164_CX|V164_MX|V164_MXC)
++struct v163_scope;
++struct v167_ref;
++enum v167_stage { V167_OFF, V167_XO, V167_XO_WAIT, V167_MXC, V167_MXC_WAIT,
++    V167_MX, V167_MX_WAIT, V167_CX, V167_CX_WAIT, V167_PLL_VOTE,
++    V167_PLL_WAIT, V167_READY, V167_FAILED };
++enum v167_previous_provenance { V167_PREVIOUS_APPS_UNKNOWN_POLICY_TRANSITION=1 };
++struct v167_pin_view {
++    const struct v167_ref *reference;
++    const struct v163_root_ref *owner;
++    const struct v161_identity *identity;
++    uint64_t sampled_at_us; /* actual FRESH final double PLL read time */
++    uint64_t xo_cookie, xo_acknowledged_at_us, rail_cookie[3], rail_acknowledged_at_us[3];
++    uint32_t capabilities, level[3], selector[3], gpll0_main_hz, gpll0_div_hz;
++    enum v167_previous_provenance previous_apps;
++    bool sleep_wake_unowned; /* never0 requests, never a suspend/resume grant */
++};
++/* No boot/init caller. Same genuine163 owner/scope and exact identities;
++ * explicit default-off gate venus=1 venusgmubootstrap=1. This is an accepted
++ * UNKNOWN-old-Apps -> native proxy384 policy conversion, not a nondrop claim.
++ * Storage/mappings/votes remain for this boot, including every failure.
++ * Root163 must already have completed the actual QMP ACD transaction. */
++enum vg2_result v167_bootstrap_bind(bool enabled, const struct v163_scope *,
++    const struct v161_session *, const struct v161_identity *, const struct vgr_live_ref *,
++    uint64_t deadline_us, const struct v167_ref **);
++/* Call with genuine held163 scope, same bound owner/session. No nested lock,
++ * submit once, poll original cookie; AGAIN keeps cursor and original timeout.
++ * Unknown writes/timeouts permanently retain; no reset/unvote/retry API. */
++enum vg2_result v167_bootstrap_step(const struct v167_ref *, const struct v163_scope *, uint64_t deadline_us);
++/* FRESH private-source+actual PLL vote/lock/tuple validation in this whole
++ * execution scope. This producer grants only active-only31, never HUB/TCU.
++ * It holds its own persistent hardware ref; per-step scope is never that ref. */
++enum vg2_result v167_pins_query(const struct v167_ref *, const struct v163_scope *,
++    const struct v161_session *, const struct v161_identity *, const struct vgr_live_ref *,
++    struct v167_pin_view *, uint64_t deadline_us);
++/*164 extension: authenticate its actual private observation, then query this
++ * actual boot-global producer; no caller-supplied ready/capability setter.
++ * Missing post-prepare HUB/SMMUBUS still yields MISSING for required127. */
++enum vg2_result v167_observed_dependencies(const struct v164_ref *, const struct v163_scope *,
++    const struct v161_session *, const struct v161_identity *, const struct vgr_live_ref *,
++    uint32_t required, struct v164_dependency_view *, uint64_t deadline_us);
++enum vg2_result v167_observed_v161(const struct v164_ref *, const struct v163_scope *,
++    const struct v161_binding *, struct v161_dependencies *, uint64_t deadline_us);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_bootstrap.owner.inc
+@@ -0,0 +1,277 @@
++/*167: included ONLY at the end of sweet_rpmh's real163 owner. No new lock,
++ * root, generic MMIO API, external ready setter, boot caller or undo path. */
++#include "venus_gmu_bootstrap_internal.h"
++#ifndef VENUS_RPMH_HOST_TEST
++extern vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
++#endif
++#define V167_WINDOW 0x4000u
++#define V167_MAX_ACCESSES 1536u
++#define V167_MAX_STEPS 4096u
++#define V167_TOTAL_US UINT64_C(2000000)
++struct v167_ref { unsigned source_private; };
++static const struct v167_ref rh_boot_ref={167u};
++struct v167_sw_image {uint32_t control,enable,wait,payload[16][3];};
++static struct {
++    unsigned lifecycle;
++    enum v167_stage stage;
++    enum vg2_result failure,io_error;
++    const struct v161_session *session;
++    const struct vgr_live_ref *source;
++    const struct v163_root_ref *root;
++    struct v161_identity identity;
++    struct v167_resource_plan plan;
++    struct v164_arc_table rails[3];
++    struct v164_client clients[V164_MAX_CLIENTS];
++    unsigned client_count,steps,accesses,committed;
++    struct v164_aggregate desired;
++    struct v167_sw_image sleep_wake[6];
++    struct v161_delivery receipts[4];
++    vm_offset_t gcc,votes;
++    uint64_t end_us,cookie,pll_started_us,last_us;
++    uint32_t old_vote;
++    bool write_attempted,unknown_retained;
++} rh_boot;
++static enum vg2_result boot_fail(enum vg2_result r)
++{
++    if(r==VG2_AGAIN)r=VG2_STALE; /* terminal never masquerades as pending */
++    rh_boot.failure=r;rh_boot.stage=V167_FAILED;
++    rh_boot.unknown_retained|=rh_boot.write_attempted;
++    if(rh_boot.write_attempted)v163_fail(&rh_gpu.engine,r);
++    if(rh_gpu.engine.poisoned)rh_poisoned=true;
++    return r;
++}
++static enum vg2_result boot_enter(const struct v163_scope *scope,uint64_t end)
++{
++    enum vg2_result r=rh_gpu_enter(scope,end);
++    if(r!=VG2_OK)return r;
++    if(!rh_gpu_identity(&rh_boot.identity,&rh_gpu.engine.identity)||rh_boot.root!=&rh_gpu.root||
++        rh_boot.session!=rh_gpu.session||rh_boot.source!=rh_gpu.source)return VG2_STALE;
++    rh_boot.accesses=0;rh_boot.io_error=VG2_OK;rh_boot.last_us=rh_gpu.engine.last_us;return VG2_OK;
++}
++static bool boot_tick(const struct v163_scope *scope,uint64_t end)
++{
++    uint64_t now=0;
++    if(!rh_gpu_owned(scope)||__atomic_load_n(&rh_gpu.stop,__ATOMIC_ACQUIRE)||rh_poisoned||
++        !end||end>scope->end_us){rh_boot.io_error=VG2_STATE;return false;}
++    if(!rh_gpu_clock(NULL,&now)||now<rh_boot.last_us||now<rh_gpu.engine.last_us){rh_boot.io_error=VG2_CLOCK;return false;}
++    if(now>=end){rh_boot.io_error=VG2_TIMEOUT;return false;}
++    rh_boot.last_us=now;rh_gpu.engine.last_us=now;return true;
++}
++static bool boot_read(const struct v163_scope *scope,vm_offset_t base,uint32_t off,uint32_t *value,uint64_t end)
++{
++    if(!value||!base||++rh_boot.accesses>V167_MAX_ACCESSES){rh_boot.io_error=VG2_LIMIT;return false;}
++    if(!boot_tick(scope,end))return false;
++    *value=rh_read(base,off);return boot_tick(scope,end);
++}
++static enum vg2_result boot_io_error(void)
++{return rh_boot.io_error==VG2_OK?VG2_IO:rh_boot.io_error;}
++static enum vg2_result boot_sw(const struct v163_scope *scope,bool capture,uint64_t end)
++{
++    for(unsigned s=0;s<6u;s++){
++        struct v167_sw_image got={0};uint32_t idle=0;uint32_t b=(s+2u)*RH_TCS_STRIDE;
++        if(!boot_read(scope,rh_tcs,b+RH_CONTROL,&got.control,end)||
++            !boot_read(scope,rh_tcs,b+RH_ENABLE,&got.enable,end)||
++            !boot_read(scope,rh_tcs,b+RH_WAIT,&got.wait,end)||
++            !boot_read(scope,rh_tcs,b+RH_STATUS,&idle,end))return boot_io_error();
++        if(!idle||idle==UINT32_MAX||got.control==UINT32_MAX||got.wait==UINT32_MAX||
++            (got.enable&~((1u<<rh_ncpt)-1u)))return VG2_POLICY;
++        for(unsigned c=0;c<rh_ncpt;c++)for(unsigned word=0;word<3u;word++)
++            if(!boot_read(scope,rh_tcs,b+RH_MSGID+c*RH_CMD_STRIDE+4u*word,&got.payload[c][word],end))return boot_io_error();
++        if(capture)rh_boot.sleep_wake[s]=got;
++        else if(memcmp(&got,&rh_boot.sleep_wake[s],sizeof(got)))return VG2_STALE;
++    }
++    return VG2_OK;
++}
++static enum vg2_result boot_pll(const struct v163_scope *scope,struct v164_pll_raw *raw,uint64_t end)
++{
++    static const uint32_t off[7]={0,4,0xc,0x38,0x40,0x2018,0x2000};
++    for(unsigned i=0;i<7u;i++)if(!boot_read(scope,i<5u?rh_boot.gcc:rh_boot.votes,off[i],&raw->words[i],end))return boot_io_error();
++    return VG2_OK;
++}
++static enum vg2_result boot_fresh(const struct v163_scope *scope,bool require_enabled,
++    struct v164_pll_decoded *decoded,uint64_t *sampled,uint64_t end)
++{
++    struct v164_pll_raw a={0},b={0};
++    enum vg2_result r=boot_pll(scope,&a,end);if(r!=VG2_OK)return r;
++    r=boot_pll(scope,&b,end);if(r!=VG2_OK)return r;
++    if(!v164_pll_stable(&a,&b))return VG2_STALE;
++    r=v164_pll_decode(&b,V164_XO_NOMINAL_HZ,decoded);if(r!=VG2_OK)return r;
++    if(!decoded->vote_mode||decoded->main_hz!=600000000u||decoded->div_hz!=300000000u)return VG2_POLICY;
++    if(require_enabled&&(!decoded->output_enabled||!decoded->locked||!decoded->apps_vote_observed))return VG2_AGAIN;
++    if(!boot_tick(scope,end))return boot_io_error();
++    *sampled=rh_boot.last_us;return VG2_OK;
++}
++static bool boot_add_client(struct v164_client client)
++{
++    if(rh_boot.client_count>=V164_MAX_CLIENTS)return false;
++    for(unsigned i=0;i<rh_boot.client_count;i++)if(rh_boot.clients[i].key==client.key)return false;
++    rh_boot.clients[rh_boot.client_count++]=client;return true;
++}
++enum vg2_result v167_bootstrap_bind(bool enabled,const struct v163_scope *scope,
++    const struct v161_session *session,const struct v161_identity *id,const struct vgr_live_ref *source,
++    uint64_t end,const struct v167_ref **out)
++{
++    unsigned venus=0,gate=0;struct v163_scope_view view={0};uint64_t now=0;
++    if(out)*out=NULL;if(!out)return VG2_ARGUMENT;
++    PE_parse_boot_argn("venus",&venus,sizeof(venus));PE_parse_boot_argn("venusgmubootstrap",&gate,sizeof(gate));
++    if(!enabled||venus!=1u||gate!=1u)return VG2_DISABLED;
++    enum vg2_result r=v163_scope_query(scope,session,id,source,&view,end);if(r!=VG2_OK)return r;
++    if(rh_gpu.engine.qmp_state!=V163_Q_DONE)return VG2_MISSING;
++    if(rh_boot.lifecycle)return VG2_STATE; /* never reset a previous producer */
++    rh_boot.lifecycle=1u;rh_boot.session=session;rh_boot.source=source;rh_boot.root=view.root;rh_boot.identity=*id;
++    rh_boot.accesses=0;rh_boot.io_error=VG2_OK;rh_boot.last_us=rh_gpu.engine.last_us;
++    const struct vgr_report *report=NULL;const uint8_t *raw=NULL;size_t bytes=0;
++    if(venus_gpu_resources_live_view(source,&report,&raw,&bytes)!=VGR_OK||report!=view.resources||bytes!=VGR_DB_BYTES)return boot_fail(VG2_STALE);
++    r=v164_arc_from_resource(&report->resources[1],&rh_boot.rails[0]);if(r!=VG2_OK)return boot_fail(r);
++    r=v164_arc_from_resource(&report->resources[2],&rh_boot.rails[1]);if(r!=VG2_OK)return boot_fail(r);
++    r=v164_mxc_decode(raw,bytes,&rh_boot.rails[2]);if(r!=VG2_OK)return boot_fail(r);
++    /* Private new clients, not a fabricated import of the previous Apps vote.
++     * Preserve every existing private known client before appending these. */
++    if(!boot_add_client((struct v164_client){.key=1,.sets=1,.min_level={384,384,384},.valid_rails=7,.enabled_rails=7})||
++        !boot_add_client((struct v164_client){.key=2,.sets=1,.min_level={48,0,0},.valid_rails=1,.enabled_rails=1}))return boot_fail(VG2_LIMIT);
++    r=v164_aggregate(rh_boot.rails,rh_boot.clients,rh_boot.client_count,&rh_boot.desired);if(r!=VG2_OK)return boot_fail(r);
++    if(rh_boot.desired.valid_rails[0]!=7u||rh_boot.desired.valid_rails[1])return boot_fail(VG2_POLICY);
++    rh_boot.plan.address[0]=report->resources[3].rpmh_address;rh_boot.plan.data[0]=3u;
++    for(unsigned target=1;target<4u;target++){
++        unsigned rail=3u-target;
++        rh_boot.plan.address[target]=rh_boot.rails[rail].address;
++        rh_boot.plan.data[target]=rh_boot.desired.selector[0][rail];
++    }
++    for(unsigned t=0;t<4u;t++)for(unsigned p=0;p<t;p++)if(rh_boot.plan.address[t]==rh_boot.plan.address[p])return boot_fail(VG2_FORMAT);
++    if(!rh_gpu_clock(NULL,&now)||now>UINT64_MAX-V167_TOTAL_US)return boot_fail(VG2_CLOCK);
++    rh_boot.end_us=now+V167_TOTAL_US;if(end<rh_boot.end_us)rh_boot.end_us=end;
++    /* Source-private plan is published to the same existing bounded engine. */
++    if(rh_gpu.engine.bootstrap_plan)return boot_fail(VG2_STATE);
++    rh_gpu.engine.bootstrap_plan=&rh_boot.plan;
++    r=boot_sw(scope,true,end);if(r!=VG2_OK)return boot_fail(r);
++    r=boot_sw(scope,false,end);if(r!=VG2_OK)return boot_fail(r);
++    rh_boot.gcc=ml_io_map_with_prot(0x00100000u,V167_WINDOW,VM_PROT_READ);
++    if(!rh_boot.gcc||!boot_tick(scope,end))return boot_fail(VG2_IO);
++    rh_boot.votes=ml_io_map_with_prot(0x00150000u,V167_WINDOW,VM_PROT_READ|VM_PROT_WRITE);
++    if(!rh_boot.votes||!boot_tick(scope,end))return boot_fail(VG2_IO);
++    struct v164_pll_decoded configured={0};uint64_t sampled=0;
++    r=boot_fresh(scope,false,&configured,&sampled,end);if(r!=VG2_OK)return boot_fail(r);
++    rh_boot.stage=V167_XO;rh_boot.lifecycle=2u;*out=&rh_boot_ref;return VG2_OK;
++}
++static enum vg2_result boot_transaction(const struct v163_scope *scope,enum v167_target target,bool poll,uint64_t end)
++{
++    unsigned index=target==V167_T_XO?0u:(unsigned)target+1u;enum vg2_result r;
++    struct v163_rsc_tx *t=&rh_gpu.engine.rsc[index];
++    if(!poll){
++        /* Adopt only this same private owner's actual existing XO transaction;
++         * never invent a fresh ACK or reissue an already pending cookie. */
++        if(target==V167_T_XO&&t->state!=V163_R_NEW){
++            if(t->count!=1u||t->addr[0]!=rh_boot.plan.address[0]||t->data[0]!=3u||!t->cookie)return VG2_STATE;
++            rh_boot.cookie=t->cookie;return VG2_OK;
++        }
++        r=v167_rsc_submit_impl(&rh_gpu.engine,scope,target,&rh_boot.cookie,end);
++        rh_boot.write_attempted|=t->cookie!=0;
++        return r;
++    }
++    r=v167_rsc_poll_impl(&rh_gpu.engine,scope,target,rh_boot.cookie,&rh_boot.receipts[target],end);
++    if(r!=VG2_OK)return r;
++    const struct v161_delivery *d=&rh_boot.receipts[target];
++    if(!rh_gpu_identity(&d->identity,&rh_boot.identity)||d->owner!=rh_boot.root||d->retained_ref!=t||
++        d->cookie!=rh_boot.cookie||!d->acknowledged_at_us||!t->ack_us||t->state!=V163_R_DONE)return VG2_STALE;
++    rh_boot.committed|=1u<<(unsigned)target;return VG2_OK;
++}
++enum vg2_result v167_bootstrap_step(const struct v167_ref *ref,const struct v163_scope *scope,uint64_t end)
++{
++    if(ref!=&rh_boot_ref||rh_boot.lifecycle!=2u)return VG2_ARGUMENT;
++    enum vg2_result r=boot_enter(scope,end);if(r!=VG2_OK)return rh_gpu_owned(scope)?boot_fail(r):r;
++    if(rh_boot.stage==V167_FAILED)return rh_boot.failure;
++    if(rh_boot.stage==V167_READY)return VG2_OK;
++    if(++rh_boot.steps>V167_MAX_STEPS)return boot_fail(VG2_LIMIT);
++    if(end>rh_boot.end_us)end=rh_boot.end_us;
++    if(!boot_tick(scope,end))return boot_fail(VG2_TIMEOUT);
++    r=boot_sw(scope,false,end);if(r!=VG2_OK)return boot_fail(r);
++    enum v167_target target=V167_T_XO;bool poll=false;
++    switch(rh_boot.stage){
++    case V167_XO:target=V167_T_XO;break;case V167_XO_WAIT:target=V167_T_XO;poll=true;break;
++    case V167_MXC:target=V167_T_MXC;break;case V167_MXC_WAIT:target=V167_T_MXC;poll=true;break;
++    case V167_MX:target=V167_T_MX;break;case V167_MX_WAIT:target=V167_T_MX;poll=true;break;
++    case V167_CX:target=V167_T_CX;break;case V167_CX_WAIT:target=V167_T_CX;poll=true;break;
++    case V167_PLL_VOTE:{
++        struct v164_pll_decoded d={0};uint64_t sampled=0;
++        r=boot_fresh(scope,false,&d,&sampled,end);if(r!=VG2_OK)return boot_fail(r);
++        if(rh_boot.committed!=15u)return boot_fail(VG2_STATE);
++        uint32_t vote=0,again=0;
++        if(!boot_read(scope,rh_boot.votes,0x2018,&vote,end)||
++            !boot_read(scope,rh_boot.votes,0x2018,&again,end)||vote!=again)return boot_fail(VG2_STALE);
++        rh_boot.old_vote=vote;rh_boot.write_attempted=true;
++        if(!boot_tick(scope,end))return boot_fail(VG2_TIMEOUT);
++        rh_write(rh_boot.votes,0x2018,vote|1u); /* ONLY PLL vote, never L/ALPHA */
++        if(!boot_tick(scope,end)||!boot_read(scope,rh_boot.votes,0x2018,&again,end)||again!=(vote|1u))return boot_fail(VG2_IO);
++        rh_boot.pll_started_us=rh_boot.last_us; /* actual vote readback time */rh_boot.stage=V167_PLL_WAIT;return VG2_AGAIN;
++    }
++    case V167_PLL_WAIT:{
++        struct v164_pll_decoded d={0};uint64_t sampled=0;
++        r=boot_fresh(scope,true,&d,&sampled,end);
++        if(r==VG2_AGAIN)return VG2_AGAIN;
++        if(r!=VG2_OK)return boot_fail(r);
++        rh_boot.stage=V167_READY;return VG2_OK;
++    }
++    default:return boot_fail(VG2_STATE);
++    }
++    r=boot_transaction(scope,target,poll,end);
++    if(r==VG2_AGAIN)return r;
++    if(r!=VG2_OK)return boot_fail(r);
++    r=boot_sw(scope,false,end);if(r!=VG2_OK)return boot_fail(r);
++    if(!poll)rh_boot.stage=(enum v167_stage)((unsigned)rh_boot.stage+1u);
++    else rh_boot.stage=target==V167_T_XO?V167_MXC:target==V167_T_MXC?V167_MX:target==V167_T_MX?V167_CX:V167_PLL_VOTE;
++    return VG2_AGAIN;
++}
++enum vg2_result v167_pins_query(const struct v167_ref *ref,const struct v163_scope *scope,
++    const struct v161_session *session,const struct v161_identity *id,const struct vgr_live_ref *source,
++    struct v167_pin_view *out,uint64_t end)
++{
++    if(out)*out=(struct v167_pin_view){0};if(!out||ref!=&rh_boot_ref)return VG2_ARGUMENT;
++    struct v163_scope_view view={0};enum vg2_result r=v163_scope_query(scope,session,id,source,&view,end);if(r!=VG2_OK)return r;
++    if(rh_boot.lifecycle!=2u||rh_boot.stage!=V167_READY)return VG2_MISSING;
++    if(view.root!=rh_boot.root||source!=rh_boot.source||session!=rh_boot.session||!rh_gpu_identity(id,&rh_boot.identity))return VG2_STALE;
++    r=boot_enter(scope,end);if(r!=VG2_OK)return r;
++    r=boot_sw(scope,false,end);if(r!=VG2_OK)return boot_fail(r);
++    struct v164_pll_decoded d={0};uint64_t sampled=0;
++    r=boot_fresh(scope,true,&d,&sampled,end);if(r!=VG2_OK)return boot_fail(r==VG2_AGAIN?VG2_STALE:r);
++    *out=(struct v167_pin_view){.reference=ref,.owner=view.root,.identity=&rh_boot.identity,.sampled_at_us=sampled,
++        .xo_cookie=rh_boot.receipts[0].cookie,.xo_acknowledged_at_us=rh_boot.receipts[0].acknowledged_at_us,
++        .capabilities=V167_BOOTSTRAP_CAPS,.gpll0_main_hz=d.main_hz,.gpll0_div_hz=d.div_hz,
++        .previous_apps=V167_PREVIOUS_APPS_UNKNOWN_POLICY_TRANSITION,.sleep_wake_unowned=true};
++    for(unsigned rail=0;rail<3u;rail++){
++        unsigned target=3u-rail;
++        out->level[rail]=rh_boot.desired.level[0][rail];out->selector[rail]=rh_boot.desired.selector[0][rail];
++        out->rail_cookie[rail]=rh_boot.receipts[target].cookie;out->rail_acknowledged_at_us[rail]=rh_boot.receipts[target].acknowledged_at_us;
++    }
++    return VG2_OK;
++}
++enum vg2_result v167_observed_dependencies(const struct v164_ref *observed,const struct v163_scope *scope,
++    const struct v161_session *session,const struct v161_identity *id,const struct vgr_live_ref *source,
++    uint32_t required,struct v164_dependency_view *out,uint64_t end)
++{
++    if(out)*out=(struct v164_dependency_view){0};if(!out||!required||(required&~127u))return VG2_ARGUMENT;
++    struct v164_observation witness;
++    enum vg2_result r=v164_observation_query(observed,scope,session,id,source,&witness,end);if(r!=VG2_OK)return r;
++    struct v167_pin_view pins={0};r=v167_pins_query(&rh_boot_ref,scope,session,id,source,&pins,end);if(r!=VG2_OK)return r;
++    *out=(struct v164_dependency_view){.reference=observed,.owner=pins.owner,.identity=pins.identity,
++        .sampled_at_us=pins.sampled_at_us,.held_capabilities=pins.capabilities,
++        .missing=V164_NO_HUB_OWNER|V164_NO_SMMU_BUS_OWNER};
++    return (required&~pins.capabilities)?VG2_MISSING:VG2_OK;
++}
++enum vg2_result v167_observed_v161(const struct v164_ref *observed,const struct v163_scope *scope,
++    const struct v161_binding *binding,struct v161_dependencies *out,uint64_t end)
++{
++    if(out)*out=(struct v161_dependencies){0};if(!out||!binding)return VG2_ARGUMENT;
++    struct v163_scope_view owned={0};
++    enum vg2_result r=v163_scope_query(scope,rh_gpu.session,&binding->identity,binding->live_resources,&owned,end);
++    if(r!=VG2_OK)return r;
++    if(rh_boot.lifecycle!=2u||rh_boot.stage!=V167_READY)return VG2_MISSING;
++    struct v164_observation witness;
++    r=v164_observation_query(observed,scope,rh_boot.session,&binding->identity,binding->live_resources,&witness,end);
++    if(r!=VG2_OK)return r;
++    struct v167_pin_view pins={0};r=v167_pins_query(&rh_boot_ref,scope,rh_boot.session,&binding->identity,binding->live_resources,&pins,end);if(r!=VG2_OK)return r;
++    if(binding->owner_root!=pins.owner||binding->shared_owner!=pins.owner)return VG2_STALE;
++    *out=(struct v161_dependencies){.identity=*pins.identity,.owner=pins.owner,.retained_parent_ref=pins.reference,
++        .sampled_at_us=pins.sampled_at_us,.gpll0_main_hz=pins.gpll0_main_hz,.gpll0_div_hz=pins.gpll0_div_hz,
++        .cx_level=pins.level[0],.mx_level=pins.level[1],.hub_div_raw=V161_HUB_DIV_UNKNOWN};
++    return VG2_OK;
++}
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_bootstrap_internal.h
+@@ -0,0 +1,13 @@
++#ifndef VENUS_GMU_BOOTSTRAP_INTERNAL167_H
++#define VENUS_GMU_BOOTSTRAP_INTERNAL167_H
++#include "venus_gmu_bootstrap.h"
++#include "venus_gmu_transport_internal.h"
++enum v167_target { V167_T_XO, V167_T_MXC, V167_T_MX, V167_T_CX, V167_TARGETS };
++/* Private engine data, not authority. Sole real instance is built from the
++ * private157 snapshot inside sweet_rpmh's actual held-root registry. */
++struct v167_resource_plan { uint32_t address[V167_TARGETS], data[V167_TARGETS]; };
++enum vg2_result v167_rsc_submit_impl(struct v163_engine *, const void *, enum v167_target,
++    uint64_t *, uint64_t);
++enum vg2_result v167_rsc_poll_impl(struct v163_engine *, const void *, enum v167_target,
++    uint64_t, struct v161_delivery *, uint64_t);
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_bootstrap_rsc.c
+@@ -0,0 +1,170 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Exact7ede rpmh-rsc.c __tcs_buffer_write/__tcs_set_trigger/tcs_tx_done,
++ * rpmh.c rpmh_write_batch and clk-rpmh.c lahaina bi_tcxo. Uses the existing
++ * Venus polling/GIC inheritance restrictions, with actual same-owner lease.
++ * No generic resource API, WAIT-register programming, IRQ_ENABLE/GIC write,
++ * generic voltage API, timeout reset/retry, or inherited S/W mutation.
++ *167 typed private source plan is built only inside the actual root owner. */
++#include "venus_gmu_bootstrap_internal.h"
++enum { R_IRQ_ENABLE=0,R_IRQ_STATUS=4,R_IRQ_CLEAR=8,R_WAIT=0x10,
++    R_CONTROL=0x14,R_STATUS=0x18,R_ENABLE=0x1c,R_MSGID=0x30,R_ADDR=0x34,
++    R_DATA=0x38,R_CMD_STATUS=0x3c,R_AMC=1u<<16,R_TRIGGER=1u<<24,
++    R_ISSUED=1u<<8,R_COMPLETE=1u<<16 };
++struct r_snapshot {
++    uint32_t irq_enable,irq_status;
++    struct {uint32_t control,idle,enable,wait,addr[16];} tcs[8];
++};
++static bool r_identity(struct v163_engine *e)
++{
++    uint32_t id,solver,config;
++    if(!v163_read(e,V163_RSC_PA,&id)||!v163_read(e,V163_RSC_PA+4u,&solver)||
++        !v163_read(e,V163_RSC_PA+12u,&config))return false;
++    if(id!=e->rsc_id||solver!=e->rsc_solver||config!=e->rsc_config) {
++        v163_fail(e,VG2_STALE);return false;
++    }
++    return true; /* identity stability, never independent ownership proof */
++}
++static bool r_snapshot(struct v163_engine *e,struct r_snapshot *s)
++{
++    if(!r_identity(e)||!v163_read(e,V163_TCS_PA+R_IRQ_ENABLE,&s->irq_enable)||
++       !v163_read(e,V163_TCS_PA+R_IRQ_STATUS,&s->irq_status))return false;
++    /* Preserve unrelated/hidden-source bits just as the proven L2C owner does.
++     * Only the chosen ACTIVE bit participates in this request's fresh ACK. */
++    if(s->irq_enable==UINT32_MAX||s->irq_status==UINT32_MAX) {v163_fail(e,VG2_FORMAT);return false;}
++    for(unsigned t=0;t<8u;++t) {
++        uint64_t b=V163_TCS_PA+t*V163_TCS_STRIDE;
++        if(!v163_read(e,b+R_CONTROL,&s->tcs[t].control)||!v163_read(e,b+R_STATUS,&s->tcs[t].idle)||
++           !v163_read(e,b+R_ENABLE,&s->tcs[t].enable)||!v163_read(e,b+R_WAIT,&s->tcs[t].wait))return false;
++        if(s->tcs[t].control==UINT32_MAX||s->tcs[t].idle==UINT32_MAX||
++            (s->tcs[t].enable&~((1u<<e->ncpt)-1u))||s->tcs[t].wait==UINT32_MAX) {
++            v163_fail(e,VG2_FORMAT);return false;
++        }
++        for(unsigned c=0;c<e->ncpt;++c)
++            if(!v163_read(e,b+R_ADDR+c*V163_CMD_STRIDE,&s->tcs[t].addr[c]))return false;
++    }
++    return true;
++}
++static bool r_equal(const struct r_snapshot *a,const struct r_snapshot *b)
++{
++    const uint8_t *x=(const uint8_t *)a,*y=(const uint8_t *)b;
++    for(size_t i=0;i<sizeof(*a);++i)if(x[i]!=y[i])return false;
++    return true;
++}
++static bool r_live(struct v163_engine *e,const struct v163_rsc_tx *t,bool before_trigger)
++{
++    uint32_t irq_en,irq;
++    if(!r_identity(e)||!v163_irq_quiet(e,false)||!v163_read(e,V163_TCS_PA+R_IRQ_ENABLE,&irq_en)||
++       !v163_read(e,V163_TCS_PA+R_IRQ_STATUS,&irq))return false;
++    if(irq_en!=t->irq_enable||irq==UINT32_MAX||(before_trigger&&(irq&(1u<<t->chosen)))) {
++        v163_fail(e,VG2_POLICY);return false;
++    }
++    return true;
++}
++enum vg2_result v167_rsc_submit_impl(struct v163_engine *e,const void *scope,enum v167_target target,
++    uint64_t *cookie,uint64_t end)
++{
++    struct r_snapshot a={0},b={0};int chosen=-1;uint64_t now;
++    unsigned index=target==V167_T_XO?0u:(unsigned)target+1u;
++    if(cookie)*cookie=0;
++    if(!e||!cookie||(unsigned)target>=V167_TARGETS)return VG2_ARGUMENT;
++    enum vg2_result result=v163_begin(e,scope,end);if(result!=VG2_OK)return result;
++    if(e->qmp_state!=V163_Q_DONE)return VG2_MISSING;
++    if(e->ncpt<3u||e->ncpt>16u)return v163_fail(e,VG2_FORMAT);
++    struct v163_rsc_tx *t=&e->rsc[index];
++    if(t->state!=V163_R_NEW||t->cookie)return VG2_STATE;
++    for(unsigned i=0;i<V163_RSC_TXNS;++i)
++        if(e->rsc[i].state==V163_R_WAIT||e->rsc[i].state==V163_R_CLEAR_WAIT)return VG2_AGAIN;
++    if(!e->bootstrap_plan)return VG2_MISSING;
++    t->count=1u;t->wait_mask=1u;
++    t->addr[0]=e->bootstrap_plan->address[target];
++    t->data[0]=e->bootstrap_plan->data[target];
++    if(!t->addr[0]||(t->addr[0]&3u)||((t->addr[0]>>16)&7u)!=3u)
++        return v163_fail(e,VG2_FORMAT);
++    if(!r_snapshot(e,&a)||!r_snapshot(e,&b))return e->error;
++    if(!r_equal(&a,&b))return VG2_AGAIN;
++    for(unsigned slot=0;slot<8u;++slot) {
++        /*167: preserve S/W even with equal resource; check ALL ACTIVE plan
++         * conflicts before issuing any parent, never cover a busy client. */
++        if(slot<2u)for(unsigned c=0;c<e->ncpt;++c)if(a.tcs[slot].enable&(1u<<c))
++            for(unsigned k=0;k<V167_TARGETS;++k)
++                if(a.tcs[slot].addr[c]==e->bootstrap_plan->address[k])return v163_fail(e,VG2_POLICY);
++        if(slot>=2u)continue; /* unchanged unknown/unowned SLEEP/WAKE */
++        if(!a.tcs[slot].idle||(a.tcs[slot].control&~R_AMC))return VG2_AGAIN;
++        if(chosen<0&&!a.tcs[slot].enable&&!a.tcs[slot].wait&&
++            (a.irq_enable&(1u<<slot))&&!(a.irq_status&(1u<<slot)))chosen=(int)slot;
++    }
++    if(chosen<0)return VG2_AGAIN;
++    t->chosen=(unsigned)chosen;t->saved_control=a.tcs[chosen].control;t->irq_enable=a.irq_enable;
++    uint64_t base=V163_TCS_PA+t->chosen*V163_TCS_STRIDE;
++    for(unsigned i=0;i<t->count;++i)for(unsigned word=0;word<3u;++word)
++        if(!v163_read(e,base+R_MSGID+i*V163_CMD_STRIDE+4u*word,&t->saved[i][word]))return e->error;
++    if(!r_live(e,t,true)||!v163_now(e,&now))return e->error;
++    if(now>UINT64_MAX-UINT64_C(1000000)||!e->next_cookie||e->next_cookie==UINT64_MAX)
++        return v163_fail(e,VG2_LIMIT);
++    t->end_us=now+UINT64_C(1000000);if(end<t->end_us)t->end_us=end;
++    t->cookie=e->next_cookie++;
++    if(!v163_sync(e,base+R_CONTROL,t->saved_control&~R_TRIGGER)||
++       !v163_sync(e,base+R_CONTROL,0u))return e->error;
++    for(unsigned i=0;i<t->count;++i) {
++        uint32_t msgid=8u|(1u<<16)|((t->wait_mask&(1u<<i))?(1u<<8):0u);
++        uint64_t cmd=base+i*V163_CMD_STRIDE;
++        if(!v163_sync(e,cmd+R_MSGID,msgid)||!v163_sync(e,cmd+R_ADDR,t->addr[i])||
++           !v163_sync(e,cmd+R_DATA,t->data[i]))return e->error;
++    }
++    /* Native __tcs_buffer_write never programs R_WAIT; preflight required0. */
++    if(!v163_sync(e,base+R_ENABLE,(1u<<t->count)-1u)||
++       !v163_sync(e,base+R_CONTROL,R_AMC)||!r_live(e,t,true))return e->error;
++    t->state=V163_R_WAIT;
++    if(!v163_write(e,base+R_CONTROL,R_AMC|R_TRIGGER)||!v163_now(e,&now))return e->error;
++    *cookie=t->cookie;return VG2_OK;
++}
++enum vg2_result v167_rsc_poll_impl(struct v163_engine *e,const void *scope,enum v167_target target,
++    uint64_t cookie,struct v161_delivery *delivery,uint64_t end)
++{
++    uint32_t irq,idle,control,enable,wait;uint64_t now;
++    struct v163_rsc_tx *t;
++    if(delivery)*delivery=(struct v161_delivery){0};
++    if(!e||!delivery||!cookie||(unsigned)target>=V167_TARGETS)return VG2_ARGUMENT;
++    t=&e->rsc[target==V167_T_XO?0u:(unsigned)target+1u];
++    if(cookie!=t->cookie||t->state==V163_R_NEW)return VG2_STALE;
++    enum vg2_result result=v163_begin(e,scope,end);if(result!=VG2_OK)return result;
++    uint64_t base=V163_TCS_PA+t->chosen*V163_TCS_STRIDE;
++    if(!r_live(e,t,false)||!v163_now(e,&now))return e->error;
++    if(t->state!=V163_R_DONE&&now>=t->end_us)return v163_fail(e,VG2_TIMEOUT);
++    if(t->state==V163_R_WAIT) {
++        bool complete=true;
++        if(!v163_read(e,V163_TCS_PA+R_IRQ_STATUS,&irq)||!v163_read(e,base+R_STATUS,&idle))return e->error;
++        for(unsigned i=0;i<t->count;++i) {
++            uint32_t status,need=R_ISSUED|((t->wait_mask&(1u<<i))?R_COMPLETE:0u);
++            if(!v163_read(e,base+R_CMD_STATUS+i*V163_CMD_STRIDE,&status))return e->error;
++            if(status==UINT32_MAX)return v163_fail(e,VG2_IO);
++            complete&=(status&need)==need;
++        }
++        if(irq==UINT32_MAX||idle==UINT32_MAX)return v163_fail(e,VG2_IO);
++        if(!(irq&(1u<<t->chosen))||!idle||!complete)return VG2_AGAIN;
++        if(!v163_now(e,&now))return e->error;
++        if(now>=t->end_us)return v163_fail(e,VG2_TIMEOUT);
++        t->ack_us=now;
++        /* Proven fresh ACK: native trigger-off then AMC-off, clear only own
++         * enabled commands. Restore our formerly unused payload, not votes. */
++        if(!v163_sync(e,base+R_CONTROL,R_AMC)||!v163_sync(e,base+R_CONTROL,0u)||
++           !v163_sync(e,base+R_ENABLE,0u)||!v163_sync(e,base+R_CONTROL,t->saved_control))return e->error;
++        for(unsigned i=0;i<t->count;++i)for(unsigned word=0;word<3u;++word)
++            if(!v163_sync(e,base+R_MSGID+i*V163_CMD_STRIDE+4u*word,t->saved[i][word]))return e->error;
++        if(!r_live(e,t,false)||!v163_write(e,V163_TCS_PA+R_IRQ_CLEAR,1u<<t->chosen))return e->error;
++        t->state=V163_R_CLEAR_WAIT;
++    }
++    if(t->state==V163_R_CLEAR_WAIT) {
++        if(!v163_read(e,V163_TCS_PA+R_IRQ_STATUS,&irq)||!v163_read(e,base+R_STATUS,&idle)||
++           !v163_read(e,base+R_CONTROL,&control)||!v163_read(e,base+R_ENABLE,&enable)||
++           !v163_read(e,base+R_WAIT,&wait))return e->error;
++        if(irq==UINT32_MAX||idle==UINT32_MAX)return v163_fail(e,VG2_IO);
++        if(irq&(1u<<t->chosen))return VG2_AGAIN; /* never repeat a W1C write */
++        if(!idle||control!=t->saved_control||enable||wait)return v163_fail(e,VG2_STATE);
++        t->state=V163_R_DONE;
++    }
++    *delivery=(struct v161_delivery){.identity=e->identity,.owner=e->root,.retained_ref=t,
++        .cookie=cookie,.acknowledged_at_us=t->ack_us,
++        .ab_kBps=0u,.ib_kBps=0u};
++    return VG2_OK;
++}
+--- a/bsd/dev/venus_gpu/venus_gmu_dependencies.h
++++ b/bsd/dev/venus_gpu/venus_gmu_dependencies.h
+@@ -83,15 +83,17 @@
+     struct v164_observation *, uint64_t deadline_us);
+ /*165/composite broker gate: OK would require genuine retained provider pins
+  * covering every requested capability under this entire163 execution scope.
+- * No production floor/clock-owner producer exists in this read-only revision:
+- * valid observations therefore return MISSING, held_capabilities=0.
++ * Without a genuine bound167 producer, observations return MISSING/caps0.
++ *167 may add only its actual active31 pins after fresh source/PLL checks;
++ * an observed enabled clock alone never creates those retained references.
+  * Neither caller booleans, tables, cached observations nor token addresses
+  * can mint those pins. There is no public setter/constructor/release/undo. */
+ enum vg2_result v164_dependencies_query(const struct v164_ref *, const struct v163_scope *,
+     const struct v161_session *, const struct v161_identity *, const struct vgr_live_ref *,
+     uint32_t required_capabilities, struct v164_dependency_view *, uint64_t deadline_us);
+ /* Thin161 callback: context is the genuine164 reference, scope is canonical163.
+- * Returns MISSING until the missing retained providers are implemented. */
++ *167 dispatch consumes the actual retained bootstrap producer; without it
++ * returns MISSING. Bootstrap HUB divider is explicitly UNKNOWN, not zero. */
+ enum vg2_result v164_v161_dependencies(void *context, const void *scope,
+     const struct v161_binding *, struct v161_dependencies *, uint64_t deadline_us);
+ #ifdef __cplusplus
+--- a/bsd/dev/venus_gpu/venus_gmu_dependencies_xnu.c
++++ b/bsd/dev/venus_gpu/venus_gmu_dependencies_xnu.c
+@@ -2,6 +2,7 @@
+  * An observed enabled clock is not a retained clock/voltage-owner reference. */
+ #include "venus_gmu_dependencies.h"
+ #include "venus_gmu_transports.h"
++#include "venus_gmu_bootstrap.h"
+ #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(VENUS_DEPENDENCIES_HOST_TEST)
+ #ifdef VENUS_DEPENDENCIES_HOST_TEST
+ #include "venus_dependencies_test_shim.h"
+@@ -169,12 +170,7 @@
+     if(!required||(required&~127u))return VG2_ARGUMENT;
+     struct v163_scope_view view={0};enum vg2_result r=query(ref,scope,session,id,live,&view,end);
+     if(r!=VG2_OK)return r;
+-    *out=(struct v164_dependency_view){.reference=ref,.owner=view.root,
+-        .identity=&registry.observation.identity,.sampled_at_us=registry.observation.sampled_at_us,
+-        .held_capabilities=0,.missing=registry.observation.missing};
+-    /* Deliberate integration boundary: this revision has no floor/clock owner
+-     * minting path, so no cached value can promote observation into a lease. */
+-    return VG2_MISSING;
++    return v167_observed_dependencies(ref,scope,session,id,live,required,out,end);
+ }
+ enum vg2_result v164_v161_dependencies(void *context,const void *scope,
+     const struct v161_binding *binding,struct v161_dependencies *out,uint64_t end)
+@@ -186,7 +182,7 @@
+     if(__atomic_load_n(&registry.state,__ATOMIC_ACQUIRE)!=2u)return VG2_MISSING;
+     if(binding->owner_root!=registry.owner||binding->shared_owner!=registry.owner||
+         binding->resources!=registry.resources)return VG2_STALE;
+-    return v164_dependencies_query(context,scope,registry.session,
+-        &binding->identity,binding->live_resources,V164_161_REQUIRED,&view,end);
++    (void)view;
++    return v167_observed_v161(context,scope,binding,out,end);
+ }
+ #endif
+--- a/bsd/dev/venus_gpu/venus_gmu_power.c
++++ b/bsd/dev/venus_gpu/venus_gmu_power.c
+@@ -176,7 +176,9 @@
+     }else{
+         if(op->kind!=WRITE&&!read32(s,op->pa,&value))return io_error(s);
+         if(op->kind==READ_HUB){
+-            if((value&15u)!=s->dependencies.hub_div_raw)return VG2_STALE;
++            if(s->dependencies.hub_div_raw!=V161_HUB_DIV_UNKNOWN&&
++                (value&15u)!=s->dependencies.hub_div_raw)return VG2_STALE;
++            if((value&15u)>1u)return VG2_POLICY;
+             s->hub_div=(value&15u)+1u;
+             if(s->hub_div==1)s->hub_config=0x100603;
+             else if(s->hub_div==2&&s->dependencies.cx_level>=256)s->hub_config=0x100503;
+@@ -240,7 +242,9 @@
+             !s->dependencies.retained_parent_ref||s->dependencies.retained_parent_ref==s->scope||s->dependencies.retained_parent_ref==s->parent_scope||
+             s->dependencies.sampled_at_us<s->submitted_at_us||s->dependencies.sampled_at_us>s->last_us||
+             s->dependencies.gpll0_main_hz!=600000000||s->dependencies.gpll0_div_hz!=300000000||
+-            s->dependencies.cx_level<64||s->dependencies.mx_level<64||s->dependencies.hub_div_raw>1||
++            s->dependencies.cx_level<64||s->dependencies.mx_level<64||
++            (s->dependencies.hub_div_raw!=V161_HUB_DIV_UNKNOWN&&s->dependencies.hub_div_raw>1)||
++            (s->dependencies.hub_div_raw==V161_HUB_DIV_UNKNOWN&&s->dependencies.cx_level<256)||
+             (s->dependencies.hub_div_raw==1&&s->dependencies.cx_level<256)||
+             !has_level(&s->binding.resources->resources[1],s->dependencies.cx_level)||
+             !has_level(&s->binding.resources->resources[2],s->dependencies.mx_level))return VG2_MISSING;
+--- a/bsd/dev/venus_gpu/venus_gmu_power.h
++++ b/bsd/dev/venus_gpu/venus_gmu_power.h
+@@ -7,6 +7,7 @@
+ #endif
+ #define VENUS_GMU_POWER_XNU_DEFAULT_ENABLED 0
+ #define V161_MAX_OPS 80u
++#define V161_HUB_DIV_UNKNOWN UINT32_MAX
+ #define V161_DDR_MIN_KBPS 1761718u
+ enum v161_state { V161_OFF, V161_QMP_SUBMIT, V161_QMP_WAIT, V161_DEPENDENCIES,
+     V161_PREPARE, V161_PREPARED, V161_NATIVE_CONFIG, V161_IRQ, V161_DDR_SUBMIT,
+--- a/bsd/dev/venus_gpu/venus_gmu_transport_internal.h
++++ b/bsd/dev/venus_gpu/venus_gmu_transport_internal.h
+@@ -15,7 +15,7 @@
+ /* P2 root+one derived child per step, independent161 steps, QMP/core steps,
+  * then small terminal-call margin. Never reuse a token address within boot. */
+ #define V163_MAX_SCOPES (2u*VG2_P2_MAX_STEPS+V163_POWER_STEPS_LIMIT+V163_MAX_STEPS+32u)
+-#define V163_RSC_TXNS 2u
++#define V163_RSC_TXNS 5u /*167: XO/DDR + MXC/MX/CX once-only journal */
+ /* Internal protocol engine only. These structs confer NO production authority.
+  * The sole production adapter is inside sweet_rpmh and checks its private
+  * root/scope registry, current thread and held original rh_lock on EVERY access.
+@@ -36,6 +36,7 @@
+     uint32_t addr[3], data[3], saved[3][3]; /* msgid/addr/data */
+     uint64_t cookie, end_us, ack_us;
+ };
++struct v167_resource_plan;
+ struct v163_engine {
+     struct v163_reg_io io;
+     const void *scope;
+@@ -50,6 +51,7 @@
+     enum v163_qmp_state qmp_state;
+     uint32_t peer_offset, peer_size, local_offset, local_size;
+     uint64_t qmp_open_end_us, qmp_tx_end_us, qmp_cookie, qmp_ack_us;
++    const struct v167_resource_plan *bootstrap_plan; /*source-private167*/
+     struct v163_rsc_tx rsc[V163_RSC_TXNS];
+ };
+ enum vg2_result v163_begin(struct v163_engine *, const void *, uint64_t);

@@ -1,0 +1,129 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -122,6 +122,7 @@
+ bsd/dev/venus_gpu/venus_gmu_transport_qmp.c	standard
+ bsd/dev/venus_gpu/venus_gmu_transport_rsc.c	standard
+ bsd/dev/venus_gpu/venus_gmu_bootstrap_rsc.c	standard
++bsd/dev/venus_gpu/venus_gmu_firmware_source.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies_xnu.c	standard
+ bsd/dev/venus_gpu/venus_gmu_readonly.c	standard
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_firmware_source.c
+@@ -0,0 +1,85 @@
++/* The actual phone's raw-LP GMU source, supplied as ADT data by the host.
++ * No binary firmware is included in the repository or copied to the root.
++ */
++#include "venus_gmu_firmware_source.h"
++#include "venus_sha256.h"
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(V168_HOST_TEST)
++#ifdef V168_HOST_TEST
++#include "v168_test_shim.h"
++#else
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#endif
++
++struct v168_firmware_ref { unsigned private_source; };
++static const struct v168_firmware_ref private_ref={168u};
++static const uint8_t actual_sha[32]={
++    0x6b,0xb9,0x36,0x0a,0x16,0x01,0x25,0x3a,
++    0x86,0xee,0x3a,0xe1,0xb9,0xb9,0x16,0xf5,
++    0xf1,0x83,0x2a,0x72,0xd5,0x5e,0x9b,0x85,
++    0x73,0x56,0x7f,0x17,0x40,0xc9,0x4e,0x2b
++};
++static struct {
++    unsigned state; /* NEW0 -> COPYING1 -> immutable READY2 / FAILED3 */
++    enum vg2_result failure;
++    uint8_t bytes[V168_GMU_BYTES], sha[32];
++    struct venus_gmu_plan native_plan; /* retained, never on the kernel stack */
++} registry;
++
++static bool equal(const uint8_t *a,const uint8_t *b,size_t n)
++{ for(size_t i=0;i<n;i++)if(a[i]!=b[i])return false;return true; }
++static enum vg2_result fail(enum vg2_result r)
++{
++    registry.failure=r;
++    __atomic_store_n(&registry.state,3u,__ATOMIC_RELEASE);
++    return r;
++}
++
++enum vg2_result v168_xnu_firmware_get(bool enabled,const struct v168_firmware_ref **out)
++{
++    unsigned venus=0;
++    if(out)*out=NULL;
++    if(!enabled)return VG2_DISABLED;
++    (void)PE_parse_boot_argn("venus",&venus,sizeof(venus));
++    if(venus!=1u)return VG2_DISABLED;
++    if(!out)return VG2_ARGUMENT;
++    unsigned state=__atomic_load_n(&registry.state,__ATOMIC_ACQUIRE);
++    if(state==2u){*out=&private_ref;return VG2_OK;}
++    if(state==3u)return registry.failure;
++    unsigned expected=0;
++    if(!__atomic_compare_exchange_n(&registry.state,&expected,1u,false,
++        __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return VG2_AGAIN;
++    DTEntry entry=NULL;
++    const void *property=NULL;
++    unsigned int bytes=0;
++    if(SecureDTLookupEntry(NULL,V168_ADT_NODE,&entry)!=kSuccess||!entry||
++        SecureDTGetProperty(entry,V168_ADT_PROPERTY,&property,&bytes)!=kSuccess||!property)
++        return fail(VG2_MISSING);
++    if(bytes!=V168_GMU_BYTES)return fail(VG2_RANGE);
++    /* Only the bounded property is read. Validation hashes this retained copy,
++     * so a changing input cannot be published as an unverified borrowed view. */
++    const uint8_t *source=property;
++    for(size_t i=0;i<V168_GMU_BYTES;i++)registry.bytes[i]=source[i];
++    if(!vg2_sha256(registry.bytes,sizeof(registry.bytes),registry.sha))return fail(VG2_HASH);
++    if(!equal(registry.sha,actual_sha,sizeof(actual_sha)))return fail(VG2_HASH);
++    struct venus_error error;
++    if(venus_gmu_validate((struct venus_blob){registry.bytes,sizeof(registry.bytes)},
++        &registry.native_plan,&error)!=VENUS_OK)return fail(VG2_FORMAT);
++    if(!registry.native_plan.structurally_valid)return fail(VG2_FORMAT);
++    __atomic_store_n(&registry.state,2u,__ATOMIC_RELEASE);
++    *out=&private_ref;
++    return VG2_OK;
++}
++
++enum vg2_result v168_firmware_query(const struct v168_firmware_ref *ref,
++    struct venus_blob *blob,uint8_t sha[32])
++{
++    if(blob)*blob=(struct venus_blob){NULL,0};
++    if(sha)for(size_t i=0;i<32u;i++)sha[i]=0;
++    if(ref!=&private_ref||!blob||!sha)return VG2_ARGUMENT;
++    if(__atomic_load_n(&registry.state,__ATOMIC_ACQUIRE)!=2u)return VG2_MISSING;
++    *blob=(struct venus_blob){registry.bytes,sizeof(registry.bytes)};
++    for(size_t i=0;i<32u;i++)sha[i]=registry.sha[i];
++    return VG2_OK;
++}
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_firmware_source.h
+@@ -0,0 +1,28 @@
++#ifndef VENUS_GMU_FIRMWARE_SOURCE168_H
++#define VENUS_GMU_FIRMWARE_SOURCE168_H
++#include "venus_gmu_p2.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define V168_XNU_DEFAULT_ENABLED 0
++#define V168_GMU_BYTES 55256u
++#define V168_ADT_NODE "/venus-gmu-firmware"
++#define V168_ADT_PROPERTY "a660-gmu"
++struct v168_firmware_ref;
++/* Read-only source provider; no init caller, root-file write or MMIO.
++ * Exact venus=1 and enabled are required. The ADT property must have the
++ * actual phone's exact GMU length/SHA and pass the native structural parser.
++ * Only this producer copies it into one-shot, boot-retained private storage.
++ * A valid source is not authentication or proof that firmware executed.
++ */
++enum vg2_result v168_xnu_firmware_get(bool enabled,
++    const struct v168_firmware_ref **);
++/* Only the genuine ready private reference exposes the immutable retained
++ * bytes and their actual SHA. Caller-populated buffers cannot mint this ref.
++ */
++enum vg2_result v168_firmware_query(const struct v168_firmware_ref *,
++    struct venus_blob *, uint8_t sha256[32]);
++#ifdef __cplusplus
++}
++#endif
++#endif
