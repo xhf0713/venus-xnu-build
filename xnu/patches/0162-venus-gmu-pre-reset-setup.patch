@@ -1,0 +1,384 @@
+--- a/bsd/dev/venus_gpu/venus_gmu_contract.c
++++ b/bsd/dev/venus_gpu/venus_gmu_contract.c
+@@ -54,7 +54,7 @@
+ {
+     if(h)zero(h,sizeof(*h));
+     if(!p||!e||!h)return VG2_ARGUMENT;
+-    if(!nonzero(e->boot_id,16)||!nonzero(e->observation_digest,32)||!e->ownership_epoch)return VG2_MISSING;
++    if(!nonzero(e->boot_id,16)||!nonzero(e->observation_digest,32)||!e->ownership_epoch||!e->run_nonce)return VG2_MISSING;
+     if(e->observed_chipid!=venus_a660_expected.expected_chipid || e->gmu_stream_id!=5 || e->gmu_stream_mask!=0x400)return VG2_POLICY;
+     if(!e->context_supplied||!e->smr_supplied||!e->route_owned||!e->page_table_owned||!e->observed_ttbr||
+         !e->translation_attributes_verified||!e->fault_baseline_clean)return VG2_MISSING;
+@@ -62,9 +62,14 @@
+         !venus_range_contains(e->owned_page_table,e->decoded_page_table_pa,4096))return VG2_MISSING;
+     if(!e->context_count||e->context_count>128||e->context_bank>=e->context_count||
+         !e->smr_count||e->smr_count>128||e->smr_index>=e->smr_count)return VG2_RANGE;
+-    if(!e->cx_mx_domains_on||!e->gmu_hub_clocks_on||!e->smmu_bus_on||!e->ddr_minimum_vote_verified||
+-        !e->gmu_reset_asserted||!e->native_register_config_verified||!e->pdc_rsc_plan_reviewed||
++    if(!e->cx_mx_domains_on||!e->gmu_hub_clocks_on||!e->smmu_bus_on||
++        !e->gmu_reset_asserted||!e->pdc_rsc_plan_reviewed||
+         !e->hfi_poll_irq_route_owned||!e->hfi_message_irq_masked)return VG2_MISSING;
++    if(e->pre_reset.version!=VG2_PRE_RESET_PLAN_VERSION||!e->pre_reset.native_config_reviewed||
++        !e->pre_reset.ddr_plan_reviewed||!nonzero(e->pre_reset.native_plan_digest,32)||
++        !nonzero(e->pre_reset.ddr_plan_digest,32))return VG2_MISSING;
++    if(!e->pre_reset.ddr_min_kBps||e->pre_reset.ddr_ab_kBps||
++        (e->pre_reset.hfi_interrupt_mask&6u)!=6u)return VG2_POLICY; /* normal HFI queues stay masked */
+     if(!p->allocation_count||p->allocation_count>VG2_MAX_ALLOCATIONS||!p->total_pages||p->total_pages>VG2_MAX_PAGES||
+         e->page_count!=p->total_pages||!e->owned_ram_count||e->owned_ram_count>VG2_MAX_OWNED_RAM)return VG2_RANGE;
+     uint32_t declared_pages=0;unsigned hfi_count=0,log_count=0;
+--- a/bsd/dev/venus_gpu/venus_gmu_contract.h
++++ b/bsd/dev/venus_gpu/venus_gmu_contract.h
+@@ -9,6 +9,7 @@
+ #define VG2_MAX_PAGES 128u
+ #define VG2_MAX_OWNED_RAM 16u
+ #define VG2_PAGE_BYTES 4096u
++#define VG2_PRE_RESET_PLAN_VERSION 1u
+ enum vg2_memory_role { VG2_FW_BACKING, VG2_LOG, VG2_HFI };
+ enum vg2_cache_policy { VG2_CACHE_UNSPECIFIED, VG2_COHERENT_SHARED, VG2_UNCACHED_SHARED, VG2_WRITEBACK_EXCLUSIVE };
+ struct vg2_allocation { uint32_t iova, bytes; enum vg2_memory_role role; };
+@@ -25,12 +26,22 @@
+     enum vg2_cache_policy cache_policy;
+     bool iommu_mapping_verified, privileged_read_write, nonsecure;
+ };
++/* Reviewed, immutable plans only: none of these fields says a vote or native
++ * register write has happened. The native adapter owns their full provenance.
++ * kBps is the native DDR table unit; first-boot AB is zero. */
++struct vg2_pre_reset_plan {
++    uint32_t version;
++    bool native_config_reviewed, ddr_plan_reviewed;
++    uint8_t native_plan_digest[32], ddr_plan_digest[32];
++    uint32_t ddr_min_kBps, ddr_ab_kBps;
++    uint32_t hfi_interrupt_mask, ao_interrupt_mask;
++};
+ /* Evidence is provided by a reviewed native resource adapter for the SAME boot.
+  * These fields are assertions with provenance, not generated ownership proof.
+  * No defaults, CB/SMR guesses or physical-address allocation occur here. */
+ struct vg2_runtime_evidence {
+     uint8_t boot_id[16], observation_digest[32];
+-    uint64_t ownership_epoch;
++    uint64_t ownership_epoch, run_nonce; /* nonzero, unique for this one-shot session */
+     uint32_t observed_chipid, gmu_stream_id, gmu_stream_mask;
+     bool context_supplied, smr_supplied, route_owned, page_table_owned;
+     uint32_t context_bank, context_count, smr_index, smr_count;
+@@ -39,8 +50,9 @@
+     struct venus_range owned_page_table;
+     bool ttbr_decoding_verified;
+     bool translation_attributes_verified, fault_baseline_clean;
+-    bool cx_mx_domains_on, gmu_hub_clocks_on, smmu_bus_on, ddr_minimum_vote_verified;
+-    bool gmu_reset_asserted, native_register_config_verified, pdc_rsc_plan_reviewed;
++    bool cx_mx_domains_on, gmu_hub_clocks_on, smmu_bus_on;
++    bool gmu_reset_asserted, pdc_rsc_plan_reviewed;
++    struct vg2_pre_reset_plan pre_reset;
+     bool hfi_poll_irq_route_owned, hfi_message_irq_masked;
+     struct venus_range owned_ram[VG2_MAX_OWNED_RAM];
+     size_t owned_ram_count;
+--- a/bsd/dev/venus_gpu/venus_gmu_p2.c
++++ b/bsd/dev/venus_gpu/venus_gmu_p2.c
+@@ -1,9 +1,32 @@
+ #include "venus_gmu_p2.h"
++#include "venus_sha256.h"
+ _Static_assert(__atomic_always_lock_free(4, 0), "one-shot lifecycle requires lock-free 32-bit atomics");
+ enum { LIFE_BINDING=0x42494e44u, LIFE_CONSUMED=0x434f4e53u };
+ enum { REG_ITCM=0x1b400,REG_DTCM=0x1c400,REG_RESET=0x1f800,REG_FW_INIT=0x1f81c,
+-    REG_LOG=0x1f900,REG_HFI_STATUS=0x1f980,REG_CHIP=0x1f982,REG_QTBL=0x1f985,
+-    REG_HFI_INIT=0x1f986,REG_DOORBELL=0x1f994 };
++    REG_LOG=0x1f900,REG_HFI_STATUS=0x1f980,REG_CHIP=0x1f982,REG_QTBL_INFO=0x1f984,REG_QTBL=0x1f985,
++    REG_HFI_INIT=0x1f986,REG_HFI_MASK=0x1f993,REG_DOORBELL=0x1f994,REG_AO_MASK=0x23b06 };
++static bool same_bytes(const uint8_t *a,const uint8_t *b,size_t n)
++{for(size_t i=0;i<n;++i)if(a[i]!=b[i])return false;return true;}
++static bool any_byte(const uint8_t *p,size_t n)
++{for(size_t i=0;i<n;++i)if(p[i])return true;return false;}
++bool vg2_pre_reset_receipt_digest(const struct vg2_pre_reset_receipt *p,uint8_t out[32])
++{
++    if(!p||!out)return false;
++    uint8_t bytes[240]={'V','G','2','P','R','E','3',0};size_t at=8;
++    for(size_t i=0;i<16;++i)bytes[at++]=p->boot_id[i];
++    for(size_t i=0;i<32;++i)bytes[at++]=p->expected_firmware_sha256[i];
++    for(size_t i=0;i<32;++i)bytes[at++]=p->native_plan_digest[i];
++    for(size_t i=0;i<32;++i)bytes[at++]=p->ddr_plan_digest[i];
++    const uint64_t wide[]={p->ownership_epoch,p->run_nonce,p->step_id,p->upload_complete_at_us,p->cache_visible_at_us,
++        p->native_config_completed_at_us,p->ddr_acknowledged_at_us,p->receipt_at_us,p->ddr_request_cookie};
++    const uint32_t narrow[]={(uint32_t)p->status,p->reset_value,p->chip_value,p->qtbl_addr,p->qtbl_info,p->log_value,
++        p->core_version,p->hfi_version,p->ddr_min_kBps,p->ddr_ab_kBps,p->hfi_interrupt_mask,p->ao_interrupt_mask};
++    for(size_t i=0;i<sizeof(wide)/sizeof(wide[0]);++i)
++        for(unsigned j=0;j<8;++j)bytes[at++]=(uint8_t)(wide[i]>>(j*8u));
++    for(size_t i=0;i<sizeof(narrow)/sizeof(narrow[0]);++i)
++        for(unsigned j=0;j<4;++j)bytes[at++]=(uint8_t)(narrow[i]>>(j*8u));
++    return at==sizeof(bytes)&&vg2_sha256(bytes,sizeof(bytes),out);
++}
+ static uint32_t le32(const uint8_t *p)
+ {return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
+ static void request_stop(struct vg2_p2 *c,enum vg2_result reason)
+@@ -86,7 +109,7 @@
+     if(!__atomic_compare_exchange_n(&c->lifecycle,&fresh,LIFE_BINDING,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return VG2_STATE;
+     if(!enabled){c->state=VG2_P2_OFF;return finish_bind(c,VG2_DISABLED);}
+     if(!e||!io||!io->try_acquire_step||!io->release_step||!io->monotonic_us||!io->read32||!io->write32||
+-        !io->faults_unchanged||!io->post_fw_setup||!io->clean||!io->invalidate||
++        !io->faults_unchanged||!io->pre_reset_setup||!io->post_fw_setup||!io->clean||!io->invalidate||
+         !io->barrier_to_peer||!io->barrier_from_peer)return finish_bind(c,fail(c,VG2_MISSING));
+     if(!sequence||sequence>4095||!timeout||timeout>1000000u)return finish_bind(c,fail(c,VG2_RANGE));
+     enum vg2_result r=vg2_native_memory_plan(firmware,log,hfi,&c->memory);
+@@ -100,21 +123,93 @@
+     c->hfi.visibility=(struct vg2_visibility){c,clean,invalidate,to_peer,from_peer};
+     c->sequence.next=sequence;c->last_time_us=now;c->stage_timeout_us=timeout;
+     c->deadline_us=now+timeout;c->total_deadline_us=now+(uint64_t)timeout*3u;
++    struct vg2_pre_reset_request *q=&c->pre_reset_request;
++    q->p2_session=c;q->ownership_epoch=e->ownership_epoch;q->run_nonce=e->run_nonce;
++    for(size_t i=0;i<16;++i)q->boot_id[i]=e->boot_id[i];
++    for(size_t i=0;i<32;++i){
++        q->expected_firmware_sha256[i]=c->memory.firmware_sha256[i];
++        q->native_plan_digest[i]=e->pre_reset.native_plan_digest[i];
++        q->ddr_plan_digest[i]=e->pre_reset.ddr_plan_digest[i];
++    }
++    q->expected_core_version=c->memory.expected_core_version;q->expected_hfi_version=c->memory.expected_hfi_version;
++    q->hfi_iova=hfi;q->hfi_bytes=VG2_HFI_PAGE_BYTES;q->log_iova=log;q->log_bytes=4096;
++    q->chipid=e->observed_chipid;q->log_wptr_retention=0;
++    q->ddr_min_kBps=e->pre_reset.ddr_min_kBps;q->ddr_ab_kBps=e->pre_reset.ddr_ab_kBps;
++    q->hfi_interrupt_mask=e->pre_reset.hfi_interrupt_mask;q->ao_interrupt_mask=e->pre_reset.ao_interrupt_mask;
++    q->clock_context=io->context;q->monotonic_us=io->monotonic_us;
+     c->retain_owned_pages=true;c->resources_bound=true;c->state=VG2_P2_BOUND;
+     return finish_bind(c,VG2_AGAIN);
+ }
+-static enum vg2_result handoff(struct vg2_p2 *c)
++static enum vg2_result prepare_memory(struct vg2_p2 *c)
+ {
+     uint32_t v;
+     if(!read32(c,REG_RESET,&v))return io_failure(c);
+     if(!(v&1u))return VG2_POLICY;
+-    if(!read32(c,REG_CHIP,&v))return io_failure(c);
+-    if(v!=0x06060100u)return VG2_POLICY;
+-    if(!read32(c,REG_QTBL,&v))return io_failure(c);
+-    if(v!=c->memory.hfi_iova)return VG2_POLICY;
+-    if(!read32(c,REG_LOG,&v))return io_failure(c);
+-    if(v!=c->memory.log_iova)return VG2_POLICY;
+     c->state=VG2_P2_CLEAR_MEMORY;return VG2_AGAIN;
++}
++static enum vg2_result verify_pre_reset_receipt(struct vg2_p2 *c,uint64_t call_started)
++{
++    const struct vg2_pre_reset_request *q=&c->pre_reset_request;
++    const struct vg2_pre_reset_receipt *p=&c->pre_reset_receipt;
++    if(p->status!=VG2_PRE_RESET_COMPLETE||!p->irq_owner_ref||!p->ddr_vote_ref||
++        !p->ddr_request_cookie||!any_byte(p->readback_digest,32))return VG2_MISSING;
++    if(p->p2_session!=c||p->execution_token!=c->active_token||p->step_id!=c->pre_reset_step_id||
++        p->ownership_epoch!=q->ownership_epoch||p->run_nonce!=q->run_nonce||
++        !same_bytes(p->boot_id,q->boot_id,16)||!same_bytes(p->expected_firmware_sha256,q->expected_firmware_sha256,32)||
++        !same_bytes(p->native_plan_digest,q->native_plan_digest,32)||!same_bytes(p->ddr_plan_digest,q->ddr_plan_digest,32))return VG2_STALE;
++    if(p->upload_complete_at_us!=q->upload_complete_at_us||p->cache_visible_at_us!=q->cache_visible_at_us||
++        p->native_config_completed_at_us<q->cache_visible_at_us||p->ddr_acknowledged_at_us<p->native_config_completed_at_us||
++        p->receipt_at_us<p->ddr_acknowledged_at_us||p->receipt_at_us<call_started||
++        p->receipt_at_us>c->last_time_us)return VG2_STALE;
++    if(p->ddr_min_kBps!=q->ddr_min_kBps||p->ddr_ab_kBps!=q->ddr_ab_kBps||
++        p->hfi_interrupt_mask!=q->hfi_interrupt_mask||p->ao_interrupt_mask!=q->ao_interrupt_mask)return VG2_POLICY;
++    uint8_t digest[32];
++    if(!vg2_pre_reset_receipt_digest(p,digest)||!same_bytes(digest,p->readback_digest,32))return VG2_HASH;
++    return VG2_OK;
++}
++static enum vg2_result pre_reset_and_release(struct vg2_p2 *c)
++{
++    if(!access_ready(c))return io_failure(c);
++    uint64_t call_started=c->last_time_us;
++    struct vg2_pre_reset_receipt receipt={0};
++    c->pre_reset_attempted=true;++c->pre_reset_step_id;
++    enum vg2_result r=c->io.pre_reset_setup(c->io.context,c->active_token,&c->pre_reset_request,
++        c->pre_reset_step_id,&receipt,deadline(c));
++    c->pre_reset_receipt=receipt; /* preserve partial/unknown evidence on failure */
++    if(check_time(c)!=VG2_OK)return io_failure(c);
++    if(receipt.status==VG2_PRE_RESET_UNKNOWN)return VG2_IO;
++    if(r==VG2_AGAIN){
++        if(receipt.status!=VG2_PRE_RESET_NO_EFFECT&&receipt.status!=VG2_PRE_RESET_PENDING)return VG2_FORMAT;
++        return VG2_AGAIN; /* never new_stage here: no retry deadline extension */
++    }
++    if(r!=VG2_OK)return r;
++    r=verify_pre_reset_receipt(c,call_started);if(r!=VG2_OK)return r;
++    /* Receipt is a reviewed adapter observation, not authentication or a bool
++     * that substitutes for hardware. Independently re-read the critical values
++     * AFTER native setup under this same irrevocable step scope. */
++    static const uint32_t registers[]={REG_RESET,REG_CHIP,REG_QTBL,REG_QTBL_INFO,REG_LOG,
++        REG_DTCM+0xff8u,REG_DTCM+0xffcu,REG_HFI_MASK,REG_AO_MASK};
++    const uint32_t expected[]={1u,0x06060100u,c->memory.hfi_iova,1u,c->memory.log_iova,
++        c->memory.expected_core_version,c->memory.expected_hfi_version,
++        c->pre_reset_request.hfi_interrupt_mask,c->pre_reset_request.ao_interrupt_mask};
++    const uint32_t reported[]={receipt.reset_value,receipt.chip_value,receipt.qtbl_addr,receipt.qtbl_info,receipt.log_value,
++        receipt.core_version,receipt.hfi_version,receipt.hfi_interrupt_mask,receipt.ao_interrupt_mask};
++    uint32_t value;
++    for(size_t i=0;i<sizeof(registers)/sizeof(registers[0]);++i){
++        if(!read32(c,registers[i],&value))return io_failure(c);
++        if(value!=expected[i]||value!=reported[i])return VG2_POLICY;
++    }
++    if(!c->io.faults_unchanged(c->io.context,c->active_token))return VG2_POLICY;
++    if(!read32(c,REG_RESET,&value))return io_failure(c);
++    if(value!=1u)return VG2_POLICY;
++    c->pre_reset_verified=true;c->state=VG2_P2_RELEASE_RESET;
++    /* Do not yield or drop the scope between the receipt and reset release. */
++    if(!write32(c,REG_FW_INIT,0)||!to_peer(c)||!read32(c,REG_FW_INIT,&value))return io_failure(c);
++    if(value)return VG2_IO;
++    if(!write32(c,REG_RESET,0))return io_failure(c);
++    c->reset_released=true;
++    if(!to_peer(c))return io_failure(c);
++    return new_stage(c,VG2_P2_WAIT_FW);
+ }
+ static enum vg2_result clear_slice(struct vg2_p2 *c)
+ {
+@@ -134,7 +229,13 @@
+ static enum vg2_result upload_slice(struct vg2_p2 *c)
+ {
+     while(c->upload_record<c->memory.firmware.count && !c->memory.firmware.records[c->upload_record].size)++c->upload_record;
+-    if(c->upload_record>=c->memory.firmware.count){c->state=VG2_P2_CLEAN_FW;return VG2_AGAIN;}
++    if(c->upload_record>=c->memory.firmware.count){
++        if(check_time(c)!=VG2_OK)return io_failure(c);
++        c->pre_reset_request.upload_complete_at_us=c->last_time_us;
++        c->pre_reset_request.firmware_file_bytes=(uint32_t)c->firmware.size;
++        c->pre_reset_request.record_count=c->memory.firmware.count;
++        c->state=VG2_P2_CLEAN_FW;return VG2_AGAIN;
++    }
+     const struct venus_gmu_record *record=&c->memory.firmware.records[c->upload_record];
+     uint32_t at=c->upload_offset;const uint8_t *src=c->firmware.bytes+record->payload_offset;
+     if(record->region==VENUS_ITCM||record->region==VENUS_DTCM){
+@@ -156,6 +257,7 @@
+         at+=take;
+         if(check_time(c)!=VG2_OK)return io_failure(c);
+     }
++    c->pre_reset_request.uploaded_payload_bytes+=at-c->upload_offset;
+     c->upload_offset=at;
+     if(at==record->size){++c->upload_record;c->upload_offset=0;}
+     return VG2_AGAIN;
+@@ -169,7 +271,7 @@
+     if(!c->io.faults_unchanged(c->io.context,c->active_token))return fail(c,VG2_POLICY);
+     uint32_t value;
+     switch(c->state){
+-    case VG2_P2_BOUND:r=handoff(c);break;
++    case VG2_P2_BOUND:r=prepare_memory(c);break;
+     case VG2_P2_CLEAR_MEMORY:r=clear_slice(c);break;
+     case VG2_P2_BUILD_HFI:
+         if(!access_ready(c)){r=io_failure(c);break;}
+@@ -182,15 +284,14 @@
+             const struct vg2_owned_page *p=&c->evidence->pages[c->clean_page];
+             if(!clean(c,p->cpu,4096)||!to_peer(c)){r=io_failure(c);break;}
+             ++c->clean_page;
+-        }else c->state=VG2_P2_RELEASE_RESET;
++        }else{
++            if(!to_peer(c)||check_time(c)!=VG2_OK){r=io_failure(c);break;}
++            c->pre_reset_request.cache_visible_at_us=c->last_time_us;
++            r=new_stage(c,VG2_P2_PRE_RESET_SETUP);break;
++        }
+         r=VG2_AGAIN;break;
+-    case VG2_P2_RELEASE_RESET:
+-        if(!write32(c,REG_FW_INIT,0)||!to_peer(c)||!read32(c,REG_FW_INIT,&value)){r=io_failure(c);break;}
+-        if(value){r=VG2_IO;break;}
+-        if(!write32(c,REG_RESET,0)){r=io_failure(c);break;}
+-        c->reset_released=true;
+-        if(!to_peer(c)){r=io_failure(c);break;}
+-        r=new_stage(c,VG2_P2_WAIT_FW);break;
++    case VG2_P2_PRE_RESET_SETUP:r=pre_reset_and_release(c);break;
++    case VG2_P2_RELEASE_RESET:r=VG2_STATE;break; /* internal only, never a resumable phase */
+     case VG2_P2_WAIT_FW:
+         if(!read32(c,REG_FW_INIT,&value)){r=io_failure(c);break;}
+         c->observed_fw_init=value;
+--- a/bsd/dev/venus_gpu/venus_gmu_p2.h
++++ b/bsd/dev/venus_gpu/venus_gmu_p2.h
+@@ -5,12 +5,12 @@
+ extern "C" {
+ #endif
+ #define VENUS_GMU_P2_XNU_DEFAULT_ENABLED 0
+-#define VG2_P2_API_VERSION 2u
++#define VG2_P2_API_VERSION 3u
+ #define VG2_P2_MAX_STEPS 4096u
+ #define VG2_P2_CLEAR_WORDS_PER_STEP 256u
+ #define VG2_P2_TCM_WORDS_PER_STEP 16u
+ enum vg2_p2_state { VG2_P2_OFF, VG2_P2_BOUND, VG2_P2_CLEAR_MEMORY, VG2_P2_BUILD_HFI,
+-    VG2_P2_UPLOAD_FW, VG2_P2_CLEAN_FW, VG2_P2_RELEASE_RESET, VG2_P2_WAIT_FW,
++    VG2_P2_UPLOAD_FW, VG2_P2_CLEAN_FW, VG2_P2_PRE_RESET_SETUP, VG2_P2_RELEASE_RESET, VG2_P2_WAIT_FW,
+     VG2_P2_NATIVE_POST_FW, VG2_P2_WAIT_HFI, VG2_P2_SEND_QUERY, VG2_P2_WAIT_ACK,
+     VG2_P2_ACK_OBSERVED, VG2_P2_FAILED };
+ struct vg2_fw_observation {
+@@ -18,6 +18,51 @@
+     uint32_t init_result, core_version, hfi_version;
+ };
+ struct vg2_p2;
++/* Stable core-created request, pinned for the one-shot session. Completion
++ * times are sampled only AFTER all upload/readback/cache publication work.
++ * Plan identities were validated at bind, not reported as executed then. */
++struct vg2_pre_reset_request {
++    const struct vg2_p2 *p2_session;
++    uint8_t boot_id[16], expected_firmware_sha256[32];
++    uint8_t native_plan_digest[32], ddr_plan_digest[32];
++    uint64_t ownership_epoch, run_nonce;
++    uint64_t upload_complete_at_us, cache_visible_at_us;
++    uint32_t expected_core_version, expected_hfi_version;
++    uint32_t firmware_file_bytes, uploaded_payload_bytes, record_count;
++    uint32_t hfi_iova, hfi_bytes, log_iova, log_bytes, log_wptr_retention, chipid;
++    uint32_t ddr_min_kBps, ddr_ab_kBps, hfi_interrupt_mask, ao_interrupt_mask;
++    void *clock_context;
++    bool (*monotonic_us)(void *, uint64_t *);
++};
++enum vg2_pre_reset_status {
++    VG2_PRE_RESET_NO_EFFECT, VG2_PRE_RESET_PENDING,
++    VG2_PRE_RESET_COMPLETE, VG2_PRE_RESET_UNKNOWN
++};
++struct vg2_pre_reset_receipt {
++    enum vg2_pre_reset_status status;
++    const struct vg2_p2 *p2_session;
++    const void *execution_token;
++    uint8_t boot_id[16], expected_firmware_sha256[32];
++    uint8_t native_plan_digest[32], ddr_plan_digest[32], readback_digest[32];
++    uint64_t ownership_epoch, run_nonce, step_id;
++    uint64_t upload_complete_at_us, cache_visible_at_us;
++    uint64_t native_config_completed_at_us, ddr_acknowledged_at_us, receipt_at_us;
++    uint32_t reset_value, chip_value, qtbl_addr, qtbl_info, log_value;
++    uint32_t core_version, hfi_version;
++    const void *irq_owner_ref, *ddr_vote_ref;
++    uint64_t ddr_request_cookie;
++    uint32_t ddr_min_kBps, ddr_ab_kBps, hfi_interrupt_mask, ao_interrupt_mask;
++};
++/* SHA-256 of a canonical 240-byte observation record, NEVER raw C struct bytes.
++ * Domain "VG2PRE3\0" (8 bytes), raw boot/FW/native-plan/DDR-plan byte arrays,
++ * then LE64 ownership_epoch,run_nonce,step_id,upload_complete_at_us,
++ * cache_visible_at_us,native_config_completed_at_us,ddr_acknowledged_at_us,
++ * receipt_at_us,ddr_request_cookie; then LE32 status,reset_value,chip_value,
++ * qtbl_addr,qtbl_info,log_value,core_version,hfi_version,ddr_min_kBps,
++ * ddr_ab_kBps,hfi_interrupt_mask,ao_interrupt_mask. Pointers are excluded and
++ * validated separately in the held scope. This pure serializer neither creates
++ * observations nor authenticates firmware/hardware and cannot grant ownership. */
++bool vg2_pre_reset_receipt_digest(const struct vg2_pre_reset_receipt *, uint8_t out[32]);
+ /* A token is an opaque adapter-owned LOCK/REFERENCE, not an advisory bool.
+  * try_acquire_step must atomically hold the session serializer AND every owner
+  * needed by CPU aliases, cache ops and MMIO. Revocation cannot take effect or
+@@ -34,6 +79,20 @@
+     bool (*read32)(void *, const void *token, uint64_t pa, uint32_t *, uint64_t deadline_us);
+     bool (*write32)(void *, const void *token, uint64_t pa, uint32_t, uint64_t deadline_us);
+     bool (*faults_unchanged)(void *, const void *token); /* exclude normal HFI message IRQ */
++    /* Mandatory after full upload/cache visibility, while CM3 remains reset.
++     * Derive any native child reference from THIS held token; do not reacquire
++     * its parent lock. One bounded operation per call, with stable request and
++     * unchanged absolute deadline on AGAIN. Never repeat an unknown write.
++     * AGAIN must report NO_EFFECT or a known PENDING operation; unknown outcome
++     * is permanent failure. OK requires COMPLETE and fresh typed observations,
++     * including real DDR acknowledgement and retained IRQ/vote owner refs.
++     * No successful default adapter exists. No FW_INIT/SYSRESET/HFI_INIT or
++     * doorbell writes here; the core owns those. Normal HFI IRQ stays masked.
++     * IRQ/vote references remain retained through later failure/quiescence.
++     * The callback may not keep the per-step token after release_step. */
++    enum vg2_result (*pre_reset_setup)(void *, const void *token,
++        const struct vg2_pre_reset_request *, uint64_t step_id,
++        struct vg2_pre_reset_receipt *, uint64_t deadline_us);
+     /* Invoked ONLY after this session's fresh FW init/version proof, before
+      * HFI_INIT. Native adapter performs/verifies source-ordered PDC/RSC setup.
+      * No success stub is provided. AGAIN waits within the existing deadline. */
+@@ -59,13 +118,17 @@
+     struct vg2_hfi_sequence sequence;
+     struct vg2_hfi_pending pending;
+     struct vg2_fw_observation fresh_fw;
++    struct vg2_pre_reset_request pre_reset_request;
++    struct vg2_pre_reset_receipt pre_reset_receipt;
+     const void *active_token; /* usable only inside acquired execution scope */
+     uint64_t last_time_us, deadline_us, total_deadline_us;
++    uint64_t pre_reset_step_id;
+     uint32_t stage_timeout_us, steps, rejected_acks;
+     uint32_t clear_page, clear_word, upload_record, upload_offset, clean_page;
+     uint32_t observed_fw_init, observed_core_version, observed_hfi_version;
+     uint32_t request_header, ack_header, ack_request_header, ack_version;
+     bool resources_bound, mmio_attempted, reset_release_attempted, reset_released;
++    bool pre_reset_attempted, pre_reset_verified;
+     bool fresh_fw_init_observed, fresh_hfi_status_observed, retain_owned_pages;
+ };
+ /* REQUIRED creation: struct vg2_p2 session = {0}; valid nonaliasing storage.
