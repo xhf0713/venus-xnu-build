@@ -14,14 +14,22 @@
 - **0157–0158 CI build 成功**：commit `f93ae496`、run `41316350552`。
   0157 默认关闭，只读真实 cmd-db 资源 RAM；0158 把永久回调 slot 绑定到
   已知物理核对 `0/0x100`、`0/0x400`、`0/0x700`。原普通 xcall、GIC/PSCI 和
-  时钟策略未改。三份镜像均已独立解包、校验、备份；A78 首轮已完成 Recovery
-  预检并发送 reboot bootloader，尚未刷入/启动。不要重放任何已消耗 intent。
+  时钟策略未改。三份镜像均已独立解包、校验、备份；A78 首轮于
+  2026-11-01 15:20:31 UTC 启动一次，镜像 SHA 为
+  `7ab07692a88330e41d03057601aff11f5c820103085478ed9e9b6e10b4dd52c2`。
+  A78 的屏幕反馈和日志回读仍在等待；X1 组尚未部署。不要重放任何已消耗 intent。
 - 158 三组均保留常驻触控、原四文件/ADT/DTB/RAM，关闭 TOP/CPUSTAT/FBST 和
   旧进程 sampler；只读 GPUOBS 开启，GPU 本身仍关闭。mask 组删除全部 `cpus=`。
   该组 startup 日志 requested=1/selected=2 属于现有默认显示，真实选择和 MPIDR
   必须另行核验。候选、冻结工具和运行资料在 `/tmp/venus-smp158/`。
 - 本机专用 NVMEM cell 已双读确认 GPU **bin0**，当前 DT 的 DDR type 为 **8**。
-  GMU/HFI API v2 的三项生命周期问题已修复并独立复核；其主机核心尚未启用。
+  GMU/HFI API v2 的三项生命周期问题已修复并独立复核；0159 默认关闭的核心
+  和 0160 原生 HFI 性能/带宽消息构造器已通过 CI build，分别为 run
+  `41319301023`、`41322779790`。两次整体 workflow 的 validate 仍有此前
+  0137 解析问题，不能称全流程绿灯。没有新增 GPU 初始化入口或硬件加速验收。
+- 实际 DT、bin0、provider 和 Recovery 捕获已共 224 文件逐项校验备份至
+  `backup/native-performance-20261101/complete-capture-v2/`；A78 的 10 个部署
+  回执也已备份。新快照不包含尚未取得的 A78 运行日志。
 
 ## 此前阶段和验证边界
 

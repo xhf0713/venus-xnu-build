@@ -30,7 +30,7 @@ inventory, not a stock-kernel runtime log. G0 writes no GPU registers.
 | Block | DTB evidence |
 | --- | --- |
 | KGSL/A660 | `0x03d00000/0x40000` plus the auxiliary windows; SPI 300 |
-| GMU | `0x03d69000/0x34000` and `0x0b290000/0x10000`; SPI 304 and 305 |
+| GMU | actual `reg` value `0x03d6a000/0x34000` and `0x0b290000/0x10000`; SPI 304 and 305 |
 | GPUCC | `0x03d90000/0x9000` (`qcom,lahaina-gpucc`) |
 | GPU SMMU | `0x03da0000/0x20000` with TCU `0x03dc2000/0x20`; SPI 672, 673, 678–687 |
 | GMU IOMMU reference | raw DTB cells `[235, 5, 1024]`; the SMMU declares `#iommu-cells = 2` |
@@ -41,13 +41,17 @@ at `/sys/firmware/fdt`. They do not establish that a future XNU driver may
 write the registers, or that the stock HyperOS panel and firmware selection
 match the Recovery configuration.
 
+The node name `gmu@3d69000` is misleading: its actual `reg` property starts at
+`0x03d6a000`. The 2026-11-01 double-captured DTB confirms that value; use the
+property when checking address ranges.
+
 ### Recovery runtime readback (2026-10-29)
 
 With **Enable ADB** selected, the Recovery kernel exposed root ADB and the
 `kgsl-3d` driver. Its read-only sysfs values were:
 
 - `gpu_model=Adreno660v2`;
-- current clock 315 MHz, with ten available levels from 315 to 840 MHz;
+- cached active level 315 MHz, with ten available levels from 315 to 840 MHz;
 - `gpu_busy_percentage=0%` and `reset_count=0` during the idle sample;
 - the bound driver path `kgsl-3d` and the same KGSL DTB node listed above.
 
@@ -56,17 +60,26 @@ The mounted Recovery roots contained no `a660_*`, `adreno`, `gmu`, `zap` or
 not mounted in this Recovery session. The runtime sample proves device
 registration, not a GMU firmware handshake or a submitted GPU workload.
 
-The public `android_device_xiaomi_venus` device tree lists the matching
-graphics firmware names `a660_gmu.bin`, `a660_sqe.fw` and the `a660_zap.*`
-bundle. The binary payloads and hashes are not present in this repository, so
-G1 still requires a device-specific, separately hashed firmware pull.
+On 2026-11-01 bounded raw reads of this phone's super/vendor LP base supplied
+the actual `a660_gmu.bin` (55,256 bytes), `a660_sqe.fw` (40,496 bytes) and
+`a660_zap.*` files. The GMU has 15 records and 55,016 payload bytes; record
+headers are not uploaded. Primary/backup LP metadata, EROFS checksums and
+individual file hashes were checked. This is the raw LP base view: a Virtual
+A/B snapshot/COW view has not been established. Firmware and detailed capture
+receipts stay outside git. Extraction does not establish firmware execution or
+authentication. A dedicated one-byte NVMEM cell also confirms speed-bin 0;
+the current DT selects DDR type 8.
 
 ## G1: boot the A660 firmware under a minimal XNU driver
 
-The first driver should perform only the sequence already established by the
-Linux `msm`/`a6xx` driver: map the GMU and GPU blocks, enable the required
-RPMh/clock/power dependencies, load the matching A660 GMU/SQE/ZAP firmware,
-wait for the GMU handshake, and report firmware and ring-buffer status.
+The first driver follows the source pinned to the actual Recovery kernel,
+Lineage `7ede20c8692e0e0fc044754429e33cfd1d75c40d`: retain the shared RPMh,
+clock and power providers, map owned GMU memory through the actual SMMU route,
+upload the matching GMU firmware, finish native register/IRQ configuration and
+the acknowledged minimum DDR request, then release CM3 reset. Fresh FW_INIT
+and a new HFI version-query ACK are required. Static version words in the
+firmware are not execution evidence. SQE/ZAP and the 3D command processor
+belong to the subsequent workload stage.
 
 Firmware is a device-specific binary dependency. Keep pulled files under
 `research/` and record their SHA-256 and source partition; never commit them
@@ -83,7 +96,9 @@ Add the minimum memory-management layer needed for a single 2D clear:
 4. wait for a fence or timeout and display the result in the CPU framebuffer.
 
 The first output should be a solid-color rectangle or a small software-built
-test pattern. A timeout must reset the GPU and return to the CPU path. This
+test pattern. An unknown write outcome or timeout stops that one-shot session
+and retains memory and owner references. Reset or resource release requires
+an independently verified quiescence path; automatic rollback is not assumed. This
 stage proves that the A660 can execute work on `venus`; it does not claim
 Metal, CoreAnimation or App Store compatibility.
 
@@ -96,10 +111,12 @@ There are two practical routes:
 - port Mesa's freedreno path to that service, then provide an OpenGL ES/OSMesa
   compatibility layer for applications that need acceleration.
 
-The second route can make ordinary rendering useful without pretending that
-the Qualcomm GPU implements Apple's AGX ABI. A future CoreAnimation-like
-surface bridge can be built on top of the same fences and buffers after G2 is
-stable.
+The existing Apollo userland already contains a Mesa/freedreno adapter in
+`userland/mesa/sweet-drm/` and a CoreAnimation bridge in `userland/ca-bridge/`.
+Those are concrete source candidates after G2, with their A650 assumptions
+and kernel buffer/fence interface requiring review for A660. A GMU handshake
+alone does not route the iOS interface through this stack or improve its frame
+rate. AGX/Metal compatibility is not implied.
 
 ## Acceptance gates
 
@@ -111,7 +128,7 @@ stable.
 | G3 | repeatable userland render test with CPU fallback | controlled graphics workload |
 
 Until G1 and G2 pass on the real `venus`, an “iOS image with GPU support”
-would only be a boot shim plus software rendering. The current repository is
-at the inventory/diagnostic-shim stage; this plan intentionally leaves the
-GPU registers and firmware hand-off unmodified while the first evidence is
-collected.
+would only be a boot shim plus software rendering. The current hardware
+acceptance remains G0. Default-off GMU/HFI protocol and native vote
+constructors have passed host validation and CI compilation; the live resource
+owner, firmware execution and renderer are not yet accepted.

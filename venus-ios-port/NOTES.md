@@ -1739,3 +1739,29 @@ The same current DT reports DDR type8. GMU/HFI revision APIv2 closes the three
 independently reproduced lifecycle issues; it still has no live hardware
 adapter or renderer. Its159 source-only build candidate is separate from
 the158 device kernel and has not been enabled.
+
+
+### 0158 A78 first boot and dormant GMU source integration status
+
+The A78 pair profile booted exactly once at 2026-11-01 15:20:31.901210 UTC,
+using the already checked CI158 kernel and image SHA
+7ab07692a88330e41d03057601aff11f5c820103085478ed9e9b6e10b4dd52c2.
+All six deploy phases completed once; A78 UI and fresh console readback are
+still pending. No recovery phase or X1 trial has occurred. No eight-core or
+A78 improvement is inferred from image preparation or the prior A55 sample.
+Ten current deployment receipts are rehashed in the ignored backup directory.
+
+0159 dormant GMU/HFI core CI96bad3c/run41319301023 and0160 native HFI vote
+constructors CIf085252/run41322779790 both built and passed every-patch checks.
+These source objects have no live init caller; GPU execution and rendering
+remain unverified. The workflow validate job retains the earlier0137 parser
+issue and must be distinguished from actual successful build/link. The0160
+revision additionally rejects misaligned runtime RPMh addresses; actual
+cmd-db values must still come from this phone, not test fixtures.
+
+The complete latest native Recovery capture, including the actual GMU reg
+base03d6a000 despite its node name, dedicated bin0 cell and provider details,
+is now backed up and independently rehashed:224 files/1113462 bytes. The
+GPU plan corrects its stale node-name address and cached-clock wording,
+records the raw-LP firmware boundary, and separates a future GMU handshake
+from the existing Apollo Mesa/CoreAnimation bridge's still-needed A660 port.
