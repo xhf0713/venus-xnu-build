@@ -1,0 +1,338 @@
+From: Venus diagnostic scratch
+Subject: [PATCH 0166] readonly GMU dependency worker; wait for actual touch unlock
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -123,6 +123,7 @@
+ bsd/dev/venus_gpu/venus_gmu_transport_rsc.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies_xnu.c	standard
++bsd/dev/venus_gpu/venus_gmu_readonly.c	standard
+ bsd/dev/venus_gpu/venus_gmu_smmu_controller.c	standard
+ bsd/dev/venus_gpu/venus_gmu_smmu_memory.c	standard
+ bsd/dev/venus_gpu/venus_gmu_smmu_owner.c	standard
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -462,6 +462,15 @@
+ static bool vr_attempted;
+ /* Boot-local producer: published only by the real successful L2C path. */
+ static unsigned vr_touch_complete;
++
++/*166: avoid taking rh_lock while the one-shot touch client is still pending. */
++bool v163_touch_completed(void);
++bool
++v163_touch_completed(void)
++{
++	return __atomic_load_n(&vr_touch_complete, __ATOMIC_ACQUIRE) == 1u &&
++	    __atomic_load_n(&rh_lock, __ATOMIC_ACQUIRE) == 0u;
++}
+ 
+ /* Venus live GICv3 DT and apps-RSC drv2 interrupt: SPI5 => INTID37.
+  * Keep the already enabled RSC completion source observable; prevent CPU
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -55,6 +55,7 @@
+ extern void venus_touch_init(void);
+ extern void venus_keys_init(void);
+ extern void venus_gpu_resources_init(void);
++extern void venus_gmu_readonly_init(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_cpufreq_init(void);
+ extern void sweet_gpu_init(void);
+@@ -742,6 +743,7 @@
+ 		/* Default-off, SoC-register-only keys diagnosis; no legacy keys. */
+ 		venus_keys_init();
+ 		venus_gpu_resources_init();
++		venus_gmu_readonly_init();
+ 	} else {
+ 		/* CPU clock first: firmware leaves the cores slow (Apollo). */
+ 		sweet_cpufreq_init();
+diff --git a/bsd/dev/venus_gpu/venus_gmu_readonly.c b/bsd/dev/venus_gpu/venus_gmu_readonly.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_readonly.c
+@@ -0,0 +1,267 @@
++/*166 opt-in diagnostic boot: source-only registration, then one read scope.
++ * This is not a GPU initializer or a retained PLL/rail owner. No transport
++ * submission, QMP handshake, power/clock write, SMMU, or P2 bind is called.
++ * Diagnostic registration consumes163's boot-local singleton; no GPU startup
++ * may share this diagnostic identity. All default gates remain off. */
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(VENUS_READONLY166_HOST_TEST)
++#include "venus_gmu_transports.h"
++#include "venus_gmu_dependencies.h"
++#include "venus_sha256.h"
++#ifdef VENUS_READONLY166_HOST_TEST
++#include "venus_readonly166_test_shim.h"
++#else
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <uuid/uuid.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++/* Same BSD declaration as nfs_upcall.c. Use the public self-termination path:
++ * thread_terminate first marks inactive, then performs the kernel APC cleanup. */
++extern kern_return_t thread_terminate(thread_t);
++#endif
++
++/* Defined by IOPMrootDomain.cpp; also exported by kern.bootsessionuuid.
++ * The actual producer writes a complete uppercase uuid_string_t at boot. */
++extern uuid_string_t bootsessionuuid_string;
++#define V166_WAIT_US UINT64_C(120000000)
++#define V166_WAIT_INTERVAL_US UINT64_C(250000)
++#define V166_MAX_WAIT_CHECKS 481u
++#define V166_SCOPE_US UINT64_C(100000)
++static unsigned started, wait_event;
++/* Stable addresses only, never bound or interpreted as initialized cores. */
++static struct vg2_p2 diagnostic_p2;
++static struct v161_session diagnostic_power;
++
++struct v166_run {
++    struct v161_identity identity;
++    char uuid[37];
++    const struct vgr_live_ref *live;
++    const struct v163_root_ref *root;
++    const struct v163_scope *scope;
++    const struct v164_ref *observation_ref;
++    struct v164_observation observation;
++    struct v164_dependency_view dependencies;
++    enum vg2_result result, dependency_result;
++    const char *stage;
++    uint64_t previous, registration_before, registration_after;
++    unsigned wait_checks;
++    bool uuid_valid, snapshot_valid, observation_valid, dependency_valid;
++};
++static struct v166_run run;
++
++static bool
++clock_us(uint64_t *value)
++{
++    uint64_t ns=0;
++    absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
++    *value=ns/1000u;
++    return *value!=0;
++}
++static enum vg2_result
++tick(uint64_t *previous,uint64_t end)
++{
++    uint64_t current=0;
++    if(!clock_us(&current)||current<*previous)return VG2_CLOCK;
++    *previous=current;
++    return current>=end?VG2_TIMEOUT:VG2_OK;
++}
++static int
++hex_digit(char c)
++{
++    if(c>='0'&&c<='9')return c-'0';
++    if(c>='a'&&c<='f')return c-'a'+10;
++    if(c>='A'&&c<='F')return c-'A'+10;
++    return -1;
++}
++/* Bounded36 characters, exact separators, terminating NUL and nonzero UUID.
++ * Double-copy below rejects an in-progress/changed producer publication. */
++static bool
++parse_uuid(const char text[37],uint8_t bytes[16])
++{
++    if(text[36]!='\0')return false;
++    unsigned j=0,nonzero=0;
++    for(unsigned i=0;i<36;){
++        if(i==8||i==13||i==18||i==23){if(text[i++]!='-')return false;continue;}
++        int high=hex_digit(text[i++]),low=hex_digit(text[i++]);
++        if(high<0||low<0||j>=16)return false;
++        bytes[j]=(uint8_t)((high<<4)|low);nonzero|=bytes[j++];
++    }
++    return j==16&&nonzero!=0;
++}
++static bool
++actual_uuid(struct v166_run *r)
++{
++    char first[37],second[37];
++    const volatile char *source=bootsessionuuid_string;
++    for(unsigned i=0;i<37;i++)first[i]=source[i];
++    __atomic_thread_fence(__ATOMIC_ACQUIRE);
++    for(unsigned i=0;i<37;i++)second[i]=source[i];
++    for(unsigned i=0;i<37;i++)if(first[i]!=second[i])return false;
++    if(!parse_uuid(first,r->identity.boot_id))return false;
++    for(unsigned i=0;i<37;i++)r->uuid[i]=first[i];
++    r->uuid_valid=true;return true;
++}
++static bool
++enabled(void)
++{
++    static const char *const names[]={"venus","venusgpuobs","venusgmutransports",
++        "venusgmudependencies","venusgmuread"};
++    for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++){
++        unsigned value=0;
++        (void)PE_parse_boot_argn(names[i],&value,sizeof(value));
++        if(value!=1u)return false;
++    }
++    return true;
++}
++/* Called only without an execution scope/rh_lock. Scheduler wait, not spin.
++ * Absolute wake time is capped to the120s readiness deadline. */
++static enum vg2_result
++wait_ready(struct v166_run *r,uint64_t end)
++{
++    enum vg2_result result=tick(&r->previous,end);
++    if(result!=VG2_OK)return result;
++    uint64_t remaining=end-r->previous;
++    uint64_t wake=r->previous+(remaining<V166_WAIT_INTERVAL_US?remaining:V166_WAIT_INTERVAL_US);
++    if(wake>UINT64_MAX/1000u)return VG2_RANGE;
++    uint64_t absolute=0;nanoseconds_to_absolutetime(wake*1000u,&absolute);
++    if(assert_wait_deadline((event_t)&wait_event,THREAD_UNINT,absolute)==THREAD_WAITING)
++        (void)thread_block(THREAD_CONTINUE_NULL);
++    return tick(&r->previous,end);
++}
++static enum vg2_result
++observe_once(struct v166_run *r)
++{
++    uint64_t end;
++    if(!clock_us(&r->previous))return VG2_CLOCK;
++    if(r->previous>UINT64_MAX-V166_WAIT_US)return VG2_RANGE;
++    end=r->previous+V166_WAIT_US;
++    const uint8_t *snapshot=NULL;const struct vgr_report *resources=NULL;size_t bytes=0;
++    r->stage="wait";
++    for(r->wait_checks=0;r->wait_checks<V166_MAX_WAIT_CHECKS;r->wait_checks++){
++        enum vg2_result result=tick(&r->previous,end);
++        if(result!=VG2_OK)return result;
++        if(actual_uuid(r)&&v163_touch_completed()){
++            r->live=venus_gpu_resources_live_ref();
++            if(r->live&&venus_gpu_resources_live_view(r->live,&resources,&snapshot,&bytes)==VGR_OK&&
++                resources&&snapshot&&bytes==VGR_DB_BYTES)break;
++        }
++        result=wait_ready(r,end);if(result!=VG2_OK)return result;
++    }
++    if(r->wait_checks==V166_MAX_WAIT_CHECKS)return VG2_LIMIT;
++    /* No further readiness waits or registration attempts after this point.
++     * Only the real retained131072-byte157 snapshot is hashed. */
++    r->stage="snapshot";
++    enum vg2_result result=tick(&r->previous,end);if(result!=VG2_OK)return result;
++    r->identity.epoch=r->previous;
++    if(!vg2_sha256(snapshot,bytes,r->identity.observation_digest))return VG2_HASH;
++    result=tick(&r->previous,end);if(result!=VG2_OK)return result;
++    r->snapshot_valid=true;
++    /* Monotonic-derived labels, not ownership evidence or initialized cores. */
++    r->identity.run_nonce=r->previous;r->identity.p2_session=&diagnostic_p2;
++    r->stage="register";r->registration_before=r->previous;
++    result=v163_xnu_register(true,&diagnostic_power,&r->identity,r->live,&r->root);
++    if(!clock_us(&r->registration_after)||r->registration_after<r->previous)return VG2_CLOCK;
++    r->previous=r->registration_after;
++    /*163 has its existing500ms checked budget. Mapping is not hard realtime;
++     * before/after times are reported; no retry even for MISSING/AGAIN here. */
++    if(result!=VG2_OK)return result;
++    if(!r->root)return VG2_STATE;
++    if(r->previous>UINT64_MAX-V166_SCOPE_US)return VG2_RANGE;
++    end=r->previous+V166_SCOPE_US;r->stage="acquire";
++    result=v163_scope_acquire(r->root,&diagnostic_power,&r->identity,NULL,end,&r->scope);
++    if(result!=VG2_OK)return result;
++    if(!r->scope)return VG2_STATE;
++    /* Every exit after acquire goes through the caller's exact release.
++     * No sleep or printf in this entire held-scope interval. */
++    struct v163_scope_view source={0};r->stage="scope-query";
++    result=v163_scope_query(r->scope,&diagnostic_power,&r->identity,r->live,&source,end);
++    if(result!=VG2_OK)return result;
++    r->stage="observe";
++    result=v164_xnu_observe(true,r->scope,&diagnostic_power,&r->identity,r->live,end,&r->observation_ref);
++    if(result!=VG2_OK)return result;
++    r->stage="observation-query";
++    result=v164_observation_query(r->observation_ref,r->scope,&diagnostic_power,&r->identity,r->live,
++        &r->observation,end);
++    if(result!=VG2_OK)return result;
++    r->observation_valid=true;r->stage="dependency-query";
++    r->dependency_result=v164_dependencies_query(r->observation_ref,r->scope,&diagnostic_power,
++        &r->identity,r->live,V164_161_REQUIRED,&r->dependencies,end);
++    r->dependency_valid=r->dependency_result==VG2_MISSING;
++    /*164 deliberately reports MISSING/held0; any success would need review
++     * rather than being printed as a new hardware grant by this diagnostic. */
++    if(!r->dependency_valid)return r->dependency_result==VG2_OK?VG2_STATE:r->dependency_result;
++    if(r->dependencies.held_capabilities!=0)return VG2_STATE;
++    result=tick(&r->previous,end);if(result!=VG2_OK)return result;
++    r->stage="complete";return VG2_OK;
++}
++static void
++report(const struct v166_run *r)
++{
++    printf("VENUS GMU166: readonly result=%s stage=%s waits=%u\n",
++        vg2_result_name(r->result),r->stage?r->stage:"clock",r->wait_checks);
++    if(r->uuid_valid)printf("VENUS GMU166: boot=%s\n",r->uuid);
++    if(r->snapshot_valid){
++        static const char digits[]="0123456789abcdef";char digest[65];
++        for(unsigned i=0;i<32;i++){
++            digest[i*2]=digits[r->identity.observation_digest[i]>>4];
++            digest[i*2+1]=digits[r->identity.observation_digest[i]&15u];
++        }
++        digest[64]=0;
++        printf("VENUS GMU166: cmd-db-bytes=%u sha256=%s epoch=%llu nonce=%llu cores-unbound=1\n",
++            VGR_DB_BYTES,digest,r->identity.epoch,r->identity.run_nonce);
++    }
++    if(r->registration_before)printf("VENUS GMU166: register-before-us=%llu after-us=%llu checked-budget-us=500000 map-hard-realtime=0\n",
++        r->registration_before,r->registration_after);
++    if(!r->observation_valid)return;
++    const struct v164_observation *o=&r->observation;
++    const struct v164_pll_raw *groups[2]={&o->first,&o->second};
++    for(unsigned i=0;i<2;i++)printf("VENUS GMU166: pll-raw%u=%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",i,
++        groups[i]->words[0],groups[i]->words[1],groups[i]->words[2],groups[i]->words[3],
++        groups[i]->words[4],groups[i]->words[5],groups[i]->words[6]);
++    printf("VENUS GMU166: pll-main-Hz=%u div-Hz=%u nominal-ref-Hz=%u enabled=%u locked=%u source-us=%llu\n",
++        o->pll.main_hz,o->pll.div_hz,o->pll.reference_nominal_hz,o->pll.output_enabled,o->pll.locked,o->sampled_at_us);
++    static const char *const names[V164_RAILS]={"cx.lvl","mx.lvl","mxc.lvl"};
++    for(unsigned rail=0;rail<V164_RAILS;rail++){
++        const struct v164_arc_table *table=&o->rails[rail];char levels[V164_ARC_LEVELS*6u+1u];size_t used=0;
++        if(table->count>V164_ARC_LEVELS){printf("VENUS GMU166: rail=%s invalid-count=%u\n",names[rail],table->count);continue;}
++        levels[0]=0;
++        for(unsigned i=0;i<table->count;i++){
++            int n=snprintf(levels+used,sizeof(levels)-used,"%s%u",i?",":"",table->level[i]);
++            if(n<0||(size_t)n>=sizeof(levels)-used){levels[0]=0;break;}used+=(size_t)n;
++        }
++        printf("VENUS GMU166: rail=%s rpmh-address=0x%08x aux-count=%u levels=%s\n",
++            names[rail],table->address,table->count,levels);
++    }
++    if(r->dependency_valid)printf("VENUS GMU166: query=%s held=%u missing=0x%x readonly=1\n",
++        vg2_result_name(r->dependency_result),r->dependencies.held_capabilities,r->dependencies.missing);
++}
++static void
++worker(void *argument,wait_result_t wake_result)
++{
++    (void)argument;(void)wake_result;
++    run.result=observe_once(&run);
++    if(run.scope){
++        enum vg2_result released=v163_scope_release(run.scope);
++        /* Never print/sleep if release cannot prove the scope was dropped.
++         * No force-unlock or undo. Retain storage and stop this one shot. */
++        if(released!=VG2_OK){(void)thread_terminate(current_thread());return;}
++        run.scope=NULL;
++    }
++    report(&run);
++    (void)thread_terminate(current_thread());
++}
++void venus_gmu_readonly_init(void);
++void
++venus_gmu_readonly_init(void)
++{
++    if(!enabled())return;
++    unsigned expected=0;
++    if(!__atomic_compare_exchange_n(&started,&expected,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;
++    thread_t thread;
++    kern_return_t result=kernel_thread_start(worker,NULL,&thread);
++    if(result==KERN_SUCCESS)thread_deallocate(thread);
++    else printf("VENUS GMU166: readonly worker-start-failed=%d no-retry=1\n",result);
++}
++#endif
+diff --git a/bsd/dev/venus_gpu/venus_gmu_transports.h b/bsd/dev/venus_gpu/venus_gmu_transports.h
+--- a/bsd/dev/venus_gpu/venus_gmu_transports.h
++++ b/bsd/dev/venus_gpu/venus_gmu_transports.h
+@@ -17,6 +17,10 @@
+     const struct vgr_report *resources;
+     const struct v161_identity *identity;
+ };
++
++/*166 read-only phase hint. No lock, MMIO, registration, or permission grant.
++ * Registration still rechecks the actual private producer and poison state. */
++bool v163_touch_completed(void);
+ 
+ /* No boot/init caller is supplied. Registration additionally requires exact
+  * venus=1 venusgmutransports=1, the private real-touch completion producer,
