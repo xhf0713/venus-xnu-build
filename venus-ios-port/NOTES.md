@@ -1441,3 +1441,56 @@ CI commit 59d4850feb35c9c9aa1c7ef4e70487f333c1db22 is pushed; run
 41284995910 has a successful build and all-patches check; the separate
 advisory validate job failed. Kernel download and hardware acceptance are
 pending.
+
+0147 kernel ZIP CRC and hash verified:11cf5d2239a74ffe7981f1c17ac764c7cc2dad7d35175e4e431790677120b2e1.
+Four packaged variants independently pass; stage3 image SHA-256 is
+95d734e6ea96852a2f32bcfa9c440119034af2867ed802304b8b44fb87cbec1e.
+The fresh Recovery identity, unmounted userdata and journaled HFSX header
+passed preflight. After the user reconnected FASTBOOT, vendor_boot_b was
+flashed once and the original shim booted at 2026-11-01T07:55:31.367377+00:00.
+Actual RPMh ACK, SPI identity, touch events and UI response remain pending.
+
+### 0147 interactive desktop confirmed; 0148–0150 built, hardware pending
+
+The 0147 runtime tail was read twice on the same Recovery boot and matched:
+SHA-256 292cbfdfed428386a0d3b740efa9c532864e4501026c573bfc1160e471f4258b.
+All three L2C requests produced fresh ACKs with the source left enabled;
+AVDD GPIO132, reset22, ready03, ST ID 36/39, sysinfo A5/01 and actual HID
+down/move/up events followed. This closes the previous functional power/input
+failure without claiming an analog rail measurement. The user explicitly
+confirmed home screen, Settings click and scroll, but severe lag. No panic
+or earlier migration trap appears in this captured run.
+
+The post-desktop 16,835,895,296-byte root snapshot has matching independent
+phone, host and durable-clone SHA-256:
+cb88c4620d7c37aca7f2d9e295ffae781273828d91656c54114afab7eaefe43b.
+Images, runtime and deployment receipts are preserved with the snapshot in
+backup/first-desktop-20261101. Capturing did not write device storage.
+
+Performance analysis establishes one CPU, CPU framebuffer copies at a
+default nominal 10 Hz scheduling setting, 6,729 AKS lines among 8,967 total,
+492 UFS log flushes and periodic stack samples. These are overhead evidence,
+not CPU-time attribution or measured FPS. Extension check-in failures and
+a SpringBoard PID replacement also occurred; their cause remains unknown.
+
+0148 permits explicit stage3/seconds0 continuous input while preserving
+bounded phases, consecutive-malformed handling and fault release/stop.
+0149 allows successful AKS logging to be disabled without changing selector
+work, outputs, return values or error logging. 0150 counts actual virtual
+timer IRQ arrivals per CPU and prints only three thread-context snapshots
+after CPU readiness publication. It changes no PSCI or GIC setup.
+
+All 150 patches replay; 67 touch and 223 RPMh cases, 92,268 parser and 9,390
+geometry checks pass with C11 and ASan/UBSan. All four changed translation
+units compile against generated XNU arm64 headers. Independent static
+review found no new blocking issue. CI bfe31f810d1dbd869019d795bf002025fa12bfe6,
+run 41290060687, passes build and the actual all-patches application check.
+The independent validate job still rejects old 0137 in its local parser.
+
+New hardware acceptance remains pending. Prepare separate single10,
+dual10 and dual20 profiles with the original full ADT, root files, DTB and
+RAM windows, explicit quiet sampling/log parameters and CPUfreq/GPU gates
+preserved. CPU1 must show CPU_ON success, SGI success and increasing actual
+timer counts; touch must last beyond 600 seconds and the UI improvement
+must be observed. Public HID allocation failure, consumer reconnect and
+sleep recovery are still unresolved boundaries.

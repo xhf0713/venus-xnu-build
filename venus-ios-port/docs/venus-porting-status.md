@@ -31,24 +31,27 @@ unverified.
 | Parse memory/GIC/PSCI/UFS map | done for Recovery DTB | redacted `fdt_inventory.py` output and `venus_hw_summary.py` |
 | GPU/GMU/SMMU inventory | Recovery DTB plus KGSL runtime registration done | KGSL, GMU, GPUCC, SMMU registers/IRQs, GPU carve-out and `Adreno660v2` sysfs readback |
 | Host shim checks | done for the diagnostic artifact | Homebrew LLVM cross-build, zero C `ABS64` relocations, zero unresolved symbols, and host framebuffer render |
-| XNU build for `venus` | CI run 41284995910, commit 59d4850, built patches through 0147; build and all-patches checks passed | 0146 reached the lock screen but stopped before SPI on missing fresh RPMh ACK;0147 awaits device validation;advisory validate is separate |
+| XNU build for `venus` | CI run 41290060687, commit bfe31f8, built patches through 0150; build and all-patches checks passed | separate validate still rejects the older 0137 patch in its local parser; 0148–0150 hardware acceptance pending |
 | Diagnostic shim temporary boot | passed | `fastboot boot` returned `OKAY`; user photo shows shim loader and read-only UFS/GPT probe |
 | XNU temporary boot | **done 2026-10-30**: public arm64 SWEET kernel + binary `0136` patch boots on venus to BSD userland (`execve("/sbin/launchd")`) | screen photos transcribed in `NOTES.md` |
 | iOS root and services | journaled HFSX mount and natural keychain database creation verified on 2026-11-01 UTC after restoring the original Keychains uid | matched persistent-log readback and raw catalog metadata; the earlier migration traps are absent in this captured run |
-| iOS UI | **visible lock screen verified with 0143 on 2026-11-01 UTC**; photo and advancing clock establish refreshing UI | 0145 also reached the lock screen and its second samples reached runloops; user reported a subsequent purple change, whose type/cause is unverified; interactive desktop remains unverified |
-| Touch hardware | Recovery binds ST FTS at 0xa8c000 and produces press/release; Native FB requests now verify silicon36/39;XNU0145 had zeroID, while0146 stopped at firstRPMh fresh-ACK timeout before anySPI | 0147 preserves the completion source and uses read-onlyGIC/owner guards;223 fault cases pass;CI build succeeded;device pending;noXNUtouch event verified |
+| iOS UI | **interactive home screen and Settings verified with 0147 on 2026-11-01 UTC** | user confirms click and scroll but severe lag; root snapshot and matching persistent-log readback preserved; GPU acceleration and performance remain unverified |
+| Touch hardware | XNU 0147 verifies fresh L2C ACKs, ST 36/39 ID, sysinfo and real HID down/move/up including multitouch | user confirms UI response; 0148 continuous mode passes host checks but needs more than 600 seconds of real touch acceptance |
+| CPU concurrency | 0147 ran CPU0 only; live DT/PSCI/GIC map supports a bounded CPU0/CPU1 trial | 0150 adds limited per-CPU timer evidence; CPU1 startup, SGI, timer progress and UI effect remain unverified |
 
 ## Known blockers
 
-- This remains a research port. The verified UI milestone is a refreshing
-  lock screen, not an interactive desktop or a daily-use ROM.
+- This remains a research port. An interactive desktop is verified, with
+  severe lag; sustained touch and daily-use stability remain unverified.
 - Patch 0135 still excludes Apollo hardware initializers on Venus. The separate
   ST driver is opt-in; the shared HID layer now registers the actual 1440x3200
-  geometry, but physical touch-to-UI acceptance remains pending.
+  geometry, and physical touch-to-UI response is verified in 0147. Continuous
+  mode, consumer reconnect and sleep recovery remain pending.
 - Recovery confirms working resident firmware and uses L2C 1.8V plus GPIO132
-  AVDD. 0145 corrected the GPIO enable but ID is still zero. L2C's state across
-  fastboot remains unknown; 0146 could not establish a freshACK and stopped beforeSPI.0147 tests
-  sourceIRQ preservation;actualvoltage andtouch remainunverified. Recovery lacks CONFIG_DEVMEM and CONFIG_DEBUG_FS.
+  AVDD. 0147 preserves the inherited completion source and gets three fresh
+  ACKs, then valid chip replies and touch. This establishes the functional
+  power/input chain without an analog voltage measurement. Recovery lacks
+  CONFIG_DEVMEM and CONFIG_DEBUG_FS.
 - Mi 11's Adreno 660, panel power control and remaining input/peripheral
   drivers still need their own verified implementations. The visible UI uses
   the framebuffer path; it does not establish GPU acceleration.
