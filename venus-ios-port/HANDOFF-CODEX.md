@@ -4,27 +4,28 @@
 > 工作目录：`/Users/xhf/Documents/ChatGPT/小米手机刷机IOS/venus-ios-port/`
 > 迁移环境：macOS 主机（无 Linux 机器），手机 = Xiaomi Mi 11 (venus, SM8350/Snapdragon 888)。
 
-## 当前状态（2026-11-01 UTC 05:45，0144 已取证，0145 已提交）
+## 当前状态（2026-11-01 UTC，0145 锁屏已出现，0146 准备中）
 
-- 0143 的可刷新锁屏仍是已验证里程碑，完整成功前后根卷和照片在
-  `backup/first-lockscreen-20261101/`。触控、可操作桌面仍未验收。
-- 0144 的 CI build 成功，已于 05:24:33 UTC 启动。用户看到 Apple 后黑屏，
-  未见锁屏。两次持久日志读回一致，未捕获 kernel panic 或旧迁移崩溃；
-  SpringBoard 唯一样本等待 ChronoServices 小组件描述符。本轮实际运行
-  少于 206 秒，尚不足取得第二次采样，不能据此定性持续 UI 回归。
-- 0144 成功读到 GENI SPI 协议、FIFO16x32 并完成总线命令，但 GPIO132
-  为 cfg1/io0（输入下拉低，未使能 AVDD）；100 次轮询未见 controller-ready，
-  仅打印的前三个 FIFO 样本为全零。reset 失败短路了后续 ID/sysinfo 查询。
-  完整证据在 `backup/touch144-20261101/` 与 `/tmp/venus-touch144/`。
-- 0145 新增显式 `venustouchavdd=1`，只允许 stage3+reset：保持 reset 低、
-  GPIO132 预载 OUT 后开 OE、等待15ms并回读，然后释放 reset。ready 超时
-  只做有界 ID 诊断，禁止扫描；无 PMIC、L3C 或触控固件写入。L2C 在 XNU
-  启动后的状态仍未知。145 补丁 replay、主机检查及真实 XNU 单文件编译通过。
-  CI commit `8aa5d45` 已推 main，完整构建/实机结果待验。
-- 当前手机在 root ADB Recovery，最近供电状态证据在
-  `/tmp/venus-touch144/runtime-41275868469/native-power/`。下一步工具在
-  `/tmp/venus-touch145/`，打包保留锁屏版 ADT/root 文件，仅替换内核和诊断参数。
-  下一轮保留约7分钟并采样 chronod，再判定 UI/触控。不要重跑根卷 apply。
+- 0145 用户确认锁屏出现、触控无反应，随后报告锁屏变紫。尚未澄清是背景
+  变紫、纯紫还是花屏。当前日志没有像素数据或异常发生时刻，不能归因。
+- 0145 的持久日志双读一致，SHA-256
+  `fc510cd7439f49bf566d6e032c28c361cf1c10aa7b1e4587218d8ea7ba0ccf9a`。
+  SpringBoard 与 chronod 在第二次采样已进入事件循环，显示再次 on；没有
+  捕获 panic 或旧迁移 trap。此结论不代替颜色、触控或桌面验收。
+- GPIO132 实测 cfg0x201/io0x3，reset22 低高回读通过，但 controller-ready
+  超时，两次 ID 均为00 00，204次GENI操作fault0；没有触点/HID事件。
+  SPI只读审查未确认协议缺陷。L2C在XNU下的状态仍未知。
+- 手机已恢复 root ADB Recovery，bootid与只读电源/DT回执在
+  `/tmp/venus-touch146/native-recovery/receipt.json`。本轮DT的启动参数和
+  hypervisor运行时标识与旧DT不同；触控、apps-RSC、cmd-db和L2C节点逐项一致。
+  L2C的Recovery框架状态仍为1.8V/enabled；它不证明跨fastboot的真实电压。
+- 0146候选新增默认关闭的L2C专用RPMh入口：先读RSC/cmd-db/全部8槽并严检，
+  显式vdd2才依次请求ldoc2 1800mV/HPM7/enable1，每条要求新的IRQ与完成位；
+  vdd1只读诊断后停止。共用所有权锁，异常冻结，不自动重试，不写SPMI/L3C。
+  候选、测试、审查及打包脚本在 `/tmp/venus-touch146/`，已推CI commit `e929fb3`、run `41281172320`，构建中，尚未上机。
+  继续保留已验证锁屏的ADT/root文件，禁止重跑根卷apply。
+- 0145运行日志和分析已备份到 `backup/touch145-20261101/`；此前成功锁屏的
+  完整根卷与镜像仍在 `backup/first-lockscreen-20261101/`。
 
 ## 前一阶段（2026-11-01 UTC 04:28，锁屏可刷新，触控未接通）
 

@@ -6,7 +6,7 @@ venus_test_dir="$(mktemp -d "${TMPDIR:-/tmp}/venus-touch-test.XXXXXX")"
 trap 'rm -rf "$venus_test_dir"' EXIT
 fixtures="$repo_dir/tools/tests/venus-touch"
 python3 "$repo_dir/tools/xnu-series-file.py" "$venus_test_dir" \
-  bsd/dev/venus_touch.c bsd/dev/venus_fts_events.c bsd/dev/venus_fts_events.h \
+  bsd/dev/sweet_rpmh.c bsd/dev/venus_touch.c bsd/dev/venus_fts_events.c bsd/dev/venus_fts_events.h \
   iokit/Kernel/arm/hid/SweetTouchGeometry.h
 
 flags=(-std=c11 -Wall -Wextra -Werror -g -O1
@@ -21,3 +21,7 @@ clang "${flags[@]}" "$fixtures/test_venus_touch.c" \
   "$venus_test_dir/venus_fts_events.c" -o "$venus_test_dir/transport"
 "$venus_test_dir/transport" > "$venus_test_dir/transport.log"
 tail -n 1 "$venus_test_dir/transport.log"
+
+clang "${flags[@]}" "$fixtures/test_venus_rpmh.c" -o "$venus_test_dir/rpmh"
+"$venus_test_dir/rpmh" > "$venus_test_dir/rpmh.log"
+tail -n 1 "$venus_test_dir/rpmh.log"

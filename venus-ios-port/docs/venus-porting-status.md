@@ -31,12 +31,12 @@ unverified.
 | Parse memory/GIC/PSCI/UFS map | done for Recovery DTB | redacted `fdt_inventory.py` output and `venus_hw_summary.py` |
 | GPU/GMU/SMMU inventory | Recovery DTB plus KGSL runtime registration done | KGSL, GMU, GPUCC, SMMU registers/IRQs, GPU carve-out and `Adreno660v2` sysfs readback |
 | Host shim checks | done for the diagnostic artifact | Homebrew LLVM cross-build, zero C `ABS64` relocations, zero unresolved symbols, and host framebuffer render |
-| XNU build for `venus` | CI run 41275868469, commit 92d05fd, built patches through 0144; its build job passed | 0145 commit 8aa5d45 is submitted; full build and hardware acceptance remain pending; advisory validate is separate |
+| XNU build for `venus` | CI run 41278161209, commit 8aa5d45, built patches through 0145; its build job passed | 0145 booted at05:55 UTC; lock screen appeared but no touch;0146 is a host-tested power candidate, not yet built; advisory validate is separate |
 | Diagnostic shim temporary boot | passed | `fastboot boot` returned `OKAY`; user photo shows shim loader and read-only UFS/GPT probe |
 | XNU temporary boot | **done 2026-10-30**: public arm64 SWEET kernel + binary `0136` patch boots on venus to BSD userland (`execve("/sbin/launchd")`) | screen photos transcribed in `NOTES.md` |
 | iOS root and services | journaled HFSX mount and natural keychain database creation verified on 2026-11-01 UTC after restoring the original Keychains uid | matched persistent-log readback and raw catalog metadata; the earlier migration traps are absent in this captured run |
-| iOS UI | **visible lock screen verified with 0143 on 2026-11-01 UTC**; photo and advancing clock establish refreshing UI | 0144's short trial showed Apple then black; one sample was waiting for Widget descriptors, with no captured kernel or migration crash; interactive desktop remains unverified |
-| Touch hardware | Recovery binds ST FTS at 0xa8c000 and produces press/release; XNU 0144 read SPI/FIFO capabilities but did not obtain controller-ready | GPIO132 was input/pulldown/low; 0145 adds opt-in AVDD enable and bounded identity diagnostics; no XNU touch event is verified |
+| iOS UI | **visible lock screen verified with 0143 on 2026-11-01 UTC**; photo and advancing clock establish refreshing UI | 0145 also reached the lock screen and its second samples reached runloops; user reported a subsequent purple change, whose type/cause is unverified; interactive desktop remains unverified |
+| Touch hardware | Recovery binds ST FTS at 0xa8c000 and produces press/release; XNU0145 drives AVDD132/reset22 with pad readback but has no controller-ready and both ID replies are0000 | GENI completion is not slave acceptance;0146 adds explicitly selected fixed L2C RPMh requests with bounded checks and fresh ACKs; no XNU touch event is verified |
 
 ## Known blockers
 
@@ -46,8 +46,9 @@ unverified.
   ST driver is opt-in; the shared HID layer now registers the actual 1440x3200
   geometry, but physical touch-to-UI acceptance remains pending.
 - Recovery confirms working resident firmware and uses L2C 1.8V plus GPIO132
-  AVDD. 0144 identified the missing GPIO enable; L2C's state across fastboot
-  remains unknown. Recovery lacks CONFIG_DEVMEM and CONFIG_DEBUG_FS.
+  AVDD. 0145 corrected the GPIO enable but ID is still zero. L2C's state across
+  fastboot remains unknown; the restricted0146 request path is not yet tested
+  on hardware. Recovery lacks CONFIG_DEVMEM and CONFIG_DEBUG_FS.
 - Mi 11's Adreno 660, panel power control and remaining input/peripheral
   drivers still need their own verified implementations. The visible UI uses
   the framebuffer path; it does not establish GPU acceleration.

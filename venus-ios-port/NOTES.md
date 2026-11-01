@@ -1334,3 +1334,53 @@ compiles against actual generated XNU arm64 headers. These are host checks.
 CI commit8aa5d45ee862c45014d5b3fad70f71192194b141 is pushed; run41278161209
 is in progress. Future packaging retains the successful ADT/root files while
 changing diagnostic targets to include chronod. Hardware acceptance pending.
+
+0145 CI build completed successfully. Kernel SHA-256 is
+c7cf60e4112ad7bbb582e84cfc96e9197ec972af9b12de0cc5044b1651b3dba1;
+stage3 image SHA-256 is
+f90052305299a4cc601168da0e541d098cc7b7946f534fd96b8e809fbbffa412.
+Independent ZIP/payload/segment/ADT/DTB/command-line checks pass. The current
+Recovery boot ID and unmounted root matched the native evidence; fresh HFSX
+header retains journaled/no-inconsistent flags and the expected geometry.
+No new complete-volume digest or fsck is claimed for this later root state.
+After the user's USB reconnect, vendor_boot_b was flashed once and the
+verified handoff shim booted at 05:55:00 UTC. A seven-minute observation and
+actual touch test were requested. Images, source and receipts are preserved
+under backup/touch145-20261101. Runtime acceptance is pending.
+
+### 0145 readback and restricted L2C candidate (2026-11-01 UTC)
+
+The user observed the lock screen again but no touch, then a purple change.
+The exact purple appearance/time is not established. Double tail readback is
+identical, SHA fc510cd7439f49bf566d6e032c28c361cf1c10aa7b1e4587218d8ea7ba0ccf9a;
+text SHA aace95ec27b02bdad1e3ca6a8f7eea7b8087440047d61990d83c9c984b37c889.
+SpringBoard and chronod sample1 have reached runloops and display turns on
+again; captured surface metadata match the successful baseline. There are no
+pixels or anomaly timestamps, so color correctness and cause remain unknown.
+
+GPIO132 pad/output high and reset22 transitions are read back, but ready
+still times out and both ID replies are0000.204 GENI operations/fault0 do not
+prove a slave response. No touch/HID events occurred. Independent SPI source
+review found no confirmed opcode,CS,packing or dummy-byte defect. The next
+candidate adds final register/raw-ID receipts without changing protocol.
+
+0146 is a separate fixed L2C ACTIVE request path sharing the existing RPMh
+lock. It checks exact ldoc2 identity and metadata, legacy RSC geometry,
+stable8-slot snapshots and ownership before any RSC write. Explicit stage3,
+reset,avdd andvdd2 are required to send1800mV,HPM7,enable1 as three separate
+ACKed commands. Read-onlyvdd1 stops before GPIO/SPI writes. Any uncertain
+write freezes this boot; no retry,disable,SPMI,L3C or touch firmware write.
+The first IRQ mask rechecks current enable state; armed commands with
+unreadable identity/status reject ownership. IRQ masking may suppress the
+observable status on unverified hardware; a timeout remains inconclusive,
+never success. Host touch integration tests pass38 scenarios. CI and device
+acceptance for this candidate are pending.
+
+0146 full146-patch replay and existing geometry/parser checks pass; the
+38 touch and136 independent RPMh contract cases pass C11+ASan/UBSan. Both
+changed translation units compile against generated XNU arm64 headers.
+Independent static review closed unreadable-command ownership and IRQ
+drift guards. Commit e929fb3f0605aec4acebbc3dcfff9b2cab89eb00 is pushed to
+CI main, run41281172320 in progress. New device helpers bind CI/image/shim
+receipts and persist exclusive mutation intents before actions, preventing
+unknown-result retries. No146 device operation has been issued.
