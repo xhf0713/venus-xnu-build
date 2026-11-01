@@ -1,5 +1,16 @@
 # project-BadApple (iOS 16 on the Xiaomi Mi 10T 5G, apollo) - working notes
 
+### Venus 0154 software CPU observer (host verified; CI pending)
+
+Default off: venustop=1 observes XNU software-accounted runtime for up to eight
+live threads per bounded window. It reuses the existing startup worker, creates
+no new thread and does not access MMIO or change hardware/power policy. New or
+regressed counters are baselined; terminated-between-sample work is absent.
+The prior CPUstats code is preserved; enabling both serializes the observers.
+Two target files replay with fuzz=0 against the exact 0153 series and compile
+with actual XNU arm64 headers. No runtime result or performance improvement is
+claimed. The chronod-only A/B continues to use the original 0153 kernel.
+
 ## Agent handoff / active work
 
 ### >>> BOOT 50 LOG: backboardd CRASHES (2026-10-26 evening; user: "forget about the wifi for now, the springboard crashes rn") <<<
