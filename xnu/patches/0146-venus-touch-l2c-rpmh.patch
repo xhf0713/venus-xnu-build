@@ -1,0 +1,525 @@
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -10,16 +10,30 @@
+  * firmware leaves AMC_EN set on an idle empty ACTIVE TCS and repeats some
+  * VRM entries across cmd-db slave headers, and SMPS rails keep their mode.
+  */
+-#if defined(ARM64_BOARD_CONFIG_SWEET)
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(VENUS_RPMH_HOST_TEST)
++#ifdef VENUS_RPMH_HOST_TEST
++#include "venus_rpmh_test_shim.h"
++#else
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/errno.h>
+ #include <kern/clock.h>
+ #include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#endif
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+ int sweet_rpmh_wifi_power(void);
++int venus_rpmh_touch(unsigned);
++
++static bool
++rh_is_venus(void)
++{
++	unsigned venus = 0;
++	(void)PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	return venus != 0;
++}
+ 
+ /* Live downstream DT has two positional reg entries, no reg-names. */
+ #define RH_RSC_PA       0x18220000u
+@@ -64,17 +78,25 @@
+ static uint32_t
+ rh_read(vm_offset_t base, uint32_t off)
+ {
++#ifdef VENUS_RPMH_HOST_TEST
++	return venus_rpmh_test_read(base, off);
++#else
+ 	uint32_t v = *(volatile uint32_t *)(base + off);
+ 	__asm__ volatile("dmb oshld" ::: "memory");
+ 	return v;
++#endif
+ }
+ 
+ static void
+ rh_write(vm_offset_t base, uint32_t off, uint32_t value)
+ {
++#ifdef VENUS_RPMH_HOST_TEST
++	venus_rpmh_test_write(base, off, value);
++#else
+ 	__asm__ volatile("dmb oshst" ::: "memory");
+ 	*(volatile uint32_t *)(base + off) = value;
+ 	__asm__ volatile("dsb osh" ::: "memory");
++#endif
+ }
+ 
+ static bool
+@@ -342,6 +364,9 @@
+ int
+ sweet_rpmh_vreg_enable(const char *res, unsigned mv)
+ {
++	if (rh_is_venus()) {
++		return ENODEV;
++	}
+ 	/* Board-specific helper: do not apply PMIC5-LDO policy to arbitrary resources. */
+ 	if (!res || strcmp(res, "ldoc11") || mv < 2950 || mv > 3400) {
+ 		printf("SWEET RPMH: expected ldoc11 and 2950..3400 mV\n");
+@@ -380,6 +405,9 @@
+ int
+ sweet_rpmh_wifi_power(void)
+ {
++	if (rh_is_venus()) {
++		return ENODEV;
++	}
+ 	static const struct { const char *resource; unsigned mv; } rails[] = {
+ 		{ "smpa4", 1800 },      /* PM8150 S4: WLAN IO */
+ 		{ "smpa6", 950 },       /* PM8150 S6: WLAN AON and, on apollo, digital */
+@@ -413,4 +441,293 @@
+ 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+ 	return error;
+ }
+-#endif /* ARM64_BOARD_CONFIG_SWEET */
++/* Venus live DT: drv-2, ACTIVE0..1/SLEEP2..4/WAKE5..7 and cmd-db.
++ * This fixed L2C client shares rh_lock/rh_poisoned with the Apollo clients,
++ * which are also rejected on Venus at their public entrypoints. The Venus
++ * boot path has no AP RPMh suspend/solver programming or PSCI CPU_SUSPEND.
++ * Ordinary WFI is still used; this is only an ACTIVE bring-up vote, not a
++ * replacement for a future suspend/resume regulator driver.
++ * vote=0: bounded read-only diagnosis. vote=1: same checks, then ONLY
++ * ldoc2 1800mV, PMIC5-LDO HPM7 and enable1, each with its own fresh ACK.
++ * No direct SPMI access, generic voltage/resource API or retry exists.
++ */
++struct vr_tcs_snapshot {
++	uint32_t control, idle, enable, wait;
++	uint32_t command[16][5]; /* msgid, address, data, status, response */
++};
++struct vr_snapshot {
++	uint32_t irq_enable, irq_status;
++	struct vr_tcs_snapshot tcs[RH_NORMAL_N];
++};
++static bool vr_attempted;
++
++static uint8_t
++vr_db8(uint32_t off)
++{
++	return (uint8_t)(rh_read(rh_db, off & ~3u) >> (8u * (off & 3u)));
++}
++
++static int
++vr_map_lookup(uint32_t *address)
++{
++	uint32_t id, raw4, config, db_version, magic, flags;
++	uint32_t first_priority[2] = {0, 0}, first_aux = 0;
++	unsigned first_length = 0, first_version = 0, matches = 0;
++	printf("VENUS RPMH: before RSC drv2 mapping/read @%#x\n", RH_RSC_PA);
++	rh_rsc = ml_io_map(RH_RSC_PA, 0x100u);
++	if (!rh_rsc) { return ENOMEM; }
++	id = rh_read(rh_rsc, 0);
++	raw4 = rh_read(rh_rsc, 4);
++	config = rh_read(rh_rsc, 0x0c);
++	unsigned major = (id >> 16) & 0xffu;
++	unsigned count = (config >> 12) & 0x3fu;
++	rh_ncpt = (config >> 27) & 0x1fu;
++	printf("VENUS RPMH: id=%#x major=%u raw4=%#x config=%#x count=%u ncpt=%u\n",
++	    id, major, raw4, config, count, rh_ncpt);
++	/* v6.17 rpmh-rsc selects legacy offsets below major3; this port is
++	 * deliberately narrower. raw4 is not proof that a solver is stopped. */
++	if ((major != 1 && major != 2) || id == 0xffffffffu ||
++	    raw4 == 0xffffffffu || config == 0 || config == 0xffffffffu ||
++	    count < RH_NORMAL_N || count > 32u || rh_ncpt < 1u || rh_ncpt > 16u) {
++		return ENODEV;
++	}
++	printf("VENUS RPMH: before legacy TCS mapping @%#x; DT allocates8 slots\n", RH_TCS_PA);
++	rh_tcs = ml_io_map(RH_TCS_PA, RH_TCS_SIZE);
++	if (!rh_tcs) { return ENOMEM; }
++	printf("VENUS RPMH: before cmd-db mapping/read @%#x size=%#x\n", RH_DB_PA, RH_DB_SIZE);
++	rh_db = ml_io_map(RH_DB_PA, RH_DB_SIZE);
++	if (!rh_db) { return ENOMEM; }
++	rh_db_size = RH_DB_SIZE;
++	db_version = rh_read(rh_db, 0);
++	magic = rh_read(rh_db, 4);
++	flags = rh_read(rh_db, 140);
++	printf("VENUS RPMH: db version=%#x magic=%#x checksum=%#x flags=%#x\n",
++	    db_version, magic, rh_read(rh_db, 136), flags);
++	/* Checksum is recorded, not claimed validated: Linux does not define
++	 * a check here. Version1/zero reserved flags are conservative policy. */
++	if (db_version != 1u || magic != RH_DB_MAGIC || flags != 0u) { return EINVAL; }
++	for (unsigned s = 0; s < 8u; ++s) {
++		uint32_t h = 8u + 16u * s;
++		unsigned slave = rh_db16(h), count_e = rh_db16(h + 6u);
++		uint32_t entries = RH_DB_HEADER + rh_db16(h + 2u);
++		uint32_t aux = RH_DB_HEADER + rh_db16(h + 4u);
++		if (!slave) { continue; }
++		if (slave < 3u || slave > 5u || (entries & 3u) ||
++		    !rh_range(entries, count_e * RH_DB_ENTRY) || !rh_range(aux, 0)) {
++			return EINVAL;
++		}
++		for (unsigned j = 0; j < count_e; ++j) {
++			uint32_t e = entries + j * RH_DB_ENTRY;
++			unsigned len = rh_db16(e + 20u);
++			uint32_t data = aux + rh_db16(e + 22u);
++			if (!rh_range(data, len)) { return EINVAL; }
++			/* Exact padded eight-byte identifier, no prefix matches. */
++			if (rh_read(rh_db, e) != 0x636f646cu || rh_read(rh_db, e + 4u) != 0x32u) {
++				continue;
++			}
++			uint32_t addr = rh_read(rh_db, e + 16u);
++			uint32_t p0 = rh_read(rh_db, e + 8u), p1 = rh_read(rh_db, e + 12u);
++			unsigned aux_version = rh_db16(h + 8u);
++			printf("VENUS RPMH: ldoc2 db[%u,%u] address=%#x slave=%u auxversion=%#x len=%u priority=%#x:%#x\n",
++			    s, j, addr, slave, aux_version, len, p0, p1);
++			if (!addr || slave != RH_VRM || ((addr >> 16) & 7u) != RH_VRM ||
++			    (addr & 15u) || addr > 0xfffffff0u) { return EINVAL; }
++			if (matches) {
++				if (*address != addr || first_priority[0] != p0 || first_priority[1] != p1 ||
++				    first_version != aux_version || first_length != len) { return EINVAL; }
++				for (unsigned k = 0; k < len; ++k) {
++					if (vr_db8(data + k) != vr_db8(first_aux + k)) { return EINVAL; }
++				}
++			} else {
++				*address = addr; first_priority[0] = p0; first_priority[1] = p1;
++				first_aux = data; first_length = len; first_version = aux_version;
++			}
++			++matches;
++		}
++	}
++	printf("VENUS RPMH: exact ldoc2 matches=%u address=%#x\n", matches, *address);
++	return matches ? 0 : ENODEV;
++}
++
++static int
++vr_snapshot(struct vr_snapshot *snapshot, bool log)
++{
++	bzero(snapshot, sizeof(*snapshot));
++	snapshot->irq_enable = rh_read(rh_tcs, RH_IRQ_EN);
++	snapshot->irq_status = rh_read(rh_tcs, RH_IRQ_STATUS);
++	if (log) {
++		printf("VENUS RPMH: irq enable=%#x status=%#x; before bounded TCS snapshot\n",
++		    snapshot->irq_enable, snapshot->irq_status);
++	}
++	if (snapshot->irq_enable == 0xffffffffu || snapshot->irq_status == 0xffffffffu) { return EIO; }
++	for (unsigned t = 0; t < RH_NORMAL_N; ++t) {
++		uint32_t b = t * RH_TCS_STRIDE;
++		struct vr_tcs_snapshot *p = &snapshot->tcs[t];
++		p->control = rh_read(rh_tcs, b + RH_CONTROL);
++		p->idle = rh_read(rh_tcs, b + RH_STATUS);
++		p->enable = rh_read(rh_tcs, b + RH_ENABLE);
++		p->wait = rh_read(rh_tcs, b + RH_WAIT);
++		if (log) {
++			printf("VENUS RPMH: TCS%u %s control=%#x idle=%#x enable=%#x wait=%#x\n", t,
++			    t < 2u ? "ACTIVE" : (t < 5u ? "SLEEP" : "WAKE"),
++			    p->control, p->idle, p->enable, p->wait);
++		}
++		if (p->control == 0xffffffffu || p->idle == 0xffffffffu ||
++		    (p->enable & ~((1u << rh_ncpt) - 1u)) ||
++		    (p->wait & ~((1u << rh_ncpt) - 1u))) { return EIO; }
++		for (unsigned c = 0; c < rh_ncpt; ++c) {
++			/* Save stale command0 as well: it must never serve as a fresh ACK. */
++			if (c != 0u && !(p->enable & (1u << c))) { continue; }
++			for (unsigned k = 0; k < 5u; ++k) {
++				p->command[c][k] = rh_read(rh_tcs, b + c * RH_CMD_STRIDE + RH_MSGID + 4u * k);
++			}
++			/* An armed request with unreadable identity/status cannot be
++			 * classified as another resource. DATA/RESP may legitimately
++			 * contain all bits set, so do not use those as read-fault tests. */
++			if ((p->enable & (1u << c)) && (p->command[c][0] == 0xffffffffu ||
++			    p->command[c][1] == 0xffffffffu || p->command[c][3] == 0xffffffffu)) { return EIO; }
++			if (log && (p->enable & (1u << c))) {
++				printf("VENUS RPMH: TCS%u cmd%u msg=%#x addr=%#x data=%#x status=%#x resp=%#x\n",
++				    t, c, p->command[c][0], p->command[c][1], p->command[c][2],
++				    p->command[c][3], p->command[c][4]);
++			}
++		}
++	}
++	return 0;
++}
++
++static int
++vr_choose(const struct vr_snapshot *snapshot, uint32_t address)
++{
++	int chosen = -1;
++	for (unsigned t = 0; t < RH_NORMAL_N; ++t) {
++		const struct vr_tcs_snapshot *p = &snapshot->tcs[t];
++		for (unsigned c = 0; c < rh_ncpt; ++c) {
++			if ((p->enable & (1u << c)) && (p->command[c][1] & ~15u) == address) {
++				printf("VENUS RPMH: inherited ldoc2 command in TCS%u; no write\n", t);
++				return -1;
++			}
++		}
++		if (t >= RH_ACTIVE_N) { continue; }
++		/* A busy ACTIVE engine is an unknown owner even on another resource. */
++		if (!p->idle || (p->control & ~RH_AMC_EN)) { return -1; }
++		if (chosen < 0 && !p->enable && !p->wait && !(snapshot->irq_status & (1u << t))) {
++			chosen = (int)t;
++		}
++	}
++	return chosen;
++}
++
++static int
++vr_single(unsigned t, uint32_t address, uint32_t value, uint32_t inherited_control)
++{
++	uint32_t b = t * RH_TCS_STRIDE, bit = 1u << t;
++	uint32_t irq = 0, idle = 0, status = 0;
++	uint64_t deadline;
++	bool done = false;
++	if (!rh_free(t)) { return EBUSY; }
++	printf("VENUS RPMH: before TCS%u single WRITE_ACK address=%#x value=%u\n", t, address, value);
++	/* Explicit trigger-off then AMC-off follows the Linux ordering. WAIT
++	 * stays zero: one command is issued, and the software waits for its ACK. */
++	if (!rh_sync(b + RH_CONTROL, inherited_control & ~RH_TRIGGER) ||
++	    !rh_sync(b + RH_CONTROL, 0) ||
++	    !rh_sync(b + RH_MSGID, RH_WRITE_ACK) ||
++	    !rh_sync(b + RH_ADDR, address) || !rh_sync(b + RH_DATA, value) ||
++	    !rh_sync(b + RH_ENABLE, 1u) || !rh_sync(b + RH_CONTROL, RH_AMC_EN)) { return EIO; }
++	if (rh_read(rh_tcs, RH_IRQ_STATUS) & bit) { return EBUSY; }
++	clock_interval_to_deadline(1000u, NSEC_PER_MSEC, &deadline);
++	rh_write(rh_tcs, b + RH_CONTROL, RH_AMC_EN | RH_TRIGGER);
++	for (unsigned i = 0; i < 100000u; ++i) {
++		irq = rh_read(rh_tcs, RH_IRQ_STATUS);
++		idle = rh_read(rh_tcs, b + RH_STATUS);
++		status = rh_read(rh_tcs, b + RH_CMD_STATUS);
++		if (irq == 0xffffffffu || idle == 0xffffffffu || status == 0xffffffffu) { break; }
++		/* This slot's IRQ was zero before trigger. A new IRQ AND issued+
++		 * complete AND idle are required, even if CMD_STATUS was stale. */
++		if ((irq & bit) && idle && (status & (RH_ISSUED | RH_COMPLETE)) == (RH_ISSUED | RH_COMPLETE)) {
++			done = true;
++			break;
++		}
++		if (mach_absolute_time() >= deadline) { break; }
++		delay(10);
++	}
++	printf("VENUS RPMH: TCS%u fresh-ack=%u irq=%#x idle=%#x cmd-status=%#x resp=%#x\n",
++	    t, done, irq, idle, status, rh_read(rh_tcs, b + RH_CMD_STATUS + 4u));
++	if (!done) { return ETIMEDOUT; }
++	if (!rh_sync(b + RH_CONTROL, RH_AMC_EN) || !rh_sync(b + RH_CONTROL, 0) ||
++	    !rh_sync(b + RH_ENABLE, 0) || !rh_sync(b + RH_CONTROL, inherited_control)) { return EIO; }
++	rh_write(rh_tcs, RH_IRQ_CLEAR, bit);
++	for (unsigned i = 0; i < 1000u; ++i) {
++		irq = rh_read(rh_tcs, RH_IRQ_STATUS);
++		if (irq != 0xffffffffu && !(irq & bit) && rh_free(t)) { return 0; }
++		delay(1);
++	}
++	return EIO;
++}
++
++int
++venus_rpmh_touch(unsigned vote)
++{
++	unsigned venus = 0, enabled = 0, stage = 0, reset = 0, avdd = 0, vdd = 0;
++	uint32_t address = 0, irq_enable, bit, b;
++	struct vr_snapshot first, second;
++	int error, chosen;
++	(void)PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	(void)PE_parse_boot_argn("venustouch", &enabled, sizeof(enabled));
++	(void)PE_parse_boot_argn("venustouchstage", &stage, sizeof(stage));
++	(void)PE_parse_boot_argn("venustouchreset", &reset, sizeof(reset));
++	(void)PE_parse_boot_argn("venustouchavdd", &avdd, sizeof(avdd));
++	(void)PE_parse_boot_argn("venustouchvdd", &vdd, sizeof(vdd));
++	if (vote > 1u || venus != 1u || enabled != 1u || stage != 3u ||
++	    reset != 1u || avdd != 1u || vdd != vote + 1u) { return EINVAL; }
++	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) { return EBUSY; }
++	error = EIO;
++	if (rh_poisoned || vr_attempted) { goto out; }
++	vr_attempted = true;
++	error = vr_map_lookup(&address);
++	if (error) { goto out; }
++	error = vr_snapshot(&first, true);
++	if (error) { goto out; }
++	delay(100);
++	error = vr_snapshot(&second, false);
++	if (error) { goto out; }
++	if (memcmp(&first, &second, sizeof(first))) { error = EBUSY; goto out; }
++	chosen = vr_choose(&first, address);
++	printf("VENUS RPMH: stable snapshot, selected ACTIVE=%d, vote=%u\n", chosen, vote);
++	if (chosen < 0) { error = EBUSY; goto out; }
++	if (!vote) { error = 0; goto out; }
++	/* All identity, geometry, ownership and stable-read checks precede the
++	 * first write. Once a write occurs, any uncertainty poisons this boot. */
++	bit = 1u << (unsigned)chosen;
++	b = (unsigned)chosen * RH_TCS_STRIDE;
++	irq_enable = rh_read(rh_tcs, RH_IRQ_EN);
++	if (irq_enable != first.irq_enable || !rh_free((unsigned)chosen)) {
++		error = EBUSY;
++		goto out;
++	}
++	rh_poisoned = true;
++	if (!rh_sync(RH_IRQ_EN, irq_enable & ~bit)) { error = EIO; goto out; }
++	/* Voltage then HPM then enable, with no arbitrary-resource interface. */
++	const uint32_t offsets[3] = {0u, 8u, 4u};
++	const uint32_t values[3] = {1800u, 7u, 1u};
++	for (unsigned i = 0; i < 3u; ++i) {
++		error = vr_single((unsigned)chosen, address + offsets[i], values[i], first.tcs[chosen].control);
++		if (error) { goto out; }
++	}
++	/* Restore the unused command0 contents and only our IRQ-enable bit.
++	 * CMD_STATUS/RESP are read-only; new ACKs were established above. */
++	if (!rh_sync(b + RH_MSGID, first.tcs[chosen].command[0][0]) ||
++	    !rh_sync(b + RH_ADDR, first.tcs[chosen].command[0][1]) ||
++	    !rh_sync(b + RH_DATA, first.tcs[chosen].command[0][2])) { error = EIO; goto out; }
++	uint32_t current_irq_enable = rh_read(rh_tcs, RH_IRQ_EN);
++	if (current_irq_enable == 0xffffffffu ||
++	    !rh_sync(RH_IRQ_EN, (current_irq_enable & ~bit) | (irq_enable & bit))) { error = EIO; goto out; }
++	rh_poisoned = false;
++	printf("VENUS RPMH: ldoc2 ACTIVE votes ACKed 1800mV/HPM7/enable1; voltage and touch still require hardware evidence\n");
++	error = 0;
++out:
++	printf("VENUS RPMH: finish vote=%u errno=%d poisoned=%u; no automatic retry or disable\n", vote, error, rh_poisoned);
++	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET || VENUS_RPMH_HOST_TEST */
+--- a/bsd/dev/venus_touch.c
++++ b/bsd/dev/venus_touch.c
+@@ -4,8 +4,8 @@
+  * Venus live DT: SE11/WRAP1 S3 at 0xa8c000, CS0, mode 0,
+  * 7 MHz maximum, GPIO48..51 qup11, reset22, IRQ23 active low,
+  * 1440x3200. GPIO132 controls AVDD and is written only by explicit
+- * stage3 venustouchavdd=1 with venustouchreset=1. PMIC regulators are not
+- * implemented: L2C VDD across fastboot remains unknown, even with AVDD high.
++ * stage3 venustouchavdd=1 with venustouchreset=1. L2C has a separate
++ * explicit, fixed 1800mV ACTIVE RPMh vote; no direct SPMI access exists.
+  *
+  * Sources: Xiaomi venus-r-oss gcc-lahaina.c, pinctrl-lahaina.c,
+  * spi-msm-geni.c, msm-geni-se.c and fts_spi; WRAP1 AHB CBCR definitions
+@@ -21,8 +21,11 @@
+  *   selected by venustouchreset=1, resident-FW scan and bounded events.
+  * venustouchavdd=1: stage3/reset only; hold reset22 low, enable GPIO132,
+  *   settle15ms, read back the pad, then release reset. This is GPIO-only;
+- *   it does not reproduce Linux's preceding L2C VDD regulator enable.
+- * No firmware image, flash command, PMIC write or calibration exists here.
++ *   by default it does not reproduce Linux's preceding L2C enable.
++ * venustouchvdd=1: read-only RSC/cmd-db snapshot, then stop before GPIO/SPI
++ *   writes. venustouchvdd=2: guarded ldoc2 1800mV/HPM7/enable1 requests
++ *   before GPIO132, only for stage3+reset1+avdd1. Each needs a fresh ACK.
++ * No firmware image, flash command, arbitrary PMIC write or calibration.
+  *
+  * venustouchdelay=20..120 seconds (default20, lets persistent log start),
+  * venustouchdiv=3..64 (XO/div; default4 = 4.8 MHz),
+@@ -52,6 +55,7 @@
+ extern kern_return_t thread_terminate(thread_t);
+ extern void sweet_hid_touch(int, int, int, int);
+ extern int sweet_hid_touch_ready(void);
++extern int venus_rpmh_touch(unsigned);
+ void venus_touch_init(void);
+ 
+ #define VT_GCC_PA            0x00100000u
+@@ -180,7 +184,7 @@
+ static struct {
+ 	vm_offset_t gcc, tlmm, se, wrap;
+ 	bool started, spi_ready, fragment_held, faulted, reset_held, ready_timeout;
+-	unsigned stage, start_delay, div, poll_ms, seconds, reset, avdd;
++	unsigned stage, start_delay, div, poll_ms, seconds, reset, avdd, vdd;
+ 	unsigned tx_depth, rx_depth, clk_sel;
+ 	unsigned transfers, batches, records, callback_down, callback_move;
+ 	unsigned callback_up, callback_dropped, contact_logs, raw_logs;
+@@ -329,8 +333,8 @@
+ 		printf("VENUS TOUCH: gpio%u cfg=%#x io=%#x\n", pin,
+ 		    vt_rd(vt.tlmm, VT_PIN_CFG(pin)), vt_rd(vt.tlmm, VT_PIN_IO(pin)));
+ 	}
+-	printf("VENUS TOUCH: irq23 config=%#x; L2C VDD unknown, no PMIC writes; GPIO132 opt-in=%u\n",
+-	    vt_rd(vt.tlmm, VT_PIN_INTR(VT_IRQ_GPIO)), vt.avdd);
++	printf("VENUS TOUCH: irq23 config=%#x; L2C opt-in=%u GPIO132 opt-in=%u\n",
++	    vt_rd(vt.tlmm, VT_PIN_INTR(VT_IRQ_GPIO)), vt.vdd, vt.avdd);
+ }
+ 
+ static bool
+@@ -530,6 +534,14 @@
+ 	printf("VENUS TOUCH: FIFO configured mclk=%#x sel=%#x packs=%#x/%#x\n",
+ 	    vt_rd(vt.se, VT_M_CLK_CFG), vt_rd(vt.se, VT_CLK_SEL),
+ 	    vt_rd(vt.se, VT_TX_PACK0), vt_rd(vt.se, VT_TX_PACK1));
++	printf("VENUS TOUCH: SPI final cpha=%#x cpol=%#x csinv=%#x cs=%#x trans=%#x word=%#x delay=%#x\n",
++	    vt_rd(vt.se, VT_SPI_CPHA), vt_rd(vt.se, VT_SPI_CPOL), vt_rd(vt.se, VT_SPI_CS_INV),
++	    vt_rd(vt.se, VT_SPI_CS_SEL), vt_rd(vt.se, VT_SPI_TRANS_CFG),
++	    vt_rd(vt.se, VT_SPI_WORD_LEN), vt_rd(vt.se, VT_SPI_DELAYS));
++	printf("VENUS TOUCH: SPI final output=%#x cgc=%#x rxpack=%#x/%#x bytegran=%#x irqout=%#x gsi=%#x\n",
++	    vt_rd(vt.se, VT_OUTPUT_CTRL), vt_rd(vt.se, VT_CGC_CTRL), vt_rd(vt.se, VT_RX_PACK0),
++	    vt_rd(vt.se, VT_RX_PACK1), vt_rd(vt.se, VT_BYTE_GRAN),
++	    vt_rd(vt.se, VT_IRQ_EN), vt_rd(vt.se, VT_GSI_EVENT_EN));
+ 	return true;
+ }
+ 
+@@ -631,6 +643,10 @@
+ 					return false;
+ 				}
+ 				value = vt_rd(vt.se, VT_RX_FIFO);
++				if (size == 3u && rx_pos == 0u) {
++					printf("VENUS TOUCH: ID raw RX_STATUS=%#x FIFO=%#x valid=%u bytes=%02x/%02x/%02x (includes dummy)\n",
++					    status, value, valid, value & 0xffu, (value >> 8) & 0xffu, (value >> 16) & 0xffu);
++				}
+ 				for (unsigned b = 0; b < valid; ++b) {
+ 					rx[rx_pos++] = (uint8_t)(value >> (8u * b));
+ 				}
+@@ -766,14 +782,22 @@
+ 	}
+ 	cfg = vt_rd(vt.tlmm, VT_PIN_CFG(VT_AVDD_GPIO));
+ 	io = vt_rd(vt.tlmm, VT_PIN_IO(VT_AVDD_GPIO));
+-	printf("VENUS TOUCH: explicit GPIO132-only AVDD enable cfg=%#x io=%#x; L2C VDD state unknown across fastboot, no PMIC write\n",
+-	    cfg, io);
++	printf("VENUS TOUCH: explicit GPIO132 AVDD enable cfg=%#x io=%#x; L2C opt-in=%u\n",
++	    cfg, io, vt.vdd);
+ 	if (cfg == 0xffffffffu || io == 0xffffffffu) {
+ 		printf("VENUS TOUCH: AVDD132 unreadable; stop before GPIO writes\n");
+ 		return false;
+ 	}
+ 	if (!vt_reset_assert_low()) {
+ 		return false;
++	}
++	if (vt.vdd == 2u) {
++		int error = venus_rpmh_touch(1u);
++		if (error) {
++			printf("VENUS TOUCH: L2C preparation failed errno=%d; reset stays low, no SPI or retry\n", error);
++			return false;
++		}
++		vt_sleep(5u);
+ 	}
+ 	/* Live DT regulator-fixed, enable-active-high, GPIO132. No dedicated
+ 	 * pinconf: preserve pull/drive as Linux gpio_request/output does. */
+@@ -784,7 +808,7 @@
+ 	vt_wr(vt.tlmm, VT_PIN_IO(VT_AVDD_GPIO), io | VT_PIN_OUT);
+ 	vt_wr(vt.tlmm, VT_PIN_CFG(VT_AVDD_GPIO), target);
+ 	/* Venus Linux powercycle holds reset low for5ms +10ms after AVDD.
+-	 * Its earlier VDD enable is NOT implemented or assumed proven here. */
++	 * Optional L2C ACK above proves a vote, not direct rail measurement. */
+ 	vt_sleep(15);
+ 	if (!vt_gpio_output_readback(VT_AVDD_GPIO, target, true, "AVDD-settle15ms")) {
+ 		return false;
+@@ -1086,6 +1110,11 @@
+ 		goto out;
+ 	}
+ 	vt_gpio_snapshot();
++	if (vt.vdd == 1u) {
++		(void)venus_rpmh_touch(0u);
++		printf("VENUS TOUCH: VDD diagnosis only; stop before GPIO/SPI writes\n");
++		goto out;
++	}
+ 	if (vt.stage == 1u) {
+ 		if (clocks_ready) {
+ 			(void)vt_map_and_read_se();
+@@ -1165,6 +1194,7 @@
+ 	vt.seconds = 600u;
+ 	vt.reset = 0u;
+ 	vt.avdd = 0u;
++	vt.vdd = 0u;
+ 	(void)PE_parse_boot_argn("venustouchstage", &vt.stage, sizeof(vt.stage));
+ 	(void)PE_parse_boot_argn("venustouchdelay", &vt.start_delay, sizeof(vt.start_delay));
+ 	(void)PE_parse_boot_argn("venustouchdiv", &vt.div, sizeof(vt.div));
+@@ -1172,11 +1202,13 @@
+ 	(void)PE_parse_boot_argn("venustouchseconds", &vt.seconds, sizeof(vt.seconds));
+ 	(void)PE_parse_boot_argn("venustouchreset", &vt.reset, sizeof(vt.reset));
+ 	(void)PE_parse_boot_argn("venustouchavdd", &vt.avdd, sizeof(vt.avdd));
++	(void)PE_parse_boot_argn("venustouchvdd", &vt.vdd, sizeof(vt.vdd));
+ 	if (vt.stage < 1u || vt.stage > 3u || vt.start_delay < 20u ||
+ 	    vt.start_delay > 120u || vt.div < 3u || vt.div > 64u ||
+ 	    vt.poll_ms < 4u || vt.poll_ms > 100u || vt.seconds < 30u ||
+ 	    vt.seconds > 3600u || vt.reset > 1u || (vt.reset && vt.stage != 3u) ||
+-	    vt.avdd > 1u || (vt.avdd && (vt.stage != 3u || vt.reset != 1u))) {
++	    vt.avdd > 1u || (vt.avdd && (vt.stage != 3u || vt.reset != 1u)) ||
++	    vt.vdd > 2u || (vt.vdd && (vt.stage != 3u || vt.reset != 1u || vt.avdd != 1u))) {
+ 		printf("VENUS TOUCH: invalid/out-of-stage boot argument; worker not started\n");
+ 		return;
+ 	}

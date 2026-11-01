@@ -26,7 +26,9 @@ static bool suppress_ready, invalid_sysinfo, avdd_cfg_ignored, avdd_out_ignored;
 static bool avdd_pad_stuck_low, reset_pad_stuck_low, reset_pad_stuck_high;
 static bool reset_cfg_unreadable_at_release, reset_io_unreadable_at_release;
 static bool reset_config_changed_at_release, reset_raised_at_release;
-static int boot_venus, boot_enabled, boot_stage, boot_reset, boot_avdd;
+static int boot_venus, boot_enabled, boot_stage, boot_reset, boot_avdd, boot_vdd;
+static unsigned power_calls, power_votes;
+static int power_error;
 struct test_hid_event { int slot, down, x, y; };
 static struct test_hid_event hid_events[16];
 
@@ -271,6 +273,7 @@ int PE_parse_boot_argn(const char *name, void *value, int size)
 	if (!strcmp(name, "venustouchstage") && boot_stage) { memcpy(value, &boot_stage, 4); return 1; }
 	if (!strcmp(name, "venustouchreset") && boot_reset) { memcpy(value, &boot_reset, 4); return 1; }
 	if (!strcmp(name, "venustouchavdd") && boot_avdd) { memcpy(value, &boot_avdd, 4); return 1; }
+	if (!strcmp(name, "venustouchvdd") && boot_vdd) { memcpy(value, &boot_vdd, 4); return 1; }
 	return 0;
 }
 int sweet_hid_touch_ready(void) { return now_ns >= hid_ready_at; }
@@ -278,6 +281,19 @@ void sweet_hid_touch(int slot, int down, int x, int y)
 {
 	assert(hid_count < sizeof(hid_events) / sizeof(hid_events[0]));
 	hid_events[hid_count++] = (struct test_hid_event){slot, down, x, y};
+}
+
+int venus_rpmh_touch(unsigned vote)
+{
+	power_calls++;
+	power_votes += vote;
+	assert(vote <= 1u && vt.vdd == vote + 1u);
+	if (vote) {
+		assert(reset_low_seen && vt.reset_held && !avdd_enable_seen && !vt.transfers);
+	} else {
+		assert(writes == 0 && !reset_low_seen && !vt.transfers);
+	}
+	return power_error;
 }
 
 static void
@@ -298,7 +314,8 @@ reset_model(unsigned stage, bool clocks_on)
 	avdd_writes = fb_reads = sysinfo_reads = fifo_reads = 0;
 	reset_low_at = avdd_enabled_at = 0;
 	reset_low_seen = avdd_enable_seen = false;
-	boot_venus = boot_enabled = boot_stage = boot_reset = boot_avdd = 0;
+	boot_venus = boot_enabled = boot_stage = boot_reset = boot_avdd = boot_vdd = 0;
+	power_calls = power_votes = 0; power_error = 0;
 	model_id[0] = 0x36; model_id[1] = 0x40;
 	vt.stage = stage; vt.start_delay = 20; vt.div = 4; vt.poll_ms = 100; vt.seconds = 30;
 	gcc_regs[VT_GCC_VOTE / 4u] = 1u << 5; /* unrelated vote must survive */
@@ -459,6 +476,23 @@ int main(void)
 	reset_model(1, false); boot_venus = boot_enabled = boot_reset = boot_avdd = 1; boot_stage = 3;
 	venus_touch_init(); assert(thread_starts == 1 && vt.avdd == 1 && vt.reset == 1 && vt.stage == 3 && writes == 0);
 	passed("explicit stage3 reset and AVDD args schedule exactly one worker without immediate writes");
+	prepare_avdd_handoff(); vt.vdd = 1u; vt_worker(NULL, 0);
+	assert(power_calls == 1 && power_votes == 0 && writes == 0 && vt.transfers == 0 && !reset_low_seen);
+	passed("VDD diagnosis performs no GPIO clock or SPI writes");
+	prepare_avdd_handoff(); vt.vdd = 2u; power_error = 5; vt_worker(NULL, 0);
+	assert(power_calls == 1 && power_votes == 1 && vt.reset_held && !avdd_enable_seen && vt.transfers == 0 && scans == 0);
+	passed("failed VDD vote leaves reset held low and never enables AVDD or scans");
+	prepare_avdd_handoff(); vt.vdd = 2u; vt_worker(NULL, 0);
+	assert(power_calls == 1 && power_votes == 1 && avdd_enable_seen && resets == 1 && scans == 1);
+	passed("successful VDD preparation precedes AVDD reset release and scanning");
+	static const int bad_vdd[][4] = {{1,1,1,2}, {2,1,1,2}, {3,0,1,2}, {3,1,0,2}, {3,1,1,3}};
+	for (unsigned i = 0; i < sizeof(bad_vdd) / sizeof(bad_vdd[0]); ++i) {
+		reset_model(1, false); boot_venus = boot_enabled = 1;
+		boot_stage = bad_vdd[i][0]; boot_reset = bad_vdd[i][1];
+		boot_avdd = bad_vdd[i][2]; boot_vdd = bad_vdd[i][3];
+		venus_touch_init(); assert(thread_starts == 0 && writes == 0 && power_calls == 0);
+	}
+	passed("VDD boot option rejects wrong stage reset AVDD and value");
 	fprintf(stderr, "%u transport contract tests passed\n", tests);
 	return 0;
 }
