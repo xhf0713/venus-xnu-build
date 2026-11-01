@@ -1602,3 +1602,15 @@ Omitting its profile later will not restore the persisted original file.
 GPU descriptor/firmware parser host candidates and new upstream audio/BT source
 audits exist in scratch. Neither enables those devices. Actual vendor logical
 partition metadata is being read from super without mounting or modifying it.
+
+
+### Venus 0154 software CPU observer (host verified; CI pending)
+
+Default off: venustop=1 observes XNU software-accounted runtime for up to eight
+live threads per bounded window. It reuses the existing startup worker, creates
+no new thread and does not access MMIO or change hardware/power policy. New or
+regressed counters are baselined; terminated-between-sample work is absent.
+The prior CPUstats code is preserved; enabling both serializes the observers.
+Two target files replay with fuzz=0 against the exact 0153 series and compile
+with actual XNU arm64 headers. No runtime result or performance improvement is
+claimed. The chronod-only A/B continues to use the original 0153 kernel.

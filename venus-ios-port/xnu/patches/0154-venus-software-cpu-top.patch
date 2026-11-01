@@ -1,0 +1,198 @@
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2832,3 +2832,136 @@
+ 
+ 	return get_saved_state_pc(state);
+ }
++
++
++#if defined(SWEET)
++#ifdef VENUS_TOP_HOST_TEST
++#include "venus_top_test_shim.h"
++#else
++#include <kern/task.h>
++#include <kern/recount.h>
++#include <sys/bsdtask_info.h>          /* MAXTHREADNAMESIZE */
++#endif
++
++extern char *proc_name_address(void *p);
++
++/*
++ * Software-only Venus extraction of upstream c0b4400 patch 0155's per-thread
++ * XNU recount observer. Does not start the Apollo governor or read/write MMIO.
++ * One caller; at most 4096 non-idle threads and 16 hash probes each, top eight.
++ * Newly seen, lost, or regressed counters are baselined, never treated as
++ * CPU time spent in the latest window. CPU ticks and the actual window are
++ * logged raw, avoiding integer percentage overflow and MHz/FPS ambiguity.
++ * Threads ending between snapshots are absent; this is a lower bound for
++ * transient-process CPU use. limited=1 means the walk was truncated.
++ */
++#define SWEET_TOP_SLOTS         4096u
++#define SWEET_TOP_SHOWN         8u
++static struct {
++	uint64_t tid, last;
++	uint32_t gen;
++} sweet_top_seen[SWEET_TOP_SLOTS];
++static uint32_t sweet_top_gen;
++
++void venus_cpu_top(char *out, size_t size, uint64_t window_abs);
++
++void
++venus_cpu_top(char *out, size_t size, uint64_t window_abs)
++{
++	struct {
++		uint64_t delta;
++		char who[56];
++	} best[SWEET_TOP_SHOWN];
++	thread_t thread;
++	unsigned threads_seen = 0, baselined = 0, untracked = 0;
++	bool limited = false;
++	int at = 0;
++
++	bzero(best, sizeof(best));
++	if (++sweet_top_gen == 0) {
++		sweet_top_gen = 1;
++	}
++	lck_mtx_lock(&tasks_threads_lock);
++	queue_iterate(&threads, thread, thread_t, threads) {
++		bool idle = (thread->state & TH_IDLE) != 0;
++		uint64_t now, delta = 0;
++		uint32_t slot = (uint32_t)(thread->thread_id * 0x9e3779b1u) % SWEET_TOP_SLOTS, free_slot = 0xffffffffu;
++		bool found = false;
++
++		for (unsigned i = 0; i < topology_info.num_cpus && !idle; i++) {
++			idle = processor_array[i] != PROCESSOR_NULL && processor_array[i]->idle_thread == thread;
++		}
++		if (idle) {
++			continue;
++		}
++		if (threads_seen == SWEET_TOP_SLOTS) {
++			limited = true;
++			break;
++		}
++		threads_seen++;
++		now = recount_thread_time_mach(thread);
++		for (unsigned probe = 0; probe < 16; probe++, slot = (slot + 1) % SWEET_TOP_SLOTS) {
++			if (sweet_top_seen[slot].gen != 0 && sweet_top_seen[slot].tid == thread->thread_id) {
++				found = true;
++				break;
++			}
++			/* free: never used, or not seen in this call nor the last (its thread has gone) */
++			if (free_slot == 0xffffffffu && (sweet_top_seen[slot].gen == 0 ||
++			    (sweet_top_seen[slot].gen != sweet_top_gen && sweet_top_seen[slot].gen != sweet_top_gen - 1))) {
++				free_slot = slot;
++			}
++		}
++		if (found && sweet_top_seen[slot].gen == sweet_top_gen - 1 && now >= sweet_top_seen[slot].last) {
++			delta = now - sweet_top_seen[slot].last;
++		} else {
++			baselined++; /* no lifetime CPU time attributed to a short current window */
++		}
++		if (!found && free_slot != 0xffffffffu) {
++			slot = free_slot;
++			found = true;
++			sweet_top_seen[slot].tid = thread->thread_id;
++		}
++		if (!found) {
++			untracked++;
++		}
++		if (found) {
++			sweet_top_seen[slot].last = now;
++			sweet_top_seen[slot].gen = sweet_top_gen;
++		}
++
++		/* into the list of the busiest, in order */
++		unsigned place = SWEET_TOP_SHOWN;
++		while (place > 0 && delta > best[place - 1].delta) {
++			place--;
++		}
++		if (place == SWEET_TOP_SHOWN || delta == 0) {
++			continue;
++		}
++		memmove(&best[place + 1], &best[place], sizeof(best[0]) * (SWEET_TOP_SHOWN - 1 - place));
++		best[place].delta = delta;
++
++		task_t task = get_threadtask(thread);
++		void *proc = task != TASK_NULL ? get_bsdtask_info(task) : NULL;
++		const char *pname = proc != NULL ? proc_name_address(proc) : "?";
++		char tname[MAXTHREADNAMESIZE];
++		tname[0] = '\0';
++		thread_get_thread_name(thread, tname);
++		tname[MAXTHREADNAMESIZE - 1] = '\0';
++		if (tname[0] != '\0') {
++			snprintf(best[place].who, sizeof(best[place].who), "%s/%s", pname, tname);
++		} else if (task == kernel_task && thread->wait_event != 0) {
++			snprintf(best[place].who, sizeof(best[place].who), "%s/ev %#lx", pname,
++			    (unsigned long)VM_KERNEL_UNSLIDE((vm_offset_t)thread->wait_event));
++		} else {
++			snprintf(best[place].who, sizeof(best[place].who), "%s/#%llu", pname, thread->thread_id);
++		}
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++
++	at = snprintf(out, size, "threads=%u baselined=%u untracked=%u limited=%u dt_abs=%llu;",
++	    threads_seen, baselined, untracked, limited ? 1u : 0u, (unsigned long long)window_abs);
++	for (unsigned i = 0; i < SWEET_TOP_SHOWN && best[i].delta != 0 && at > 0 && (size_t)at < size; i++) {
++		at += snprintf(out + at, size - (size_t)at, " %s ticks=%llu", best[i].who, (unsigned long long)best[i].delta);
++	}
++}
++#endif /* SWEET */
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -290,6 +290,48 @@
+ }
+ 
+ #ifndef VENUS_CPU_STATS_HOST_TEST
++/* Software CPU-time attribution only. Off by default; no MMIO/clock/policy operation.
++ * Runs in the already-created CPU startup worker after its original snapshots.
++ * Relative 10 s sleeps, at most 30 windows and 300 s; never catches up. */
++extern "C" void venus_cpu_top(char *out, size_t size, uint64_t window_abs);
++
++static void
++venus_cpu_top_observe(void)
++{
++	unsigned enabled = 0;
++	PE_parse_boot_argn("venustop", &enabled, sizeof(enabled));
++	if (enabled != 1u) {
++		return;
++	}
++	IOLog("VENUS TOP: opt-in; delay_ms=60000 interval_ms=10000 windows<=30 duration_s<=300; software recount only\n");
++	IOSleep(60000);
++	mach_timebase_info_data_t tb = {};
++	clock_timebase_info(&tb);
++	if (tb.numer == 0 || tb.denom == 0) {
++		IOLog("VENUS TOP: stopped invalid-timebase\n");
++		return;
++	}
++	char line[900];
++	uint64_t start = mach_absolute_time(), previous = start, elapsed = 0;
++	venus_cpu_top(line, sizeof(line), 0); /* baseline; never attribute lifetime counts */
++	unsigned windows = 0;
++	for (; windows < 30u; windows++) {
++		uint64_t now = mach_absolute_time();
++		if (!vcs_ns(start, now, tb, &elapsed) || elapsed >= 290000000000ull) {
++			break;
++		}
++		IOSleep(10000);
++		now = mach_absolute_time();
++		if (!vcs_ns(start, now, tb, &elapsed) || elapsed > 300000000000ull || now <= previous) {
++			break;
++		}
++		venus_cpu_top(line, sizeof(line), now - previous);
++		IOLog("VENUS TOP: window=%u at=%llx %s\n", windows + 1u, (unsigned long long)now, line);
++		previous = now;
++	}
++	IOLog("VENUS TOP: done windows=%u elapsed_ns=%llu\n", windows, (unsigned long long)elapsed);
++}
++
+ extern "C" void sweet_secondary_entry(void);
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
+ extern "C" uint64_t sweet_cpu_timer_count(unsigned int cpu);
+@@ -458,6 +500,7 @@
+ 			    pass, i, topology->cpus[i].phys_id, sweet_cpu_timer_count(i));
+ 		}
+ 	}
++	venus_cpu_top_observe();
+ 	venus_cpu_stats(topology);
+ 	thread_terminate(current_thread());
+ }
