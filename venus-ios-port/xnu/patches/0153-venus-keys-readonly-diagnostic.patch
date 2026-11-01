@@ -1,0 +1,341 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,7 @@
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/venus_touch.c			standard
++bsd/dev/venus_keys.c			standard
+ bsd/dev/venus_fts_events.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -53,6 +53,7 @@
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+ extern void venus_touch_init(void);
++extern void venus_keys_init(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_cpufreq_init(void);
+ extern void sweet_gpu_init(void);
+@@ -737,6 +738,8 @@
+ 		printf("SWEET VENUS: Apollo-specific drivers disabled (venus=1)\n");
+ 		/* Independent, opt-in ST producer; never calls Apollo touch. */
+ 		venus_touch_init();
++		/* Default-off, SoC-register-only keys diagnosis; no legacy keys. */
++		venus_keys_init();
+ 	} else {
+ 		/* CPU clock first: firmware leaves the cores slow (Apollo). */
+ 		sweet_cpufreq_init();
+--- /dev/null
++++ b/bsd/dev/venus_keys.c
+@@ -0,0 +1,309 @@
++/*
++ * Venus keys: stage1 read-only arbiter identity/ownership diagnostic.
++ *
++ * Default OFF; requires venus=1 venuskeys=1, and sweetbattery=0 sweetkeys=0.
++ * This is NOT a key producer and does not read the PMIC or emit HID events.
++ * One worker sleeps 20s for persistent logging, then makes at most 2050
++ * SoC MMIO reads. Its two mapping requests use VM_PROT_READ. There is
++ * no observer mapping, command, write or retry.
++ *
++ * Evidence: Venus live DT current.dtb SHA256
++ * cbd750e204c82f2f486f493c1d54bd9abb501436ee9ed74bf496a70c0ca3029a:
++ * core 0x0c440000/0x1100, cnfg 0x0c40a000/0x26000, APPS EE0/channel0.
++ * Only PPID0x013 (PMK8350 PON HLOS) and PPID0x18d (PM8350 GPIO6).
++ * No APID, PMIC subtype, input state or actual arbiter version is assumed.
++ *
++ * Register semantics: Xiaomi venus-r-oss spmi-pmic-arb.c, source SHA256
++ * 0f84704c7723005b141547b91aef23fa565044b8f04dde33f058cc2fd2df9ce7:
++ * VERSION 0x0; v5 map 0x900+4*APID, PPID=(raw>>8)&0xfff;
++ * cnfg ownership 0x700+4*APID, write EE=raw&7. Map bit24 is IRQ-owner,
++ * NOT write-owner. Native source permits duplicate PPIDs; this diagnostic
++ * requires exactly one APPS write-owner match per endpoint and two stable
++ * full scans. It never falls back to a foreign owner or arbitrary APID.
++ * Native probe dispatches >=0x50000000 to v5. We conservatively accept
++ * ONLY major5 (0x50000000..0x5fffffff); all other versions stop after the
++ * VERSION read. This avoids assuming future major layouts are compatible.
++ *
++ * Stage2 still needs reviewed EXT_READL transactions and actual PON/GPIO
++ * subtype/mode/state readbacks. Polling, debounce, HID and wake are absent.
++ */
++
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(VENUS_KEYS_HOST_TEST)
++
++#ifdef VENUS_KEYS_HOST_TEST
++#include "venus_keys_test_shim.h"
++#else
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#endif
++
++extern vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
++extern kern_return_t thread_terminate(thread_t);
++void venus_keys_init(void);
++
++#define VK_CORE_PA          0x0c440000u
++#define VK_CORE_SIZE        0x00001100u
++#define VK_CNFG_PA          0x0c40a000u
++#define VK_CNFG_SIZE        0x00026000u
++#define VK_VERSION          0x00000000u
++#define VK_V5_MIN           0x50000000u
++#define VK_V5_END           0x60000000u
++#define VK_MAP_START        0x00000900u
++#define VK_MAP_STRIDE       4u
++#define VK_APID_COUNT       ((VK_CORE_SIZE - VK_MAP_START) / VK_MAP_STRIDE)
++#define VK_OWNER_START      0x00000700u
++#define VK_OWNER_SIZE       (VK_APID_COUNT * 4u)
++#define VK_APPS_EE          0u
++#define VK_PPID_PON         0x013u
++#define VK_PPID_GPIO6       0x18du
++#define VK_MAX_READS        (2u + 4u * VK_APID_COUNT)
++#define VK_DELAY_MS         20000u
++
++_Static_assert(VK_APID_COUNT == 512u, "live DT bounds v5 to 512 entries");
++_Static_assert(VK_MAP_START + VK_APID_COUNT * VK_MAP_STRIDE == VK_CORE_SIZE,
++    "map entries must end at the live DT core boundary");
++_Static_assert(VK_OWNER_START + VK_OWNER_SIZE <= VK_CNFG_SIZE,
++    "ownership subset must stay inside the live DT cnfg resource");
++
++enum vk_result {
++	VK_NONE,
++	VK_COMPLETE,
++	VK_MAP_FAILED,
++	VK_BOUNDS,
++	VK_UNSUPPORTED_VERSION,
++	VK_DRIFT,
++	VK_MISSING,
++	VK_AMBIGUOUS
++};
++
++struct vk_region {
++	vm_offset_t va;
++	uint32_t size;
++};
++
++static struct {
++	bool started;
++	enum vk_result result;
++	unsigned reads;
++	struct vk_region core;
++	struct vk_region owner;
++	uint32_t map_raw[VK_APID_COUNT];
++	uint32_t owner_raw[VK_APID_COUNT];
++	unsigned selected[2];
++} vk;
++static unsigned vk_sleep_chan;
++static const uint16_t vk_ppids[2] = { VK_PPID_PON, VK_PPID_GPIO6 };
++
++static const char *
++vk_result_name(void)
++{
++	switch (vk.result) {
++	case VK_NONE: return "not-completed";
++	case VK_COMPLETE: return "stable-v5-mapping-only";
++	case VK_MAP_FAILED: return "map-failed";
++	case VK_BOUNDS: return "access-boundary";
++	case VK_UNSUPPORTED_VERSION: return "unsupported-version";
++	case VK_DRIFT: return "unstable-version-mapping-or-owner";
++	case VK_MISSING: return "missing-APPS-owner";
++	case VK_AMBIGUOUS: return "ambiguous-APPS-owner";
++	default: return "invalid-result";
++	}
++}
++
++static bool
++vk_word_inside(uint32_t size, uint32_t offset)
++{
++	return size >= 4u && (offset & 3u) == 0u && offset <= size - 4u;
++}
++
++/* The sole production MMIO dereference is const-qualified and load-only. */
++static bool
++vk_read32(const struct vk_region *region, uint32_t offset, uint32_t *value)
++{
++	if (!region->va || !vk_word_inside(region->size, offset) ||
++	    vk.reads >= VK_MAX_READS) {
++		vk.result = VK_BOUNDS;
++		return false;
++	}
++	vk.reads++;
++#ifdef VENUS_KEYS_HOST_TEST
++	*value = venus_keys_test_read32(region->va, offset);
++#else
++	*value = *(const volatile uint32_t *)(region->va + offset);
++	__asm__ volatile("dmb oshld" ::: "memory");
++#endif
++	return true;
++}
++
++static bool
++vk_scan(bool recheck)
++{
++	printf("VENUS KEYS: before map-table reads pass%u PA=0x%08x..0x%08x stride4 count%u\n",
++	    recheck ? 2u : 1u, VK_CORE_PA + VK_MAP_START,
++	    VK_CORE_PA + VK_CORE_SIZE - 4u, VK_APID_COUNT);
++	for (unsigned apid = 0; apid < VK_APID_COUNT; apid++) {
++		uint32_t raw, owner, ppid;
++		if (!vk_read32(&vk.core, VK_MAP_START + VK_MAP_STRIDE * apid, &raw)) {
++			return false;
++		}
++		if (recheck && raw != vk.map_raw[apid]) {
++			printf("VENUS KEYS: map drift APID=%u first=0x%08x second=0x%08x\n",
++			    apid, vk.map_raw[apid], raw);
++			vk.result = VK_DRIFT;
++			return false;
++		}
++		if (!recheck) {
++			vk.map_raw[apid] = raw;
++		}
++		if (!raw) {
++			continue;
++		}
++		ppid = (raw >> 8) & 0xfffu;
++		if (ppid != VK_PPID_PON && ppid != VK_PPID_GPIO6) {
++			continue;
++		}
++		/* Relative to the mapped ownership-only subset, not cnfg base. */
++		printf("VENUS KEYS: before write-owner read pass%u PPID=0x%03x APID=%u PA=0x%08x\n",
++		    recheck ? 2u : 1u, ppid, apid,
++		    VK_CNFG_PA + VK_OWNER_START + 4u * apid);
++		if (!vk_read32(&vk.owner, 4u * apid, &owner)) {
++			return false;
++		}
++		if (recheck && owner != vk.owner_raw[apid]) {
++			printf("VENUS KEYS: write-owner drift PPID=0x%03x APID=%u first=0x%08x second=0x%08x\n",
++			    ppid, apid, vk.owner_raw[apid], owner);
++			vk.result = VK_DRIFT;
++			return false;
++		}
++		if (!recheck) {
++			vk.owner_raw[apid] = owner;
++		}
++	}
++	return true;
++}
++
++static void
++vk_probe(void)
++{
++	uint32_t hw_version, recheck;
++	printf("VENUS KEYS: before core map PA=0x%08x size=0x%x (live DT)\n",
++	    VK_CORE_PA, VK_CORE_SIZE);
++	vk.core.va = ml_io_map_with_prot(VK_CORE_PA, VK_CORE_SIZE, VM_PROT_READ);
++	vk.core.size = VK_CORE_SIZE;
++	if (!vk.core.va) {
++		vk.result = VK_MAP_FAILED;
++		return;
++	}
++	printf("VENUS KEYS: before VERSION read PA=0x%08x\n", VK_CORE_PA + VK_VERSION);
++	if (!vk_read32(&vk.core, VK_VERSION, &hw_version)) {
++		return;
++	}
++	printf("VENUS KEYS: actual arbiter VERSION=0x%08x (PMIC identity still unknown)\n", hw_version);
++	if (hw_version < VK_V5_MIN || hw_version >= VK_V5_END) {
++		vk.result = VK_UNSUPPORTED_VERSION;
++		return;
++	}
++	printf("VENUS KEYS: before VERSION stability read PA=0x%08x\n", VK_CORE_PA + VK_VERSION);
++	if (!vk_read32(&vk.core, VK_VERSION, &recheck)) {
++		return;
++	}
++	if (recheck != hw_version) {
++		vk.result = VK_DRIFT;
++		return;
++	}
++	printf("VENUS KEYS: before ownership-only map PA=0x%08x size=0x%x; DT cnfg=0x%08x/0x%x\n",
++	    VK_CNFG_PA + VK_OWNER_START, VK_OWNER_SIZE, VK_CNFG_PA, VK_CNFG_SIZE);
++	vk.owner.va = ml_io_map_with_prot(VK_CNFG_PA + VK_OWNER_START, VK_OWNER_SIZE, VM_PROT_READ);
++	vk.owner.size = VK_OWNER_SIZE;
++	if (!vk.owner.va) {
++		vk.result = VK_MAP_FAILED;
++		return;
++	}
++	if (!vk_scan(false) || !vk_scan(true)) {
++		return;
++	}
++	for (unsigned endpoint = 0; endpoint < 2u; endpoint++) {
++		unsigned matches = 0u, apps_matches = 0u;
++		for (unsigned apid = 0; apid < VK_APID_COUNT; apid++) {
++			if (!vk.map_raw[apid] ||
++			    ((vk.map_raw[apid] >> 8) & 0xfffu) != vk_ppids[endpoint]) {
++				continue;
++			}
++			matches++;
++			if ((vk.owner_raw[apid] & 7u) == VK_APPS_EE) {
++				apps_matches++;
++				vk.selected[endpoint] = apid;
++			}
++		}
++		if (apps_matches != 1u) {
++			printf("VENUS KEYS: reject PPID=0x%03x mappings=%u APPS-write-owner-matches=%u\n",
++			    vk_ppids[endpoint], matches, apps_matches);
++			vk.result = apps_matches == 0u ? VK_MISSING : VK_AMBIGUOUS;
++			return;
++		}
++	}
++	for (unsigned endpoint = 0; endpoint < 2u; endpoint++) {
++		unsigned apid = vk.selected[endpoint];
++		printf("VENUS KEYS: stable PPID=0x%03x APID=%u mapPA=0x%08x raw=0x%08x ownerPA=0x%08x raw=0x%08x writeEE=%u IRQ-owner-bit=%u\n",
++		    vk_ppids[endpoint], apid, VK_CORE_PA + VK_MAP_START + 4u * apid,
++		    vk.map_raw[apid], VK_CNFG_PA + VK_OWNER_START + 4u * apid,
++		    vk.owner_raw[apid], vk.owner_raw[apid] & 7u,
++		    (vk.map_raw[apid] >> 24) & 1u);
++	}
++	vk.result = VK_COMPLETE;
++}
++
++static void
++vk_worker(void *argument, wait_result_t wait_result)
++{
++	uint64_t deadline;
++	(void)argument;
++	(void)wait_result;
++	clock_interval_to_deadline(VK_DELAY_MS, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&vk_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++	printf("VENUS KEYS: stage1 read-only diagnostic; no observer/PMIC transaction/HID\n");
++	vk_probe();
++	printf("VENUS KEYS: stage1 end reason=%s MMIO-reads=%u; zero MMIO writes/PMIC transactions/HID\n",
++	    vk_result_name(), vk.reads);
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++venus_keys_init(void)
++{
++	int venus = 0, enabled = 0, battery = 0, legacy_keys = 0;
++	thread_t thread;
++	kern_return_t kr;
++	if (vk.started) {
++		return;
++	}
++	vk.started = true;
++	(void)PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	(void)PE_parse_boot_argn("venuskeys", &enabled, sizeof(enabled));
++	if (venus != 1 || enabled != 1) {
++		printf("VENUS KEYS: disabled (requires venus=1 venuskeys=1)\n");
++		return;
++	}
++	(void)PE_parse_boot_argn("sweetbattery", &battery, sizeof(battery));
++	(void)PE_parse_boot_argn("sweetkeys", &legacy_keys, sizeof(legacy_keys));
++	if (battery != 0 || legacy_keys != 0) {
++		printf("VENUS KEYS: reject conflicting sweetbattery=%d sweetkeys=%d; worker not started\n",
++		    battery, legacy_keys);
++		return;
++	}
++	kr = kernel_thread_start(vk_worker, NULL, &thread);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("VENUS KEYS: kernel_thread_start failed %d; no retry\n", kr);
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET || VENUS_KEYS_HOST_TEST */

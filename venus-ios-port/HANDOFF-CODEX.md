@@ -4,7 +4,41 @@
 > 工作目录：`/Users/xhf/Documents/ChatGPT/小米手机刷机IOS/venus-ios-port/`
 > 迁移环境：macOS 主机（无 Linux 机器），手机 = Xiaomi Mi 11 (venus, SM8350/Snapdragon 888)。
 
-## 当前状态（2026-11-01 UTC，0147 桌面可操作；0150 双核黑屏，单核对照中）
+## 当前状态（2026-11-01 UTC，常驻触控通过；0152 性能已读回；0153 待上机）
+
+- 0150 single10 已进入桌面；两次用户实测相隔 **820.677 秒**，后一次仍能点击、
+  返回、滚动。实际日志是 permanent=1/seconds=0，无 worker stop/panic；常驻触控
+  已验收。卡顿仍然存在，声音、Wi-Fi、蓝牙、音量键和电源唤醒未接通。
+- 0152 观测版也能进桌面并完成一分钟设置操作，但仍很卡。30 个显示窗口和
+  30 组 CPU 短窗口均完整结束。CPU 频域 desired=12、状态指示 1497.6 MHz，
+  周期计数与约 1.50 GHz 一致；这不是 CPU 利用率测量。109 次真实全屏复制
+  平均 5.033 ms、最大 6.333 ms，锁等待最大 1.354 us。300 秒共 134 次提交，
+  包含启动和空闲，不能据此公布屏幕 FPS。继续定位上游渲染/提交与双核黑屏。
+- 0152 CI `85ebf1485cfbe10a49f44602a768f5aae6efb99b`、run `41295115764`。
+  双读 tail SHA `147da7fdabe4a1b42f56ea86b55f6f39b3e256546895888a32d47f3eb9b978da`，
+  console SHA `92def057d21e571cded6d8df238ed1b3816c33cee842b0e197dc223ff8d2fd75`。
+  `/tmp/venus-perf151/runtime-analysis.json` 可复算；持久备份
+  `backup/perf152-20261101/` 已读回核验。
+- **0153 仅增加默认关闭的按键仲裁器只读诊断，尚未修复按键。** 双门控后只读
+  VERSION 和稳定 PPID/APID/owner 映射，不访问 observer、不发 PMIC 事务或 HID。
+  76 个 ASan/UBSan 场景、两个真实 XNU TU、只读 AST、独立审查及 153 补丁 replay 通过。
+  CI `ff3ae70fc49d08cdcd2728416d7fe4540f83d873`、run `41299194084` 的 build 成功；
+  validate 仍是已知 0137 本地解析 advisory。内核已核验，正在打包；**尚无 0153 设备动作**。
+  首轮计划 single20keys，另备 single10keys、dual10keysdiag；后者恢复四进程栈采样，
+  用于后续双核对照。不能把双核与 20 Hz 同时变化的一轮单独归因。
+- 手机当前在 root ADB Recovery，0152 已恢复和读回一次，不重复其任何 intent。
+  最新 0153 原生资料位于 `/tmp/venus-keys153/native-current/`；362 个所选硬件节点
+  与前轮一致。部署前使用该轮 helper 完成哈希、未挂载根卷与 HFSX 预检。
+  原成功根卷和历史镜像仍保留，**不重跑 root apply 或替换 userdata**。
+- GPU 加速尚未接通；现有硬件后端是 Apollo/A650。芯片参数、GX domain、ZAP 和
+  测试 framebuffer 等多处不匹配，保留旧 gate。GMU 节点名虽为 gmu@3d69000，
+  实际 reg 是 **0x3d6a000/0x34000**，旧文档把节点名当地址有误。
+  声音、无线和按键审计在 `/tmp/venus-perf151/`，GPU/SMP 审计在
+  `/tmp/venus-gpu-review/` 与 `/tmp/venus-smp-review/`。
+- 精确继续状态和分工见 `/tmp/venus-perf151/CURRENT-STATE.md`。原生固件、日志、
+  设备身份和二进制仅保存在忽略的备份/临时目录。
+
+## 前一阶段（0147 桌面可操作；0150 双核黑屏，单核对照）
 
 - **0147 已验证主屏幕和设置交互。** 用户确认“能进入主屏幕,能点击,能滚动,但是就是非常卡”。
   持久日志双读一致，三条 L2C 请求均取得新 ACK；随后 AVDD/reset、ST 36/39

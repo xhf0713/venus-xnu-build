@@ -1520,3 +1520,55 @@ the desktop but remains very laggy. This shows that the log reductions alone
 are insufficient; it does not isolate CPU rendering, clock state or another
 component as the dominant cost. Touch beyond 600 seconds is being checked.
 No root-volume repair was rerun.
+
+### Continuous input accepted; bounded 0152 performance observations
+
+The single10 user confirmed UI response at 09:24:01.479 UTC and again at
+09:37:42.156 UTC, separated by 820.677 seconds. The second test included
+click, return and scroll. Matching double-read logs report permanent1 /
+seconds0 without a worker stop, establishing touch beyond the old 600-second
+limit. The UI remains very laggy. The user also reports no obvious ghost
+touch and missing sound, Wi-Fi, Bluetooth, volume and wake keys.
+
+0151 adds default-off framebuffer statistics with unchanged display policy;
+0152 adds default-off, domain0-only EPSS reads. Independent host checks pass
+221 framebuffer assertions and 22 CPU groups with ASan/UBSan, plus real
+XNU arm64 translation-unit compiles. The kernel from CI 41295115764,
+commit 85ebf1485cfbe10a49f44602a768f5aae6efb99b, passes build and actual
+patch application. The separate validate job retains the 0137 advisory.
+
+single10stats booted at 10:12:49.912836 UTC. The user reached the desktop and
+completed about one minute of Settings interaction, still reporting lag.
+Recovery readback is double-identical, SHA-256
+147da7fdabe4a1b42f56ea86b55f6f39b3e256546895888a32d47f3eb9b978da;
+console SHA-256 92def057d21e571cded6d8df238ed1b3816c33cee842b0e197dc223ff8d2fd75.
+All 30 framebuffer windows and 30 CPU sample pairs completed without
+acquisition errors, new panic or touch-worker stop. Raw records and verified
+backups are preserved in backup/perf152-20261101.
+
+The 300-second interval has 134 submissions, 24 pending replacements and
+109 real full-frame copied layers (2,009,088,000 bytes). Copy wall time is
+548.635 ms total, mean 5.033 ms and maximum 6.333 ms per layer. Maximum
+lock wait is 1.354 us; pending age reaches 102.120 ms with nominal 10 Hz
+copy scheduling. The interval includes boot, display-off and idle windows;
+it is not a screen-FPS benchmark or a CPU-utilization measurement. The
+large initial callback gaps include the existing fade path.
+
+CPU desired index remains 12, its LUT row is 0x4004004e, and PSTATE raw is
+0x2dc00c4e. The source-defined low-byte state indicator is 1497.6 MHz. Raw
+modulo-cycle deltas over all short windows are consistent with about
+1497.52–1497.54 MHz. Counter idle/reset/wrap semantics do not establish a
+full per-core frequency trace, but this run does not support an extremely
+low clock or inactive-CPU explanation. Copy cost is small; sparse upstream
+submission, CPU rendering, SMP behavior and the missing A660 backend remain
+the next targets. GPU acceleration has not been enabled.
+
+0153 adds only a default-off read-only key-arbiter diagnostic. It refuses
+legacy battery/keys conflicts, reads the actual version, and only for
+supported major5 performs two bounded stable mapping/owner scans. It makes
+no observer/PMIC transaction or HID event. 76 host scenarios, two arm64 TUs,
+read-only AST checks, independent review and all 153 patch replay pass.
+CI ff3ae70fc49d08cdcd2728416d7fe4540f83d873 / 41299194084 builds successfully.
+Its three prepared profiles are not yet deployed. The first planned control
+is single20keys, with single10keys fallback and dual10keysdiag for later
+SMP comparison. Physical keys and full wake are still unimplemented.

@@ -1,0 +1,486 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -84,6 +84,128 @@
+ #define SWEET_FB_LOGICAL_H              2436
+ #define SWEET_FB_FORMAT_BGRA            0x42475241
+ 
++
++/* SWEET_FB_STATS_HELPERS_BEGIN: pure accounting, also exercised by the host checks. */
++#define SWEET_FB_STATS_WINDOWS 30
++#define SWEET_FB_STATS_LOG_SIZE 640
++
++struct SweetFBStatsTime {
++	uint64_t sum, max;
++};
++
++struct SweetFBStatsWindow {
++	uint64_t callbacks, off, fade;
++	uint64_t idle, deferred, eligible, allocFail;
++	uint64_t presents, presentFalse, copiedPresents, layers, bytes;
++	uint64_t noSource, defaultSurface, invalid;
++	SweetFBStatsTime copy, pendingAge, lockWait, notify;
++	uint64_t gapMax, lateLowMax, lateHighMax, presentMax, cut;
++};
++
++/* Every field in this structure is accessed under the original fLock. */
++struct SweetFBStatsShared {
++	bool begun, closed;
++	uint64_t epoch, deadline;
++	uint64_t sequence, pendingSequence, pendingTime;
++	uint64_t swaps, overwritten;
++};
++
++/* Configuration is fixed before publication; all other fields are timer-owned. */
++struct SweetFBStatsState {
++	bool enabled, started, done, announced, armed;
++	uint32_t windows, timebaseNumer, timebaseDenom;
++	uint64_t period, budget, timerPeriod, epoch, deadline, windowStart, nextReport;
++	uint64_t lastEntry, armBefore, armAfter, lastLog;
++	SweetFBStatsWindow w;
++};
++
++static uint64_t
++sweet_fb_stats_add(uint64_t a, uint64_t b)
++{
++	return b > ~0ULL - a ? ~0ULL : a + b;
++}
++
++static void
++sweet_fb_stats_inc(uint64_t &v, uint64_t amount = 1)
++{
++	v = sweet_fb_stats_add(v, amount);
++}
++
++static void
++sweet_fb_stats_max(uint64_t &v, uint64_t sample)
++{
++	if (sample > v) {
++		v = sample;
++	}
++}
++
++static bool
++sweet_fb_stats_interval(uint64_t first, uint64_t last, uint64_t epoch, uint64_t deadline)
++{
++	return first >= epoch && last >= first && last <= deadline;
++}
++
++static void
++sweet_fb_stats_time(SweetFBStatsTime &time, uint64_t first, uint64_t last)
++{
++	uint64_t elapsed = last - first; /* caller verified the interval */
++	sweet_fb_stats_inc(time.sum, elapsed);
++	sweet_fb_stats_max(time.max, elapsed);
++}
++
++static bool
++sweet_fb_stats_lateness(uint64_t entry, uint64_t before, uint64_t after,
++    uint64_t period, uint64_t &low, uint64_t &high)
++{
++	if (after < before || entry < after) {
++		return false;
++	}
++	uint64_t earliest = sweet_fb_stats_add(before, period);
++	uint64_t latest = sweet_fb_stats_add(after, period);
++	low = entry > latest ? entry - latest : 0;
++	high = entry > earliest ? entry - earliest : 0;
++	return true;
++}
++
++static bool
++sweet_fb_stats_swap(SweetFBStatsShared &s, uint64_t now, uint64_t budget, bool dirty)
++{
++	if (s.closed) {
++		return false;
++	}
++	if (!s.begun) {
++		s.begun = true;
++		s.epoch = now;
++		s.deadline = sweet_fb_stats_add(now, budget);
++	}
++	if (now < s.epoch || now >= s.deadline) {
++		s.closed = true;
++		return false;
++	}
++	sweet_fb_stats_inc(s.swaps);
++	if (dirty && s.pendingSequence != 0) {
++		sweet_fb_stats_inc(s.overwritten);
++	}
++	sweet_fb_stats_inc(s.sequence);
++	s.pendingSequence = s.sequence;
++	s.pendingTime = now;
++	return true;
++}
++
++static bool
++sweet_fb_stats_due(const SweetFBStatsState &s, uint64_t now)
++{
++	return s.started && !s.done && (now >= s.nextReport || now >= s.deadline);
++}
++
++/* All numbers except w/d are hexadecimal. Time values are raw mach ticks. */
++#define SWEET_FB_STATS_FORMAT \
++    "SWEET FBST w%u t%llx-%llx d%u c%llx/%llx/%llx s%llx/%llx " \
++    "e%llx/%llx/%llx/%llx p%llx/%llx/%llx/%llx/%llx x%llx/%llx/%llx " \
++    "y%llx/%llx g%llx l%llx/%llx k%llx/%llx n%llx/%llx a%llx/%llx " \
++    "q%llx z%llx r%llx\n"
++/* SWEET_FB_STATS_HELPERS_END */
++
+ class IOMobileFramebuffer : public IOService {
+ 	OSDeclareDefaultStructors(IOMobileFramebuffer);
+ };
+@@ -118,12 +240,16 @@
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
++	SweetFBStatsShared fStatsShared;
++	SweetFBStatsState  fStats;
++
++	void statsFinish();
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+-	bool present(const uint8_t *rec);
++	bool present(const uint8_t *rec, bool measure);
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+@@ -274,6 +400,22 @@
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
++	/* Opt-in only; the 300-second budget begins at the first submitted swap. */
++	uint32_t stats = 0;
++	bzero(&fStats, sizeof(fStats));
++	bzero(&fStatsShared, sizeof(fStatsShared));
++	PE_parse_boot_argn("sweetfb_stats", &stats, sizeof(stats));
++	if (stats == 1) {
++		mach_timebase_info_data_t timebase;
++		clock_timebase_info(&timebase);
++		clock_interval_to_absolutetime_interval(10, NSEC_PER_SEC, &fStats.period);
++		clock_interval_to_absolutetime_interval(300, NSEC_PER_SEC, &fStats.budget);
++		clock_interval_to_absolutetime_interval(SWEET_FB_VSYNC_US, NSEC_PER_USEC, &fStats.timerPeriod);
++		fStats.timebaseNumer = timebase.numer;
++		fStats.timebaseDenom = timebase.denom;
++		fStats.enabled = fStats.period != 0 && fStats.budget != 0 && fStats.timerPeriod != 0 &&
++		    timebase.numer != 0 && timebase.denom != 0;
++	}
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+@@ -293,6 +435,72 @@
+ 	return true;
+ }
+ 
++/* At most one bounded summary per ten seconds; never called with fLock held. */
++void
++AppleCLCD::statsFinish()
++{
++	if (!fStats.started || fStats.done) {
++		return;
++	}
++	if (!fStats.announced) {
++		fStats.announced = true;
++		uint64_t before = mach_absolute_time();
++		IOLog("SWEET FBST begin epoch=%llx end=%llx tick_ns=%u/%u period=%llx maxwin=30 start=first_swap "
++		    "hex:t=window c=callback/off/fade s=swap/overwrite e=idle/defer/eligible/allocfail "
++		    "p=present/false/copied/layers/bytes x=nosource/default/invalid y=copy_sum/max g=gap_max "
++		    "l=late_low/high_max k=lock_sum/max n=notify_sum/max a=age_sum/max q=cut z=present_max r=prev_summary_ticks\n",
++		    fStats.epoch, fStats.deadline, fStats.timebaseNumer, fStats.timebaseDenom, fStats.period);
++		fStats.lastLog = mach_absolute_time() - before;
++	}
++	uint64_t now = mach_absolute_time();
++	if (!sweet_fb_stats_due(fStats, now)) {
++		return;
++	}
++	uint64_t reportBegin = mach_absolute_time();
++	uint64_t swaps, overwritten;
++	IOLockLock(fLock);
++	now = mach_absolute_time();
++	bool done = now >= fStats.deadline || fStats.windows + 1 >= SWEET_FB_STATS_WINDOWS;
++	if (done) {
++		fStatsShared.closed = true;
++	}
++	swaps = fStatsShared.swaps;
++	overwritten = fStatsShared.overwritten;
++	fStatsShared.swaps = fStatsShared.overwritten = 0;
++	IOLockUnlock(fLock);
++
++	uint64_t end = now > fStats.deadline ? fStats.deadline : now;
++	SweetFBStatsWindow w = fStats.w;
++	bzero(&fStats.w, sizeof(fStats.w));
++	uint64_t begin = fStats.windowStart;
++	fStats.windowStart = end;
++	/* Late dispatch skips elapsed windows; it never catches up with a print burst. */
++	fStats.nextReport = sweet_fb_stats_add(now, fStats.period);
++	fStats.windows++;
++	fStats.done = done;
++	char line[SWEET_FB_STATS_LOG_SIZE];
++	int length = snprintf(line, sizeof(line), SWEET_FB_STATS_FORMAT,
++	    fStats.windows, begin, end, done ? 1u : 0u,
++	    w.callbacks, w.off, w.fade, swaps, overwritten,
++	    w.idle, w.deferred, w.eligible, w.allocFail,
++	    w.presents, w.presentFalse, w.copiedPresents, w.layers, w.bytes,
++	    w.noSource, w.defaultSurface, w.invalid,
++	    w.copy.sum, w.copy.max, w.gapMax, w.lateLowMax, w.lateHighMax,
++	    w.lockWait.sum, w.lockWait.max, w.notify.sum, w.notify.max,
++	    w.pendingAge.sum, w.pendingAge.max, w.cut, w.presentMax, fStats.lastLog);
++	if (length > 0 && (unsigned)length < sizeof(line)) {
++		IOLog("%s", line);
++	} else {
++		/* The maximum-width format is host-checked; keep a bounded failure marker. */
++		IOLog("SWEET FBST format_error w%u d%u\n", fStats.windows, done ? 1u : 0u);
++	}
++	fStats.lastLog = mach_absolute_time() - reportBegin;
++	if (done) {
++		IOLog("SWEET FBST done windows=%u end=%llx final_summary_ticks=%llx\n",
++		    fStats.windows, end, fStats.lastLog);
++	}
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+@@ -304,18 +512,74 @@
+ 		(uint32_t)now, (uint32_t)(now >> 32),
+ 		0, 0,
+ 	};
++	bool measure = fb->fStats.started && !fb->fStats.done &&
++	    now >= fb->fStats.epoch && now < fb->fStats.deadline;
++	uint64_t lockRequest = measure ? mach_absolute_time() : 0;
+ 
+ 	IOLockLock(fb->fLock);
++	/* The first swap publishes its epoch and deadline under this same lock. */
++	if (fb->fStats.enabled && !fb->fStats.started && fb->fStatsShared.begun) {
++		fb->fStats.started = true;
++		fb->fStats.epoch = fb->fStatsShared.epoch;
++		fb->fStats.deadline = fb->fStatsShared.deadline;
++		fb->fStats.windowStart = fb->fStats.epoch;
++		fb->fStats.nextReport = sweet_fb_stats_add(fb->fStats.epoch, fb->fStats.period);
++		measure = now >= fb->fStats.epoch && now < fb->fStats.deadline;
++	}
++	uint64_t acquired = measure ? mach_absolute_time() : 0;
++	if (measure && acquired >= fb->fStats.deadline) {
++		measure = false;
++	}
++	if (measure) {
++		sweet_fb_stats_inc(fb->fStats.w.callbacks);
++		if (lockRequest != 0) {
++			if (sweet_fb_stats_interval(lockRequest, acquired, fb->fStats.epoch, fb->fStats.deadline)) {
++				sweet_fb_stats_time(fb->fStats.w.lockWait, lockRequest, acquired);
++			} else {
++				sweet_fb_stats_inc(fb->fStats.w.cut);
++			}
++		}
++		if (fb->fStats.lastEntry != 0 && now >= fb->fStats.lastEntry) {
++			sweet_fb_stats_max(fb->fStats.w.gapMax, now - fb->fStats.lastEntry);
++		}
++		fb->fStats.lastEntry = now;
++		if (fb->fStats.armed) {
++			uint64_t low, high;
++			if (sweet_fb_stats_lateness(now, fb->fStats.armBefore, fb->fStats.armAfter,
++			    fb->fStats.timerPeriod, low, high)) {
++				sweet_fb_stats_max(fb->fStats.w.lateLowMax, low);
++				sweet_fb_stats_max(fb->fStats.w.lateHighMax, high);
++			} else {
++				sweet_fb_stats_inc(fb->fStats.w.cut);
++			}
++		}
++	}
++	uint64_t notifyBegin = measure ? mach_absolute_time() : 0;
+ 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+ 		IOMobileFramebufferUserClient *client =
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+ 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
++	}
++	if (measure) {
++		uint64_t notified = mach_absolute_time();
++		if (sweet_fb_stats_interval(notifyBegin, notified, fb->fStats.epoch, fb->fStats.deadline)) {
++			sweet_fb_stats_time(fb->fStats.w.notify, notifyBegin, notified);
++		} else {
++			sweet_fb_stats_inc(fb->fStats.w.cut);
++			measure = false;
++		}
+ 	}
+ 	if (fb->fPowerOff) {
+ 		/* Fade out: halve every channel each vsync, then black, then idle. */
+ 		uint32_t step = fb->fFadeStep;
+ 		if (step <= 6) {
+ 			fb->fFadeStep = step + 1;
++		}
++		if (measure) {
++			sweet_fb_stats_inc(fb->fStats.w.off);
++			if (step <= 6) {
++				sweet_fb_stats_inc(fb->fStats.w.fade);
++			}
+ 		}
+ 		IOLockUnlock(fb->fLock);
+ 		if (step <= 6) {
+@@ -326,21 +590,70 @@
+ 				}
+ 			}
+ 		}
++		fb->statsFinish();
++		bool arm = fb->fStats.started && !fb->fStats.done;
++		if (arm) {
++			fb->fStats.armBefore = mach_absolute_time();
++		}
+ 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		if (arm) {
++			fb->fStats.armAfter = mach_absolute_time();
++			fb->fStats.armed = true;
++		}
+ 		return;
+ 	}
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+ 	uint8_t *rec = NULL;
++	uint64_t pendingTime = 0, pendingSequence = 0;
++	if (measure) {
++		if (!fb->fDirty) {
++			sweet_fb_stats_inc(fb->fStats.w.idle);
++		} else if (!flush) {
++			sweet_fb_stats_inc(fb->fStats.w.deferred);
++		} else {
++			sweet_fb_stats_inc(fb->fStats.w.eligible);
++		}
++	}
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+ 		if (rec != NULL) {
+ 			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+ 			fb->fDirty = false;
++			if (measure) {
++				/* Keep the metadata for THIS rec even if swap() replaces fPending later. */
++				pendingTime = fb->fStatsShared.pendingTime;
++				pendingSequence = fb->fStatsShared.pendingSequence;
++			}
++		} else if (measure) {
++			sweet_fb_stats_inc(fb->fStats.w.allocFail);
+ 		}
+ 	}
+ 	IOLockUnlock(fb->fLock);
+ 	if (rec != NULL) {
+-		if (!fb->present(rec)) {
++		uint64_t presentBegin = measure ? mach_absolute_time() : 0;
++		measure = measure && presentBegin < fb->fStats.deadline;
++		if (measure) {
++			sweet_fb_stats_inc(fb->fStats.w.presents);
++			if (pendingSequence != 0 && sweet_fb_stats_interval(pendingTime, presentBegin,
++			    fb->fStats.epoch, fb->fStats.deadline)) {
++				sweet_fb_stats_time(fb->fStats.w.pendingAge, pendingTime, presentBegin);
++			} else {
++				sweet_fb_stats_inc(fb->fStats.w.cut);
++			}
++		}
++		bool shown = fb->present(rec, measure);
++		if (measure) {
++			uint64_t presentEnd = mach_absolute_time();
++			if (sweet_fb_stats_interval(presentBegin, presentEnd, fb->fStats.epoch, fb->fStats.deadline)) {
++				sweet_fb_stats_max(fb->fStats.w.presentMax, presentEnd - presentBegin);
++				if (!shown) {
++					sweet_fb_stats_inc(fb->fStats.w.presentFalse);
++				}
++			} else {
++				sweet_fb_stats_inc(fb->fStats.w.cut);
++			}
++		}
++		if (!shown) {
+ 			/* the GPU is still drawing a surface of this frame: show it at the next tick (unless a newer one comes) */
+ 			IOLockLock(fb->fLock);
+ 			fb->fDirty = true;
+@@ -348,7 +661,16 @@
+ 		}
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
++	fb->statsFinish();
++	bool arm = fb->fStats.started && !fb->fStats.done;
++	if (arm) {
++		fb->fStats.armBefore = mach_absolute_time();
++	}
+ 	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++	if (arm) {
++		fb->fStats.armAfter = mach_absolute_time();
++		fb->fStats.armed = true;
++	}
+ }
+ 
+ void
+@@ -392,6 +714,9 @@
+ AppleCLCD::swap(const uint8_t *rec)
+ {
+ 	IOLockLock(fLock);
++	if (fStats.enabled && !fStatsShared.closed) {
++		sweet_fb_stats_swap(fStatsShared, mach_absolute_time(), fStats.budget, fDirty);
++	}
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
+ 	IOLockUnlock(fLock);
+@@ -402,9 +727,10 @@
+ 
+ /* false: not shown, a surface of the frame is still being drawn by the GPU (SweetGPU.cpp) */
+ bool
+-AppleCLCD::present(const uint8_t *rec)
++AppleCLCD::present(const uint8_t *rec, bool measure)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
++	bool copied = false;
+ 
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+@@ -442,7 +768,14 @@
+ 		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
+ 		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
+ 
++		if (measure && mach_absolute_time() >= fStats.deadline) {
++			sweet_fb_stats_inc(fStats.w.cut);
++			measure = false;
++		}
+ 		if (!(mask & (1u << layer)) || id == 0) {
++			if (measure && (mask & (1u << layer)) && id == 0) {
++				sweet_fb_stats_inc(fStats.w.noSource);
++			}
+ 			continue;
+ 		}
+ 		SweetSurface *s = sweet_surface_copy(id);
+@@ -454,6 +787,9 @@
+ 			    get32(a, 12), dx, dy, w, h);
+ 		}
+ 		if (s == NULL || s == fSurface) {
++			if (measure) {
++				sweet_fb_stats_inc(s == NULL ? fStats.w.noSource : fStats.w.defaultSurface);
++			}
+ 			OSSafeReleaseNULL(s);
+ 			continue;
+ 		}
+@@ -513,11 +849,29 @@
+ 			src = 0;
+ 		}
+ 		if (src != 0 && bpe == 4) {
++			uint64_t copyBegin = measure ? mach_absolute_time() : 0;
+ 			for (int32_t y = 0; y < h; y++) {
+ 				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + start + (uint64_t)(sy + y) * row + (uint64_t)sx * 4),
+ 				    (size_t)w * 4);
+ 			}
++			if (measure) {
++				uint64_t copyEnd = mach_absolute_time();
++				if (sweet_fb_stats_interval(copyBegin, copyEnd, fStats.epoch, fStats.deadline)) {
++					sweet_fb_stats_time(fStats.w.copy, copyBegin, copyEnd);
++					sweet_fb_stats_inc(fStats.w.layers);
++					sweet_fb_stats_inc(fStats.w.bytes, (uint64_t)w * (uint64_t)h * 4);
++					if (!copied) {
++						copied = true;
++						sweet_fb_stats_inc(fStats.w.copiedPresents);
++					}
++				} else {
++					sweet_fb_stats_inc(fStats.w.cut);
++					measure = false;
++				}
++			}
++		} else if (measure) {
++			sweet_fb_stats_inc(fStats.w.invalid);
+ 		}
+ 		s->release();
+ 	}
