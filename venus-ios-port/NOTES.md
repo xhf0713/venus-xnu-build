@@ -1705,3 +1705,37 @@ independent fuzz=0 reconstruction from vanilla through the actual final
 or UI performance acceptance yet. Any later mask profile must remove all
 cpus= tokens, and the 155 physical0/0x100-only observer cannot validate a
 0/0x400 or 0/0x700 pair without a separate reviewed extension.
+
+### 0155 two-A55 interactive sample and 0158 big-core trial preparation
+
+0155 dual10xcall booted once at 13:59:21 UTC. The user confirms home screen,
+click/scroll and slight subjective improvement. Fresh double-read console SHA
+92ee0f5deefc607ebddda93a7fb0bd824c97d6c94ea553b85b5d29afb8ba1bd0
+records selected2, 2/2 CPU initialization, PSCI target0x100 and timer progress
+on both CPUs. All four rounds/twelve callback identities, payloads and ACKs
+pass. The owner independently recomputed the four raw points and both clock
+brackets; CNTFRQ is 19.2MHz and all intervals contain zero. This establishes a
+sampled two-A55 interactive run, not eight-core, complete SMP/cache/TLBI or GPU
+acceptance. No percentage UI improvement or CPU-only cause is inferred.
+Runtime UUID was not directly printed; the flashed artifact UUID and new
+runtime code path are separately bound. Fifteen runtime files are rehashed in
+backup/smp155-20261101/runtime-dual10xcall.
+
+0157 adds default-off read-only cmd-db observation for the actual Venus RAM
+range and exact GPU ARC/BCM resources. No GPU/RSC/clock/SMMU commands occur.
+0158 keeps the prior bounded callback protocol but fixes each permanent slot's
+expected physical identity for exactly0/0x100,0/0x400 or0/0x700. Its normal
+sender and log schema remain unchanged;608 sanitized checks and two real TUs
+pass. Main-owner full158 target replay also includes the actual157 BSD patch.
+CI f93ae496084d9e9a9e854255524f3753390a34ce/run41316350552 built successfully.
+Kernel CRC/SHA, all required executable definitions and actual acyclic sender
+control flow pass. Three images were independently unpacked and backed up.
+The A78 profile preflight passed and reboot-bootloader was sent; flash/boot
+and actual A78/GPUOBS readback are still pending at this note's timestamp.
+
+GPU speed-bin0 is confirmed by two1-byte reads of the dedicated QFPROM cell;
+the kernel already extracts its3-bit field, so no second host shift occurs.
+The same current DT reports DDR type8. GMU/HFI revision APIv2 closes the three
+independently reproduced lifecycle issues; it still has no live hardware
+adapter or renderer. Its159 source-only build candidate is separate from
+the158 device kernel and has not been enabled.

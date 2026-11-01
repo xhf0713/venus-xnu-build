@@ -1,0 +1,139 @@
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -974,12 +974,15 @@
+ #define VSMP_XOR1 0xa55a0123456789abull
+ #define VSMP_XOR2 0x6d70696472563331ull
+ #define VSMP_PENDING_KR (-1)
++#define VSMP_SESSION_BINDING 3u
+ 
+ struct vsmp_message {
+     uint64_t payload;
+     uint32_t sequence, destination;
+ };
+ struct vsmp_slot {
++    /* Set before session publication, retained forever even after timeout. */
++    uint64_t expected_mpidr[2];
+     struct vsmp_message message[VENUS_SMP_HOPS];
+     struct venus_smp_stamp stamps[VENUS_SMP_HOPS + 1u];
+     uint64_t seen_payload[VENUS_SMP_HOPS];
+@@ -994,7 +997,7 @@
+ static uint32_t vsmp_session, vsmp_next_round;
+ 
+ static bool
+-vsmp_gate(void)
++vsmp_gate(uint64_t expected_mpidr[2])
+ {
+     unsigned int venus = 0, enabled = 0;
+     PE_parse_boot_argn("venus", &venus, sizeof(venus));
+@@ -1002,17 +1005,20 @@
+     const ml_topology_info_t *topology = ml_get_topology_info();
+     if (venus != 1u || enabled != 1u || topology == NULL ||
+         topology->num_cpus != 2u || topology->max_cpu_id != 1u ||
+-        ml_get_max_cpu_number() != 1u) {
++        ml_get_max_cpu_number() != 1u ||
++        !venus_smp_physical_pair_supported(topology->cpus[0].phys_id, topology->cpus[1].phys_id)) {
+         return false;
+     }
+     for (unsigned int cpu = 0; cpu < 2u; cpu++) {
+         cpu_data_t *data = CpuDataEntries[cpu].cpu_data_vaddr;
+-        if (topology->cpus[cpu].cpu_id != cpu || topology->cpus[cpu].phys_id != cpu * 0x100u ||
++        if (topology->cpus[cpu].cpu_id != cpu ||
+             data == NULL || data->cpu_number != (int)cpu ||
+-            ((uint64_t)data->cpu_phys_id & VSMP_AFFINITY_MASK) != cpu * 0x100u) {
++            ((uint64_t)data->cpu_phys_id & VSMP_AFFINITY_MASK) != topology->cpus[cpu].phys_id) {
+             return false;
+         }
+     }
++    expected_mpidr[0] = topology->cpus[0].phys_id;
++    expected_mpidr[1] = topology->cpus[1].phys_id;
+     return true;
+ }
+ 
+@@ -1138,8 +1144,8 @@
+     /* Publish the received record independently of successful routing/ACK.
+      * A wrong-CPU diagnosis must still report the CPU which really ran. */
+     os_atomic_store(&slot->record_sequence[hop], message->sequence, release);
+-    if (stamp->cpu != message->destination ||
+-        (stamp->mpidr & VSMP_AFFINITY_MASK) != message->destination * 0x100ull) {
++    if (stamp->cpu > 1u || stamp->cpu != message->destination ||
++        (stamp->mpidr & VSMP_AFFINITY_MASK) != slot->expected_mpidr[stamp->cpu]) {
+         os_atomic_or(&slot->errors, VSMP_ERR_CPU, release);
+         return;
+     }
+@@ -1175,10 +1181,22 @@
+ int
+ venus_smp_probe_session_begin(void)
+ {
+-    if (!vsmp_gate()) {
++    uint64_t expected_mpidr[2];
++    if (!vsmp_gate(expected_mpidr)) {
+         return KERN_NOT_SUPPORTED;
+     }
+-    return os_atomic_cmpxchg(&vsmp_session, 0u, 1u, acq_rel) ? KERN_SUCCESS : KERN_ALREADY_WAITING;
++    if (!os_atomic_cmpxchg(&vsmp_session, 0u, VSMP_SESSION_BINDING, acq_rel)) {
++        return KERN_ALREADY_WAITING;
++    }
++    /* Publish one immutable identity pair in every permanent round slot.
++     * A concurrent begin cannot rewrite it; rounds reject the binding state. */
++    for (unsigned int round = 0; round < VENUS_SMP_ROUNDS; round++) {
++        vsmp_slots[round].expected_mpidr[0] = expected_mpidr[0];
++        vsmp_slots[round].expected_mpidr[1] = expected_mpidr[1];
++    }
++    /* A concurrent abort may have closed the session while binding. */
++    return os_atomic_cmpxchg(&vsmp_session, VSMP_SESSION_BINDING, 1u, release) ?
++        KERN_SUCCESS : KERN_ABORTED;
+ }
+ 
+ int
+@@ -1195,7 +1213,8 @@
+     boolean_t was_enabled = ml_set_interrupts_enabled(FALSE);
+     vsmp_stamp(&slot->stamps[0]);
+     slot->origin = slot->stamps[0].cpu;
+-    if (slot->origin > 1u || (slot->stamps[0].mpidr & VSMP_AFFINITY_MASK) != slot->origin * 0x100ull) {
++    if (slot->origin > 1u ||
++        (slot->stamps[0].mpidr & VSMP_AFFINITY_MASK) != slot->expected_mpidr[slot->origin]) {
+         ml_set_interrupts_enabled(was_enabled);
+         os_atomic_store(&vsmp_session, 2u, release);
+         return KERN_INVALID_ARGUMENT;
+@@ -1294,8 +1313,8 @@
+         if (out->seen_sequence[hop] != out->sequence || out->seen_payload[hop] != expected_payload[hop]) {
+             integrity_errors |= VSMP_ERR_PAYLOAD;
+         }
+-        if (out->stamps[hop + 1u].cpu != expected_cpu ||
+-            (out->stamps[hop + 1u].mpidr & VSMP_AFFINITY_MASK) != expected_cpu * 0x100ull) {
++        if (expected_cpu > 1u || out->stamps[hop + 1u].cpu != expected_cpu ||
++            (out->stamps[hop + 1u].mpidr & VSMP_AFFINITY_MASK) != slot->expected_mpidr[expected_cpu]) {
+             integrity_errors |= VSMP_ERR_CPU;
+         }
+     }
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -360,8 +360,8 @@
+         return;
+     }
+     if (topology == nullptr || topology->num_cpus != 2u || topology->max_cpu_id != 1u ||
+-        topology->cpus[0].cpu_id != 0u || topology->cpus[0].phys_id != 0u ||
+-        topology->cpus[1].cpu_id != 1u || topology->cpus[1].phys_id != 0x100u) {
++        topology->cpus[0].cpu_id != 0u || topology->cpus[1].cpu_id != 1u ||
++        !venus_smp_physical_pair_supported(topology->cpus[0].phys_id, topology->cpus[1].phys_id)) {
+         IOLog("VENUS XCALL: stopped unsupported-topology; no dispatch\n");
+         return;
+     }
+--- a/osfmk/arm/venus_smp_probe.h
++++ b/osfmk/arm/venus_smp_probe.h
+@@ -5,6 +5,15 @@
+ 
+ #define VENUS_SMP_ROUNDS 4u
+ #define VENUS_SMP_HOPS 3u
++
++/* Exact physical pairs from the Venus CPU tree; logical IDs remain 0/1.
++ * This is diagnostic admission only, not a topology or hardware enable. */
++static inline int
++venus_smp_physical_pair_supported(uint64_t boot_mpidr, uint64_t peer_mpidr)
++{
++    return boot_mpidr == 0u &&
++        (peer_mpidr == 0x100u || peer_mpidr == 0x400u || peer_mpidr == 0x700u);
++}
+ 
+ enum venus_smp_error {
+     VSMP_ERR_ORDER = 1u << 0,

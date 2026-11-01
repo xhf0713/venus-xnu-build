@@ -4,7 +4,26 @@
 > 工作目录：`/Users/xhf/Documents/ChatGPT/小米手机刷机IOS/venus-ios-port/`
 > 迁移环境：macOS 主机（无 Linux 机器），手机 = Xiaomi Mi 11 (venus, SM8350/Snapdragon 888)。
 
-## 当前状态（2026-11-01 UTC，卡顿未解决；优先 CPU 多核和 A660 驱动）
+## 当前状态（2026-11-01 UTC，双 A55 已能交互；继续 A78/X1 和 A660）
+
+- **0155 dual10xcall 已真机通过采样验收**：实际 selected=2、2/2 初始化，
+  CPU1 的 PSCI 目标为 `0x100`；两核 timer 持续推进。四轮 12 次实际跨核回调、
+  payload/ACK 和双向时钟区间均通过，原始日志双读一致，主控独立重算通过。
+  用户确认主页点击、滚动可用，并感觉稍微流畅一点。尚无量化 UI 提升比例，
+  也不能据此称八核或 GPU 已可用。15 个运行文件已逐项校验备份。
+- **0157–0158 CI build 成功**：commit `f93ae496`、run `41316350552`。
+  0157 默认关闭，只读真实 cmd-db 资源 RAM；0158 把永久回调 slot 绑定到
+  已知物理核对 `0/0x100`、`0/0x400`、`0/0x700`。原普通 xcall、GIC/PSCI 和
+  时钟策略未改。三份镜像均已独立解包、校验、备份；A78 首轮已完成 Recovery
+  预检并发送 reboot bootloader，尚未刷入/启动。不要重放任何已消耗 intent。
+- 158 三组均保留常驻触控、原四文件/ADT/DTB/RAM，关闭 TOP/CPUSTAT/FBST 和
+  旧进程 sampler；只读 GPUOBS 开启，GPU 本身仍关闭。mask 组删除全部 `cpus=`。
+  该组 startup 日志 requested=1/selected=2 属于现有默认显示，真实选择和 MPIDR
+  必须另行核验。候选、冻结工具和运行资料在 `/tmp/venus-smp158/`。
+- 本机专用 NVMEM cell 已双读确认 GPU **bin0**，当前 DT 的 DDR type 为 **8**。
+  GMU/HFI API v2 的三项生命周期问题已修复并独立复核；其主机核心尚未启用。
+
+## 此前阶段和验证边界
 
 - 用户最新优先级为让 Mi 11 多核和 Adreno 660 实际发挥性能。继续驱动适配，
   不将日志减少、刷新参数或主机构建成功当作流畅度修复。
