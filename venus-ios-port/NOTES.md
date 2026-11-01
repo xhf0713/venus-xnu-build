@@ -1604,7 +1604,7 @@ audits exist in scratch. Neither enables those devices. Actual vendor logical
 partition metadata is being read from super without mounting or modifying it.
 
 
-### Venus 0154 software CPU observer (host verified; CI pending)
+### Venus 0154 software CPU observer (CI built; hardware not yet tested)
 
 Default off: venustop=1 observes XNU software-accounted runtime for up to eight
 live threads per bounded window. It reuses the existing startup worker, creates
@@ -1614,3 +1614,34 @@ The prior CPUstats code is preserved; enabling both serializes the observers.
 Two target files replay with fuzz=0 against the exact 0153 series and compile
 with actual XNU arm64 headers. No runtime result or performance improvement is
 claimed. The chronod-only A/B continues to use the original 0153 kernel.
+
+CI commit 651e7fbf5c49d5450d55af4984984c857c1afef4, run 41306610630,
+completed the build and all patch-application checks. The separate validator
+retains the old 0137 advisory. The downloaded kernel passed ZIP CRC, SHA-256
+and TOP/CPUSTAT/FBST/KEYS markers; it has not been run on the phone.
+
+### Chronod trial closed; CPU and A660 driver priority
+
+The chronod-only profile used the unchanged 0153 kernel and settings. The user
+reports no perceived change, but the saved execution still contains chronod,
+so successful process disable was not established. The real override became
+315-byte XML with only dhcp6d/bootpd/FTPproxy; a checked pending-journal overlay
+resolves to the same path and bytes. The original 401-byte rollback profile
+booted once at 12:57:02 UTC; subsequent runtime and actual-file readback remain
+pending while Recovery USB is being reconnected. Do not repeat any recorded
+flash/boot intent, and do not resume chronod or low-resolution experiments.
+
+The user explicitly prioritizes actual multi-core CPU and Adreno 660 drivers.
+0155 adds an opt-in bounded remote xcall/timebase observation after 0154. Its
+normal xcall/handler prefix is unchanged; one-use static storage retains late
+callbacks, each sender makes one CAS attempt, and callbacks never wait. Host
+ASan/UBSan scenarios total 146, two real arm64 translation units compile, and
+main-owner independent fuzz=0 target replay matches the candidate. The patch
+has no device acceptance and is not a black-screen or performance repair.
+
+Actual vendor GPU firmware was extracted through bounded raw LP/EROFS reads
+and verified against file layout and checksums. The source view is the raw
+LP base, not a verified Virtual A/B COW view. GPU startup still lacks confirmed
+runtime resource/ownership handoff. GMU/HFI protocol and memory-contract code
+is being implemented in scratch; no renderer, hardware init or acceleration
+has been enabled.

@@ -4,7 +4,14 @@
 > 工作目录：`/Users/xhf/Documents/ChatGPT/小米手机刷机IOS/venus-ios-port/`
 > 迁移环境：macOS 主机（无 Linux 机器），手机 = Xiaomi Mi 11 (venus, SM8350/Snapdragon 888)。
 
-## 当前状态（2026-11-01 UTC，0153 单核 20 Hz 仍卡；准备 chronod 对照）
+## 当前状态（2026-11-01 UTC，卡顿未解决；优先 CPU 多核和 A660 驱动）
+
+- 用户最新优先级为让 Mi 11 多核和 Adreno 660 实际发挥性能。继续驱动适配，
+  不将日志减少、刷新参数或主机构建成功当作流畅度修复。
+- **0154 CI build 已成功**：commit `651e7fb`、run `41306610630`，内核 ZIP CRC、
+  SHA 和四类标记均验证；尚未上机。0155 追加默认关闭的跨核回调/时间基准观测，
+  原正常 xcall/handler 不改；146 个主机场景、两个真实 TU 及独立补丁 replay 通过。
+  这只是定位双核黑屏的候选，尚无跨核 ACK 或性能验收。
 
 - **0153 single20keys 已上机并双读日志一致**，用户仍确认“能操作，仍然很卡”。
   两组观测均完成 30 个窗口；176 次复制平均 5.034 ms、最大 6.360 ms，
@@ -14,15 +21,13 @@
 - **只读按键映射实证成立**：arbiter VERSION `0x50020000`，PPID `0x013`
   对应 APID 83，PPID `0x18d` 对应 APID 117；两遍稳定、owner 为 APPS。
   本轮没有 PMIC 事务或 HID 生产者，实体按键仍未接通。
-- 卡顿主线优先测试一个有依据的后台变量：本轮 95 次扩展启动超时中，
-  72 次可明确归属 WidgetKit。计划保留同一内核/参数，仅在 launchd override
-  中禁用 `com.apple.chronod`，暂时失去实时小组件更新；原字节回滚镜像已准备。
-  手机目前为 root ADB Recovery，尚无此对照的设备动作。fresh 配置已双读，
-  但 HFS journal 非空，正在只读解析 replay 对目标配置的影响；不能直接把
-  raw catalog 当作已回放的最终 preimage，也不能省略 profile 冒充回滚。
-- 新上游音频/蓝牙源码已审计，不能直接启动其 Apollo 后端。GPU 描述与固件
-  解析器候选已在临时目录完成主机检查；正从本机 `super` 元数据定位实际
-  vendor 固件，尚未加载、认证或启用 A660。
+- chronod 单变量尝试已结束：用户感觉没有改善，运行日志仍执行了 chronod，
+  实际 override 被系统重写为 315 B；只读 journal overlay 确认有效字节相同。
+  因而此轮不能称作“成功禁用后的无改善”。原 401 B 回退镜像已启动一次，
+  正恢复 Recovery 完成日志和实际配置读回；不继续此试验线。
+- 新上游音频/蓝牙源码已审计，不能直接启动其 Apollo 后端。GPU 描述、
+  实际 vendor 固件提取和纯解析检查已完成，主机 GMU/HFI 状态机正在实现。
+  固件来自 LP 原始基底视图，Virtual A/B 的 COW 未验证；尚未加载、认证或启用 A660。
 
 - 0150 single10 已进入桌面；两次用户实测相隔 **820.677 秒**，后一次仍能点击、
   返回、滚动。实际日志是 permanent=1/seconds=0，无 worker stop/panic；常驻触控

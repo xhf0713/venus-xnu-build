@@ -1,0 +1,587 @@
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -956,3 +956,384 @@
+ }
+ 
+ #endif /* USE_APPLEARMSMP */
++
++/* Default-off Venus remote-xcall observation. Normal xcall paths are untouched.
++ * Three asynchronous legs S->T->S->T bracket a received event in each CPU's
++ * local clock without binding a thread or waiting in an interrupt callback.
++ * Four static slots are used once and never freed/reused, including on timeout.
++ */
++#if defined(SWEET) || defined(VENUS_SMP_HOST_TEST)
++#ifdef VENUS_SMP_HOST_TEST
++#include "venus_smp_test_shim.h"
++#else
++#include <arm/venus_smp_probe.h>
++#endif
++
++#define VSMP_AFFINITY_MASK 0xff00ffffffull
++#define VSMP_TOKEN 0x56534d50524f4245ull
++#define VSMP_XOR1 0xa55a0123456789abull
++#define VSMP_XOR2 0x6d70696472563331ull
++#define VSMP_PENDING_KR (-1)
++
++struct vsmp_message {
++    uint64_t payload;
++    uint32_t sequence, destination;
++};
++struct vsmp_slot {
++    struct vsmp_message message[VENUS_SMP_HOPS];
++    struct venus_smp_stamp stamps[VENUS_SMP_HOPS + 1u];
++    uint64_t seen_payload[VENUS_SMP_HOPS];
++    uint32_t seen_sequence[VENUS_SMP_HOPS];
++    uint32_t ack[VENUS_SMP_HOPS], claimed[VENUS_SMP_HOPS];
++    uint32_t record_sequence[VENUS_SMP_HOPS];
++    int32_t send_kr[VENUS_SMP_HOPS];
++    uint32_t published[VENUS_SMP_HOPS];
++    uint32_t sequence, origin, target, open, errors, late, accepted;
++};
++static struct vsmp_slot vsmp_slots[VENUS_SMP_ROUNDS];
++static uint32_t vsmp_session, vsmp_next_round;
++
++static bool
++vsmp_gate(void)
++{
++    unsigned int venus = 0, enabled = 0;
++    PE_parse_boot_argn("venus", &venus, sizeof(venus));
++    PE_parse_boot_argn("venusxcall", &enabled, sizeof(enabled));
++    const ml_topology_info_t *topology = ml_get_topology_info();
++    if (venus != 1u || enabled != 1u || topology == NULL ||
++        topology->num_cpus != 2u || topology->max_cpu_id != 1u ||
++        ml_get_max_cpu_number() != 1u) {
++        return false;
++    }
++    for (unsigned int cpu = 0; cpu < 2u; cpu++) {
++        cpu_data_t *data = CpuDataEntries[cpu].cpu_data_vaddr;
++        if (topology->cpus[cpu].cpu_id != cpu || topology->cpus[cpu].phys_id != cpu * 0x100u ||
++            data == NULL || data->cpu_number != (int)cpu ||
++            ((uint64_t)data->cpu_phys_id & VSMP_AFFINITY_MASK) != cpu * 0x100u) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/* A single try, not the retry/panic policy in cpu_signal_internal().
++ * This uses the exact existing immediate slot, pointer signing, publication
++ * barrier and PE signal route. It does not change any normal sender/handler.
++ * Reserving a bit is queue acceptance only; only a verified callback is ACK.
++ */
++static kern_return_t
++vsmp_try_xcall(unsigned int target, broadcastFunc func, void *param)
++{
++    if (target > 1u || func == NULL || param == NULL) {
++        return KERN_INVALID_ARGUMENT;
++    }
++    boolean_t was_enabled = ml_set_interrupts_enabled(FALSE);
++    cpu_data_t *data = CpuDataEntries[target].cpu_data_vaddr;
++    if (data == NULL || data == getCpuDatap()) {
++        ml_set_interrupts_enabled(was_enabled);
++        return KERN_INVALID_ARGUMENT;
++    }
++    unsigned int old = os_atomic_load(&data->cpu_signal, acquire);
++    if (old & SIGPdisabled) {
++        ml_set_interrupts_enabled(was_enabled);
++        return KERN_FAILURE;
++    }
++    if (old & SIGPxcallImm) {
++        ml_set_interrupts_enabled(was_enabled);
++        return KERN_ALREADY_WAITING;
++    }
++    if (!os_atomic_cmpxchg(&data->cpu_signal, old, old | SIGPxcallImm, release)) {
++        ml_set_interrupts_enabled(was_enabled);
++        return KERN_ABORTED; /* another signal changed; no retry or owned slot */
++    }
++    data->cpu_imm_xcall_p0 = ptrauth_nop_cast(void*, ptrauth_auth_and_resign(func,
++        ptrauth_key_function_pointer, ptrauth_type_discriminator(broadcastFunc),
++        ptrauth_key_function_pointer, data));
++    data->cpu_imm_xcall_p1 = param;
++    __builtin_arm_dsb(DSB_ISHST);
++    /* A later offline transition may suppress delivery; timeout then fails.
++     * Never clear/reclaim the published slot after uncertain remote ownership. */
++    if (!(os_atomic_load(&data->cpu_signal, acquire) & SIGPdisabled)) {
++#if defined(HAS_IPI)
++        if (gFastIPI) {
++            ml_cpu_signal(data->cpu_phys_id);
++        } else {
++            PE_cpu_signal(getCpuDatap()->cpu_id, data->cpu_id);
++        }
++#else
++        PE_cpu_signal(getCpuDatap()->cpu_id, data->cpu_id);
++#endif
++    }
++    ml_set_interrupts_enabled(was_enabled);
++    return KERN_SUCCESS;
++}
++
++static void
++vsmp_stamp(struct venus_smp_stamp *stamp)
++{
++#ifdef VENUS_SMP_HOST_TEST
++    venus_smp_test_stamp(stamp);
++#else
++    extern uint64_t sweet_cpu_timer_count(unsigned int cpu);
++    cpu_data_t *data = getCpuDatap();
++    stamp->cpu = (uint32_t)cpu_number();
++    stamp->mpidr = __builtin_arm_rsr64("MPIDR_EL1");
++    stamp->counter_hz = __builtin_arm_rsr64("CNTFRQ_EL0");
++    stamp->abs_before = mach_absolute_time();
++    __builtin_arm_isb(0xf);
++    stamp->virtual_count = __builtin_arm_rsr64("CNTVCT_EL0");
++    stamp->abs_after = mach_absolute_time();
++    stamp->ipi_count = data->cpu_stat.ipi_cnt;
++    stamp->timer_count = sweet_cpu_timer_count(stamp->cpu);
++    stamp->signal = os_atomic_load(&data->cpu_signal, acquire);
++#endif
++}
++
++static void vsmp_hop0(void *param);
++static void vsmp_hop1(void *param);
++static void vsmp_hop2(void *param);
++
++/* No allocation, log, sleeping, polling, thread binding, or repeated CAS.
++ * A closed/late callback has only one atomic counter update and returns.
++ */
++static void
++vsmp_receive(void *param, unsigned int hop)
++{
++    struct vsmp_slot *slot = NULL;
++    for (unsigned int i = 0; i < VENUS_SMP_ROUNDS; i++) {
++        if (param == &vsmp_slots[i].message[hop]) {
++            slot = &vsmp_slots[i];
++            break;
++        }
++    }
++    if (slot == NULL) {
++        return;
++    }
++    if (os_atomic_load(&slot->open, acquire) == 0u) {
++        os_atomic_inc(&slot->late, relaxed);
++        return;
++    }
++    if (!os_atomic_cmpxchg(&slot->claimed[hop], 0u, 1u, acquire)) {
++        os_atomic_or(&slot->errors, VSMP_ERR_DUPLICATE, release);
++        return;
++    }
++    struct vsmp_message *message = param;
++    if (os_atomic_load(&slot->published[hop], acquire) != slot->sequence) {
++        os_atomic_or(&slot->errors, VSMP_ERR_ORDER, release);
++        return;
++    }
++    const uint64_t expected[VENUS_SMP_HOPS] = {
++        VSMP_TOKEN ^ slot->sequence,
++        VSMP_TOKEN ^ slot->sequence ^ VSMP_XOR1,
++        VSMP_TOKEN ^ slot->sequence ^ VSMP_XOR1 ^ VSMP_XOR2
++    };
++    if (message->sequence != slot->sequence || message->payload != expected[hop]) {
++        os_atomic_or(&slot->errors, VSMP_ERR_PAYLOAD, release);
++        return;
++    }
++    vsmp_stamp(&slot->stamps[hop + 1u]);
++    struct venus_smp_stamp *stamp = &slot->stamps[hop + 1u];
++    slot->seen_sequence[hop] = message->sequence;
++    slot->seen_payload[hop] = message->payload;
++    /* Publish the received record independently of successful routing/ACK.
++     * A wrong-CPU diagnosis must still report the CPU which really ran. */
++    os_atomic_store(&slot->record_sequence[hop], message->sequence, release);
++    if (stamp->cpu != message->destination ||
++        (stamp->mpidr & VSMP_AFFINITY_MASK) != message->destination * 0x100ull) {
++        os_atomic_or(&slot->errors, VSMP_ERR_CPU, release);
++        return;
++    }
++    if (hop < VENUS_SMP_HOPS - 1u) {
++        /* Payload follows the actual received value, not a fabricated ACK. */
++        slot->message[hop + 1u].payload = message->payload ^ (hop == 0u ? VSMP_XOR1 : VSMP_XOR2);
++        slot->message[hop + 1u].sequence = message->sequence;
++        os_atomic_store(&slot->published[hop + 1u], message->sequence, release);
++        if (os_atomic_load(&slot->open, acquire) == 0u) {
++            os_atomic_inc(&slot->late, relaxed);
++            return;
++        }
++        broadcastFunc next = hop == 0u ? vsmp_hop1 : vsmp_hop2;
++        kern_return_t kr = vsmp_try_xcall(slot->message[hop + 1u].destination,
++            next, &slot->message[hop + 1u]);
++        slot->send_kr[hop + 1u] = kr;
++        if (kr != KERN_SUCCESS) {
++            os_atomic_or(&slot->errors, VSMP_ERR_DISPATCH, release);
++        }
++    }
++    os_atomic_store(&slot->ack[hop], message->sequence, release);
++}
++
++static void vsmp_hop0(void *param) { vsmp_receive(param, 0u); }
++static void vsmp_hop1(void *param) { vsmp_receive(param, 1u); }
++static void vsmp_hop2(void *param) { vsmp_receive(param, 2u); }
++
++int venus_smp_probe_session_begin(void);
++int venus_smp_probe_round_begin(unsigned int round);
++int venus_smp_probe_poll(unsigned int round, struct venus_smp_result *out);
++void venus_smp_probe_abort(unsigned int round, uint32_t reason);
++
++int
++venus_smp_probe_session_begin(void)
++{
++    if (!vsmp_gate()) {
++        return KERN_NOT_SUPPORTED;
++    }
++    return os_atomic_cmpxchg(&vsmp_session, 0u, 1u, acq_rel) ? KERN_SUCCESS : KERN_ALREADY_WAITING;
++}
++
++int
++venus_smp_probe_round_begin(unsigned int round)
++{
++    if (round >= VENUS_SMP_ROUNDS || os_atomic_load(&vsmp_session, acquire) != 1u ||
++        round != vsmp_next_round || (round > 0u && vsmp_slots[round - 1u].accepted != 1u)) {
++        return KERN_INVALID_ARGUMENT;
++    }
++    struct vsmp_slot *slot = &vsmp_slots[round];
++    if (os_atomic_load(&slot->open, acquire) != 0u || slot->sequence != 0u) {
++        return KERN_ALREADY_WAITING;
++    }
++    boolean_t was_enabled = ml_set_interrupts_enabled(FALSE);
++    vsmp_stamp(&slot->stamps[0]);
++    slot->origin = slot->stamps[0].cpu;
++    if (slot->origin > 1u || (slot->stamps[0].mpidr & VSMP_AFFINITY_MASK) != slot->origin * 0x100ull) {
++        ml_set_interrupts_enabled(was_enabled);
++        os_atomic_store(&vsmp_session, 2u, release);
++        return KERN_INVALID_ARGUMENT;
++    }
++    slot->target = slot->origin ^ 1u;
++    slot->sequence = round + 1u;
++    for (unsigned int hop = 0; hop < VENUS_SMP_HOPS; hop++) {
++        slot->message[hop].destination = (hop & 1u) ? slot->origin : slot->target;
++        slot->send_kr[hop] = VSMP_PENDING_KR;
++    }
++    slot->message[0].sequence = slot->sequence;
++    slot->message[0].payload = VSMP_TOKEN ^ slot->sequence;
++    os_atomic_store(&slot->published[0], slot->sequence, release);
++    os_atomic_store(&slot->open, 1u, release);
++    kern_return_t kr = vsmp_try_xcall(slot->target, vsmp_hop0, &slot->message[0]);
++    slot->send_kr[0] = kr;
++    ml_set_interrupts_enabled(was_enabled);
++    vsmp_next_round++;
++    if (kr != KERN_SUCCESS) {
++        venus_smp_probe_abort(round, VSMP_ERR_DISPATCH);
++    }
++    return kr;
++}
++
++void
++venus_smp_probe_abort(unsigned int round, uint32_t reason)
++{
++    if (round < VENUS_SMP_ROUNDS) {
++        os_atomic_or(&vsmp_slots[round].errors, reason, release);
++        os_atomic_store(&vsmp_slots[round].open, 0u, release);
++    }
++    os_atomic_store(&vsmp_session, 2u, release);
++}
++
++static bool
++vsmp_between(uint64_t low, uint64_t value_low, uint64_t value_high, uint64_t high)
++{
++    return low <= high && low <= value_low && value_low <= value_high && value_high <= high;
++}
++
++int
++venus_smp_probe_poll(unsigned int round, struct venus_smp_result *out)
++{
++    if (out == NULL || round >= VENUS_SMP_ROUNDS) {
++        return -1;
++    }
++    bzero(out, sizeof(*out));
++    struct vsmp_slot *slot = &vsmp_slots[round];
++    out->sequence = slot->sequence;
++    out->origin = slot->origin;
++    out->target = slot->target;
++    out->payload = VSMP_TOKEN ^ slot->sequence;
++    out->stamps[0] = slot->stamps[0];
++    bool all = slot->sequence != 0u;
++    for (unsigned int hop = 0; hop < VENUS_SMP_HOPS; hop++) {
++        out->ack[hop] = os_atomic_load(&slot->ack[hop], acquire);
++        out->record_sequence[hop] = os_atomic_load(&slot->record_sequence[hop], acquire);
++        out->claimed[hop] = os_atomic_load(&slot->claimed[hop], acquire);
++        if (out->record_sequence[hop] == slot->sequence && slot->sequence != 0u) {
++            out->stamps[hop + 1u] = slot->stamps[hop + 1u];
++            out->seen_sequence[hop] = slot->seen_sequence[hop];
++            out->seen_payload[hop] = slot->seen_payload[hop];
++        }
++        if (out->ack[hop] == slot->sequence && slot->sequence != 0u) {
++            if (hop < VENUS_SMP_HOPS - 1u) {
++                out->send_kr[hop + 1u] = slot->send_kr[hop + 1u];
++            }
++        } else {
++            all = false;
++            if (hop < VENUS_SMP_HOPS - 1u) {
++                out->send_kr[hop + 1u] = VSMP_PENDING_KR;
++            }
++        }
++    }
++    out->send_kr[0] = slot->send_kr[0];
++    out->errors = os_atomic_load(&slot->errors, acquire);
++    out->late_callbacks = os_atomic_load(&slot->late, acquire);
++    out->complete = all ? 1u : 0u;
++    if (out->errors != 0u || os_atomic_load(&vsmp_session, acquire) != 1u) {
++        return -1;
++    }
++    if (!all) {
++        return 0;
++    }
++    out->transport_ok = out->send_kr[0] == KERN_SUCCESS && out->send_kr[1] == KERN_SUCCESS &&
++        out->send_kr[2] == KERN_SUCCESS;
++    uint32_t integrity_errors = 0u;
++    const uint64_t expected_payload[VENUS_SMP_HOPS] = {
++        out->payload, out->payload ^ VSMP_XOR1, out->payload ^ VSMP_XOR1 ^ VSMP_XOR2
++    };
++    for (unsigned int hop = 0; hop < VENUS_SMP_HOPS; hop++) {
++        unsigned int expected_cpu = (hop & 1u) ? out->origin : out->target;
++        if (out->record_sequence[hop] != out->sequence) {
++            integrity_errors |= VSMP_ERR_ORDER;
++        }
++        if (out->seen_sequence[hop] != out->sequence || out->seen_payload[hop] != expected_payload[hop]) {
++            integrity_errors |= VSMP_ERR_PAYLOAD;
++        }
++        if (out->stamps[hop + 1u].cpu != expected_cpu ||
++            (out->stamps[hop + 1u].mpidr & VSMP_AFFINITY_MASK) != expected_cpu * 0x100ull) {
++            integrity_errors |= VSMP_ERR_CPU;
++        }
++    }
++    if (integrity_errors != 0u) {
++        out->transport_ok = 0u;
++        venus_smp_probe_abort(round, integrity_errors);
++        out->errors = os_atomic_load(&slot->errors, acquire);
++        return -1;
++    }
++    out->frequency_match = out->stamps[0].counter_hz != 0u;
++    bool clocks = true;
++    for (unsigned int point = 0; point < VENUS_SMP_HOPS + 1u; point++) {
++        out->frequency_match &= out->stamps[point].counter_hz == out->stamps[0].counter_hz;
++        clocks &= out->stamps[point].abs_before <= out->stamps[point].abs_after;
++    }
++    for (unsigned int direction = 0; direction < 2u; direction++) {
++        const struct venus_smp_stamp *before = &out->stamps[direction];
++        const struct venus_smp_stamp *remote = &out->stamps[direction + 1u];
++        const struct venus_smp_stamp *after = &out->stamps[direction + 2u];
++        out->raw_contained[direction] = vsmp_between(before->virtual_count, remote->virtual_count,
++            remote->virtual_count, after->virtual_count);
++        out->abs_contained[direction] = vsmp_between(before->abs_before, remote->abs_before,
++            remote->abs_after, after->abs_after);
++        if (before->virtual_count <= after->virtual_count) {
++            out->raw_span[direction] = after->virtual_count - before->virtual_count;
++        }
++        if (before->abs_before <= after->abs_after) {
++            out->abs_span[direction] = after->abs_after - before->abs_before;
++        }
++        clocks &= out->raw_contained[direction] && out->abs_contained[direction];
++    }
++    if (!out->transport_ok || !out->frequency_match || !clocks) {
++        venus_smp_probe_abort(round, !out->transport_ok ? VSMP_ERR_DISPATCH : VSMP_ERR_SAMPLE_CLOCK);
++        out->errors = os_atomic_load(&slot->errors, acquire);
++        return -1;
++    }
++    slot->accepted = 1u;
++    os_atomic_store(&slot->open, 0u, release);
++    return 1;
++}
++#endif /* SWEET || VENUS_SMP_HOST_TEST */
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -16,6 +16,7 @@
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSNumber.h>
+ #include <arm64/proc_reg.h>
++#include <arm/venus_smp_probe.h>
+ #include <machine/atomic.h>
+ #include <kern/clock.h>
+ #include <kern/processor.h>
+@@ -330,6 +331,128 @@
+ 		previous = now;
+ 	}
+ 	IOLog("VENUS TOP: done windows=%u elapsed_ns=%llu\n", windows, (unsigned long long)elapsed);
++}
++
++/* Only the existing CPU startup worker calls this. No new worker, bind, join
++ * or boot completion gate. Callback data remain static after any timeout.
++ * A stalled scheduler cannot guarantee wall-clock completion; the collector
++ * itself executes at most 200000 polls per round with only a CPU yield hint.
++ * No sleep/wait primitive occurs while a callback is outstanding.
++ */
++static bool
++vsmp_signed_delta(uint64_t value, uint64_t base, int64_t *out)
++{
++    uint64_t magnitude = value >= base ? value - base : base - value;
++    if (magnitude > INT64_MAX) {
++        return false;
++    }
++    *out = value >= base ? (int64_t)magnitude : -(int64_t)magnitude;
++    return true;
++}
++
++static void
++venus_smp_observe(const ml_topology_info_t *topology)
++{
++    unsigned int venus = 0, enabled = 0;
++    PE_parse_boot_argn("venus", &venus, sizeof(venus));
++    PE_parse_boot_argn("venusxcall", &enabled, sizeof(enabled));
++    if (venus != 1u || enabled != 1u) {
++        return;
++    }
++    if (topology == nullptr || topology->num_cpus != 2u || topology->max_cpu_id != 1u ||
++        topology->cpus[0].cpu_id != 0u || topology->cpus[0].phys_id != 0u ||
++        topology->cpus[1].cpu_id != 1u || topology->cpus[1].phys_id != 0x100u) {
++        IOLog("VENUS XCALL: stopped unsupported-topology; no dispatch\n");
++        return;
++    }
++    IOLog("VENUS XCALL: opt-in; delay_ms=60000 rounds<=4 hops=3 polls<=200000/round deadline_ms=100; no callback wait/bind/new worker/MMIO policy\n");
++    IOSleep(60000);
++    mach_timebase_info_data_t tb = {};
++    clock_timebase_info(&tb);
++    int begin = venus_smp_probe_session_begin();
++    IOLog("VENUS XCALL: session begin kr=%d tb=%u/%u; queued is not delivered\n", begin, tb.numer, tb.denom);
++    if (begin != 0) {
++        return;
++    }
++    unsigned int accepted = 0;
++    for (unsigned int round = 0; round < VENUS_SMP_ROUNDS; round++) {
++        int kr = venus_smp_probe_round_begin(round);
++        struct venus_smp_result result = {};
++        int state = 0;
++        unsigned int polls = 0;
++        uint32_t stop_reason = VSMP_ERR_POLL_LIMIT;
++        uint64_t first = mach_absolute_time(), elapsed = 0;
++        if (kr == 0) {
++            for (; polls < 200000u; polls++) {
++                state = venus_smp_probe_poll(round, &result);
++                if (state != 0) {
++                    break;
++                }
++                uint64_t now = mach_absolute_time();
++                if (!vcs_ns(first, now, tb, &elapsed)) {
++                    stop_reason = VSMP_ERR_COLLECTOR_CLOCK;
++                    break;
++                }
++                if (elapsed >= 100000000ull) {
++                    stop_reason = VSMP_ERR_TIMEOUT;
++                    break;
++                }
++#ifdef VENUS_SMP_COLLECTOR_HOST_TEST
++                venus_smp_collector_test_pause();
++#else
++                __asm__ volatile("yield" ::: "memory");
++#endif
++            }
++        }
++        if (kr != 0 || state == 0) {
++            venus_smp_probe_abort(round, kr != 0 ? VSMP_ERR_DISPATCH : stop_reason);
++            state = venus_smp_probe_poll(round, &result);
++        } else if (state < 0) {
++            venus_smp_probe_abort(round, result.errors != 0u ? result.errors : VSMP_ERR_ORDER);
++        }
++        IOLog("VENUS XCALL: r=%u seq=%u origin=%u target=%u kr=%d/%d/%d begin=%d state=%d ack=%u/%u/%u errors=%x complete=%u transport=%u polls=%u pending_ns=%llu late=%u\n",
++            round + 1u, result.sequence, result.origin, result.target,
++            result.send_kr[0], result.send_kr[1], result.send_kr[2], kr, state,
++            result.ack[0], result.ack[1], result.ack[2], result.errors, result.complete,
++            result.transport_ok, polls, (unsigned long long)elapsed, result.late_callbacks);
++        IOLog("VENUS XCALL: r=%u payload=%llx seen=%llx/%llx/%llx record=%u/%u/%u claimed=%u/%u/%u\n",
++            round + 1u, (unsigned long long)result.payload,
++            (unsigned long long)result.seen_payload[0], (unsigned long long)result.seen_payload[1],
++            (unsigned long long)result.seen_payload[2], result.record_sequence[0], result.record_sequence[1],
++            result.record_sequence[2], result.claimed[0], result.claimed[1], result.claimed[2]);
++        for (unsigned int point = 0; point < VENUS_SMP_HOPS + 1u; point++) {
++            if (point != 0u && (result.sequence == 0u || result.record_sequence[point - 1u] != result.sequence)) {
++                continue; /* never read an unpublished partial callback record */
++            }
++            const struct venus_smp_stamp &stamp = result.stamps[point];
++            IOLog("VENUS XCALL: r=%u point=%u cpu=%u mpidr=%llx abs=%llx/%llx vct=%llx frq=%llu ipi=%llu timer=%llu signal=%x\n",
++                round + 1u, point, stamp.cpu, (unsigned long long)stamp.mpidr,
++                (unsigned long long)stamp.abs_before, (unsigned long long)stamp.abs_after,
++                (unsigned long long)stamp.virtual_count, (unsigned long long)stamp.counter_hz,
++                (unsigned long long)stamp.ipi_count, (unsigned long long)stamp.timer_count, stamp.signal);
++        }
++        if (result.complete != 0u) {
++            for (unsigned int direction = 0; direction < 2u; direction++) {
++                const struct venus_smp_stamp &a = result.stamps[direction];
++                const struct venus_smp_stamp &b = result.stamps[direction + 1u];
++                const struct venus_smp_stamp &c = result.stamps[direction + 2u];
++                int64_t low = 0, high = 0;
++                bool representable = vsmp_signed_delta(b.virtual_count, c.virtual_count, &low) &&
++                    vsmp_signed_delta(b.virtual_count, a.virtual_count, &high);
++                IOLog("VENUS XCALL: r=%u direction=%u local=%u remote=%u freq_match=%u raw_contains=%u abs_contains=%u raw_width=%llu abs_width=%llu offset_representable=%u offset_ticks=%lld/%lld\n",
++                    round + 1u, direction, a.cpu, b.cpu, result.frequency_match,
++                    result.raw_contained[direction], result.abs_contained[direction],
++                    (unsigned long long)result.raw_span[direction], (unsigned long long)result.abs_span[direction],
++                    representable ? 1u : 0u, (long long)low, (long long)high);
++            }
++        }
++        if (state != 1) {
++            IOLog("VENUS XCALL: done accepted_rounds=%u reason=first-failure; no retry, pending slot retained\n", accepted);
++            return;
++        }
++        accepted++;
++    }
++    IOLog("VENUS XCALL: done accepted_rounds=%u reason=round-limit; remote ACK/brackets only, not SMP/UI acceptance\n", accepted);
+ }
+ 
+ extern "C" void sweet_secondary_entry(void);
+@@ -500,6 +623,7 @@
+ 			    pass, i, topology->cpus[i].phys_id, sweet_cpu_timer_count(i));
+ 		}
+ 	}
++	venus_smp_observe(topology);
+ 	venus_cpu_top_observe();
+ 	venus_cpu_stats(topology);
+ 	thread_terminate(current_thread());
+--- /dev/null
++++ b/osfmk/arm/venus_smp_probe.h
+@@ -0,0 +1,50 @@
++#ifndef ARM_VENUS_SMP_PROBE_H
++#define ARM_VENUS_SMP_PROBE_H
++
++#include <stdint.h>
++
++#define VENUS_SMP_ROUNDS 4u
++#define VENUS_SMP_HOPS 3u
++
++enum venus_smp_error {
++    VSMP_ERR_ORDER = 1u << 0,
++    VSMP_ERR_DUPLICATE = 1u << 1,
++    VSMP_ERR_CPU = 1u << 2,
++    VSMP_ERR_PAYLOAD = 1u << 3,
++    VSMP_ERR_DISPATCH = 1u << 4,
++    VSMP_ERR_TIMEOUT = 1u << 5,
++    VSMP_ERR_POLL_LIMIT = 1u << 6,
++    VSMP_ERR_COLLECTOR_CLOCK = 1u << 7,
++    VSMP_ERR_SAMPLE_CLOCK = 1u << 8,
++};
++
++struct venus_smp_stamp {
++    uint64_t abs_before, virtual_count, abs_after, counter_hz;
++    uint64_t mpidr, ipi_count, timer_count;
++    uint32_t cpu, signal;
++};
++
++struct venus_smp_result {
++    uint64_t payload, seen_payload[VENUS_SMP_HOPS];
++    struct venus_smp_stamp stamps[VENUS_SMP_HOPS + 1u];
++    uint64_t raw_span[2], abs_span[2];
++    uint32_t sequence, origin, target, ack[VENUS_SMP_HOPS];
++    uint32_t record_sequence[VENUS_SMP_HOPS];
++    uint32_t seen_sequence[VENUS_SMP_HOPS], claimed[VENUS_SMP_HOPS];
++    int32_t send_kr[VENUS_SMP_HOPS];
++    uint32_t errors, late_callbacks, complete, transport_ok;
++    uint32_t frequency_match, raw_contained[2], abs_contained[2];
++};
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++int venus_smp_probe_session_begin(void);
++int venus_smp_probe_round_begin(unsigned int round);
++/* 0 pending; 1 transport-complete and timing-compatible; -1 stopped/invalid. */
++int venus_smp_probe_poll(unsigned int round, struct venus_smp_result *out);
++void venus_smp_probe_abort(unsigned int round, uint32_t reason);
++#ifdef __cplusplus
++}
++#endif
++#endif
