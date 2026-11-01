@@ -1645,3 +1645,63 @@ LP base, not a verified Virtual A/B COW view. GPU startup still lacks confirmed
 runtime resource/ownership handoff. GMU/HFI protocol and memory-contract code
 is being implemented in scratch; no renderer, hardware init or acceleration
 has been enabled.
+
+### Recovery readback closes rollback and supplies native CPU/GPU state
+
+The 0153 rollback runtime has matching fresh double-read tails and passes all
+core/touch/key/30-window checks. The five injected writes report no error.
+The actual override is again exactly 401 bytes, original SHA-256
+4a973f56392542a9aee375f96c2b7570137acf6ce52c4a868806dbb71acb1f19;
+the pending-journal overlay independently resolves to the same original path,
+record and bytes. Forty-two files were copied and rehashed in
+backup/chronod-ab-20261101/rollback-completed. The trial is closed.
+
+One new Recovery boot supplies /proc/cpuinfo, eight MIDRs, topology and three
+qcom-cpufreq-hw policy tables. CPU0-3 MIDR is 0x412fd050, CPU4-6 0x411fd410,
+and CPU7 0x411fd440. All are online in Recovery; the policy domains are 0-3,
+4-6 and 7, with selected-table maxima 1804800/2419200/2841600 kHz. Recovery
+uses the performance governor and reports those current values. These are
+native Linux observations, not proof of XNU big-core execution.
+
+The cached KGSL model is Adreno660v2. Its selected ten-level table is
+840/778/738/676/608/540/491/443/379/315 MHz, and gpuclk returns configured
+active-level 315 MHz, not a hardware clock measurement. The kernel version
+suffix matches Lineage source commit 7ede20c8692e. Existing globals debugfs
+is unavailable; no device open, ioctl, mount, module load or GPU init was
+performed. The other 97 bounded read items are captured. Because adb exec-out
+can return zero for a remote head error on merged stdout, capture-audit.json
+records source availability separately from transport status. These files
+are hash-verified under backup/native-performance-20261101.
+
+0155's first CI run 41310291455 failed because its new private header was not
+in the XNU export list. The build rule now appends venus_smp_probe.h only to
+EXPORT_MD_LIST before MakeInc.rule. The three runtime source files are
+unchanged. Both actual TUs compile with a dedicated exported-header layout
+after removing the candidate/osfmk shortcut. CI commit 06c7088 starts run
+41311100710; hardware remains untested.
+
+That 0155 build subsequently succeeded. Its artifact is being fetched by a
+process-local adapter of the frozen 0153 fetcher; the original helper is not
+modified. The normal runtime code still matches the independent concurrency
+review. Hardware remote callback/timebase acceptance is pending.
+
+### 0156 fixes the explicit Venus CPU-mask ceiling
+
+The SWEET default forced cpu_boot_arg=1 whenever cpus= was absent, also when
+cpumask= was present. Since cpus and cpumask are mutually exclusive, a mask
+intended for CPU0+CPU4 could select only CPU0. For exactly venus=1 plus an
+explicit mask and no cpus argument, 0156 allows the existing eight-node loop
+to filter the mask before dense logical IDs are assigned. Defaults, cpus=N,
+other boards and the boot-CPU/mutual-exclusion rejection remain unchanged;
+zero or above-bit7 masks are marked invalid. There is no MMIO, clock, power,
+GIC, PSCI or scheduler change.
+
+The actual old/new topology functions and real XNU boot parser ran against
+the captured eight-node ADT: 2,352 cases/63,562 ASan+UBSan assertions passed.
+The full changed machine_routines.c compiles as a real arm64 TU. Main-owner
+independent fuzz=0 reconstruction from vanilla through the actual final
+155 export patch matches the candidate target SHA. CI commit 463995e, run
+41311817945, is building. This is a source selection fix, with no big-core
+or UI performance acceptance yet. Any later mask profile must remove all
+cpus= tokens, and the 155 physical0/0x100-only observer cannot validate a
+0/0x400 or 0/0x700 pair without a separate reviewed extension.

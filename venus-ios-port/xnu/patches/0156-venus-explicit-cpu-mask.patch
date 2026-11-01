@@ -1,0 +1,30 @@
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -952,14 +952,25 @@
+ 	int64_t cluster_phys_to_logical[MAX_CPU_CLUSTER_PHY_ID + 1];
+ 	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
+ 	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
+ 	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
+ 
+ #if defined(SWEET)
+-	/* Opt in to SMP: cpus=N (N <= SWEET_SMP_MAX_CPUS; cores 6-7 are the A76s). */
+-	if (!cpus_boot_arg_present || cpu_boot_arg == 0) {
++	/* Default to one CPU; cpus=N keeps its existing bounded prefix semantics. */
++	uint32_t venus = 0;
++	PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	if (venus == 1 && cpumask_boot_arg_present && !cpus_boot_arg_present) {
++		/* Venus has eight ordered DT CPU nodes. Let the mask select those
++		 * nodes before assigning dense logical CPU IDs. The boot-CPU check
++		 * below still rejects a mask which omits the actual boot CPU. */
++		const uint64_t valid_mask = (1ULL << SWEET_SMP_MAX_CPUS) - 1ULL;
++		cpu_boot_arg = SWEET_SMP_MAX_CPUS;
++		if (cpumask_boot_arg == 0 || (cpumask_boot_arg & ~valid_mask) != 0) {
++			cpu_config_correct = false;
++		}
++	} else if (!cpus_boot_arg_present || cpu_boot_arg == 0) {
+ 		cpu_boot_arg = 1;
+ 	}
+ 	if (cpu_boot_arg > SWEET_SMP_MAX_CPUS) {
+ 		cpu_boot_arg = SWEET_SMP_MAX_CPUS;
+ 	}
+ #endif
