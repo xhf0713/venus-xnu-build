@@ -31,15 +31,15 @@ unverified.
 | Parse memory/GIC/PSCI/UFS map | done for Recovery DTB | redacted `fdt_inventory.py` output and `venus_hw_summary.py` |
 | GPU/GMU/SMMU inventory | Recovery DTB plus KGSL runtime registration done | KGSL, GMU, GPUCC, SMMU registers/IRQs, GPU carve-out and `Adreno660v2` sysfs readback |
 | Host shim checks | done for the diagnostic artifact | Homebrew LLVM cross-build, zero C `ABS64` relocations, zero unresolved symbols, and host framebuffer render |
-| XNU build for `venus` | CI run 41299194084, commit ff3ae70, built through 0153; build passed | separate validate retains the older 0137 parser advisory; 0153 key-map diagnosis not yet run on hardware |
+| XNU build for `venus` | CI run 41299194084, commit ff3ae70, built through 0153; build passed | separate validate retains the older 0137 parser advisory; 0153 single20keys hardware readback completed |
 | Diagnostic shim temporary boot | passed | `fastboot boot` returned `OKAY`; user photo shows shim loader and read-only UFS/GPT probe |
 | XNU temporary boot | **done 2026-10-30**: public arm64 SWEET kernel + binary `0136` patch boots on venus to BSD userland (`execve("/sbin/launchd")`) | screen photos transcribed in `NOTES.md` |
 | iOS root and services | journaled HFSX mount and natural keychain database creation verified on 2026-11-01 UTC after restoring the original Keychains uid | matched persistent-log readback and raw catalog metadata; the earlier migration traps are absent in this captured run |
 | iOS UI | **interactive home screen and Settings verified with 0147 on 2026-11-01 UTC** | user confirms click and scroll but severe lag; root snapshot and matching persistent-log readback preserved; GPU acceleration and performance remain unverified |
 | Touch hardware | XNU verifies fresh L2C ACKs, ST 36/39 ID, sysinfo and real HID; 0150 single10 continuous mode accepted | two user UI observations separated by 820.677 seconds; permanent=1/seconds=0 and no worker stop in matching double-read log |
 | CPU concurrency | 0150 dual20 verifies CPU1 CPU_ON rc0, 2/2 initialization, self SGI and timer IRQ counts 56→283→1710 | user observes black screen; backend reaches SpringBoard/backboardd, then display off after one swap; performance/stability acceptance failed; single10 control booted |
-| Performance observations | 0152 completes 30 bounded windows/pairs; CPU domain state 1497.6 MHz, 109 copies average 5.033 ms / max 6.333 ms | user still reports severe lag; not CPU utilization or screen FPS; upstream rendering/submission, SMP and A660 acceleration remain work |
-| Physical keys / wake | native GEN3 PON and PM8350 GPIO6 endpoints identified; no Venus HID producer yet | 0153 is only a default-off read-only arbiter version/mapping diagnostic; no PMIC transaction or physical key acceptance |
+| Performance observations | 0152 and 0153 each complete 30 bounded windows/pairs; domain state 1497.6 MHz, copies average about 5.03 ms; 20 Hz maximum queued age 53.926 ms | both user trials remain severely laggy; not CPU utilization or screen FPS; chronod-only A/B prepared but not deployed; upstream rendering, SMP and A660 remain work |
+| Physical keys / wake | 0153 reads actual arbiter VERSION 0x50020000 and stable PPID/APID 0x013/83, 0x18d/117 | mapping-only evidence; no PMIC transaction, HID producer, physical key or wake acceptance |
 | Audio / Wi-Fi / Bluetooth | hardware/source mapping audited; none accepted in XNU | audio driver chain missing; existing radio backend targets Apollo, Wi-Fi gated and no Venus BT transport; native firmware candidates preserved without loading |
 
 ## Known blockers

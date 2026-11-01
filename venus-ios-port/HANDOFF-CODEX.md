@@ -4,7 +4,25 @@
 > 工作目录：`/Users/xhf/Documents/ChatGPT/小米手机刷机IOS/venus-ios-port/`
 > 迁移环境：macOS 主机（无 Linux 机器），手机 = Xiaomi Mi 11 (venus, SM8350/Snapdragon 888)。
 
-## 当前状态（2026-11-01 UTC，常驻触控通过；0152 性能已读回；0153 待上机）
+## 当前状态（2026-11-01 UTC，0153 单核 20 Hz 仍卡；准备 chronod 对照）
+
+- **0153 single20keys 已上机并双读日志一致**，用户仍确认“能操作，仍然很卡”。
+  两组观测均完成 30 个窗口；176 次复制平均 5.034 ms、最大 6.360 ms，
+  最大排队约 53.926 ms，CPU 状态和短窗口周期仍与约 1.50 GHz 一致。
+  统计包含启动和空闲，不能把 222 次提交除以 300 秒当作屏幕 FPS。
+  完整回执及日志已校验备份至 `backup/keys153-20261101/runtime-single20keys/`。
+- **只读按键映射实证成立**：arbiter VERSION `0x50020000`，PPID `0x013`
+  对应 APID 83，PPID `0x18d` 对应 APID 117；两遍稳定、owner 为 APPS。
+  本轮没有 PMIC 事务或 HID 生产者，实体按键仍未接通。
+- 卡顿主线优先测试一个有依据的后台变量：本轮 95 次扩展启动超时中，
+  72 次可明确归属 WidgetKit。计划保留同一内核/参数，仅在 launchd override
+  中禁用 `com.apple.chronod`，暂时失去实时小组件更新；原字节回滚镜像已准备。
+  手机目前为 root ADB Recovery，尚无此对照的设备动作。fresh 配置已双读，
+  但 HFS journal 非空，正在只读解析 replay 对目标配置的影响；不能直接把
+  raw catalog 当作已回放的最终 preimage，也不能省略 profile 冒充回滚。
+- 新上游音频/蓝牙源码已审计，不能直接启动其 Apollo 后端。GPU 描述与固件
+  解析器候选已在临时目录完成主机检查；正从本机 `super` 元数据定位实际
+  vendor 固件，尚未加载、认证或启用 A660。
 
 - 0150 single10 已进入桌面；两次用户实测相隔 **820.677 秒**，后一次仍能点击、
   返回、滚动。实际日志是 permanent=1/seconds=0，无 worker stop/panic；常驻触控
@@ -23,10 +41,10 @@
   VERSION 和稳定 PPID/APID/owner 映射，不访问 observer、不发 PMIC 事务或 HID。
   76 个 ASan/UBSan 场景、两个真实 XNU TU、只读 AST、独立审查及 153 补丁 replay 通过。
   CI `ff3ae70fc49d08cdcd2728416d7fe4540f83d873`、run `41299194084` 的 build 成功；
-  validate 仍是已知 0137 本地解析 advisory。内核已核验，正在打包；**尚无 0153 设备动作**。
-  首轮计划 single20keys，另备 single10keys、dual10keysdiag；后者恢复四进程栈采样，
+  validate 仍是已知 0137 本地解析 advisory。内核及三份镜像均已独立核验。
+  首轮 single20keys 已完成，另备 single10keys、dual10keysdiag；后者恢复四进程栈采样，
   用于后续双核对照。不能把双核与 20 Hz 同时变化的一轮单独归因。
-- 手机当前在 root ADB Recovery，0152 已恢复和读回一次，不重复其任何 intent。
+- 手机当前在 root ADB Recovery，0153 已恢复和读回一次，不重复其任何 intent。
   最新 0153 原生资料位于 `/tmp/venus-keys153/native-current/`；362 个所选硬件节点
   与前轮一致。部署前使用该轮 helper 完成哈希、未挂载根卷与 HFSX 预检。
   原成功根卷和历史镜像仍保留，**不重跑 root apply 或替换 userdata**。

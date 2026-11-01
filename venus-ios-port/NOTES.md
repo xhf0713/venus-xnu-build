@@ -1572,3 +1572,33 @@ CI ff3ae70fc49d08cdcd2728416d7fe4540f83d873 / 41299194084 builds successfully.
 Its three prepared profiles are not yet deployed. The first planned control
 is single20keys, with single10keys fallback and dual10keysdiag for later
 SMP comparison. Physical keys and full wake are still unimplemented.
+
+
+### 0153 single20keys accepted for observation; usability still fails
+
+The same 0153 kernel with one CPU and nominal 20 Hz copy scheduling reached
+home and Settings; the user again reports severe lag. The double tail read is
+identical; console SHA-256 is
+6291759b4aa17047c1f5a7f859d0778a233ecf80dd16fc92ddbe936c7293ac1d.
+All 30 FB windows and CPU pairs completed. 176 actual copied layers average
+5.034 ms/max 6.360 ms, queue age max 53.926 ms, and CPU state/counter windows
+remain consistent with about 1.50 GHz. These include boot/idle and are not FPS
+or CPU utilization. Runtime records have matching durable backup hashes.
+
+Read-only keys stage1 obtains VERSION 0x50020000, stable PPID 0x013/APID83 and
+PPID 0x18d/APID117 mappings and APPS owner. No PMIC transaction or HID is
+implemented; physical keys and wake are still unverified.
+
+There are 95 extension check-in timeout terminations, 72 definitely WidgetKit,
+14 PosterKit and nine ambiguous truncated names. Upstream quiet-max supplies
+a testable chronod-only variable; churn is not proof of CPU percentage.
+Fresh disabled.plist raw catalog/file reads match (401 bytes, root:wheel0644),
+but the internal journal is nonempty. Read-only journal parsing must establish
+the actual replayed preimage before deploying. Prepared A/B and byte-exact
+rollback retain the same kernel, command line, DTB, RAM and four injected files;
+only a fifth override file differs. No chronod A/B device action has occurred.
+Omitting its profile later will not restore the persisted original file.
+
+GPU descriptor/firmware parser host candidates and new upstream audio/BT source
+audits exist in scratch. Neither enables those devices. Actual vendor logical
+partition metadata is being read from super without mounting or modifying it.
