@@ -1,0 +1,302 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -127,6 +127,7 @@
+ bsd/dev/venus_gpu/venus_gmu_native_source.c	standard
+ bsd/dev/venus_gpu/venus_gmu_platform.c	standard
+ bsd/dev/venus_gpu/venus_gmu_provider.c	standard
++bsd/dev/venus_gpu/venus_gmu_worker.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies_xnu.c	standard
+ bsd/dev/venus_gpu/venus_gmu_readonly.c	standard
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -56,6 +56,7 @@
+ extern void venus_keys_init(void);
+ extern void venus_gpu_resources_init(void);
+ extern void venus_gmu_readonly_init(void);
++extern void venus_gmu_worker_init(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_cpufreq_init(void);
+ extern void sweet_gpu_init(void);
+@@ -744,6 +745,7 @@
+ 		venus_keys_init();
+ 		venus_gpu_resources_init();
+ 		venus_gmu_readonly_init();
++		venus_gmu_worker_init();
+ 	} else {
+ 		/* CPU clock first: firmware leaves the cores slow (Apollo). */
+ 		sweet_cpufreq_init();
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.c
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.c
+@@ -88,6 +88,7 @@
+     uint32_t token_count,writes,leaf_index,confirmed_reset;
+     bool leaf_written,post_owned,mapping_ready,irq_owned,reset_known;
+     bool provider_ready; /* only actual170 step OK plus authentic query can set */
++    bool release_failed; /* sticky unknown release outcome; never authorizes a scheduler wait */
+     struct v169_post_view first_post;
+     struct v165_fault_view faults;
+     struct v161_irq_receipt irq;
+@@ -334,8 +335,10 @@
+ }
+ static enum vg2_result release_token(struct v169_token *t)
+ {
+-    if(!known_token(t)||!t->active||t->thread!=(uintptr_t)current_thread())return VG2_STALE;
+-    if(t==owner.active_root&&owner.active_child)return poison(VG2_STATE);
++    if(!known_token(t)||!t->active||t->thread!=(uintptr_t)current_thread()){
++        owner.release_failed=true;return VG2_STALE;
++    }
++    if(t==owner.active_root&&owner.active_child){owner.release_failed=true;return poison(VG2_STATE);}
+     enum vg2_result r=VG2_OK;
+     if(t->mapping){r=v165_scope_release(t->mapping);t->mapping=NULL;}
+     enum vg2_result next=v163_scope_release(t->canonical);
+@@ -344,6 +347,7 @@
+     if(t==owner.active_child)owner.active_child=NULL;
+     else if(t==owner.active_root)owner.active_root=NULL;
+     else r=VG2_STALE;
++    if(r!=VG2_OK)owner.release_failed=true;
+     return r==VG2_OK?r:poison(r);
+ }
+ static enum vg2_result root_acquire(uint32_t kind,uint32_t caps,bool full,uint64_t end,struct v169_token **out)
+@@ -1017,3 +1021,34 @@
+         owner.memory_owner!=NULL,owner.p2.fresh_fw_init_observed,owner.stage==V169_ACK_OBSERVED};
+     __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return VG2_OK;
+ }
++
++/* Pure scheduling hint for the separate boot worker. The numeric161 kinds
++ * match the source-limited operation policy already used above:4=POLL,5=DELAY.
++ * The caller must apply waits/yields only after the previous step released all
++ * hardware leases and must keep zero-delay execution in bounded batches. */
++enum vg2_result v169_pacing_query(const struct v169_platform_ref *ref,uint32_t *delay_us)
++{
++    if(delay_us)*delay_us=0u;
++    if(!delay_us||ref!=&platform_ref)return VG2_ARGUMENT;
++    unsigned unlocked=0;
++    if(!__atomic_compare_exchange_n(&owner.api_lock,&unlocked,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return VG2_AGAIN;
++    if(owner.active_root||owner.active_child||owner.release_failed){
++        __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return VG2_STATE;
++    }
++    uint32_t delay=50u;
++    if(owner.stage==V169_WAIT_SOURCE)delay=250000u;
++    else if(owner.provider&&!owner.provider_ready)delay=0u;
++    else if(owner.power.op_started_us&&owner.power.op_index<owner.power.op_count&&
++        owner.power.op_index<V161_MAX_OPS&&
++        (owner.power.ops[owner.power.op_index].kind==4u||owner.power.ops[owner.power.op_index].kind==5u))delay=0u;
++    else if(owner.stage==V169_SMMU_LEAVES&&owner.leaf_written)delay=0u;
++    else if(owner.stage==V169_P2){
++        switch(owner.p2.state){
++        case VG2_P2_BOUND:case VG2_P2_CLEAR_MEMORY:case VG2_P2_BUILD_HFI:
++        case VG2_P2_UPLOAD_FW:case VG2_P2_CLEAN_FW:delay=0u;break;
++        default:break;
++        }
++    }
++    *delay_us=delay;
++    __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return VG2_OK;
++}
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.h
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.h
+@@ -28,6 +28,13 @@
+ enum vg2_result v169_xnu_start(bool enabled,const struct v169_platform_ref **);
+ enum vg2_result v169_xnu_step(const struct v169_platform_ref *);
+ enum vg2_result v169_result_query(const struct v169_platform_ref *,struct v169_result *);
++/* Read-only worker pacing hint under the same API serializer; no clock, MMIO,
++ * sleep or resource acquisition. Zero asks for another bounded step before a
++ * scheduler yield, never an unbounded spin. Other values are microseconds.
++ * Active or uncertain-release hardware scopes return STATE with a zero output;
++ * only OK permits the worker to schedule or log outside its completed step.
++ * This is CPU scheduling advice, not hardware readiness or ownership. */
++enum vg2_result v169_pacing_query(const struct v169_platform_ref *,uint32_t *delay_us);
+ /* Concrete private post-prepare producer used by164 only after authenticating
+  * its actual observation. No public set-ready/set-capability constructor.
+  * Copies/foreign/stale scope identities fail before peripheral access. */
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_worker.c
+@@ -0,0 +1,189 @@
++/*171 one-shot opt-in driver entry. All hardware access stays in169/170.
++ * Waits and logging require the backend's explicit no-active-scope hint.
++ * Firmware/HFI acknowledgement is the target; no 3D/renderer is started.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(V171_HOST_TEST)
++#include "venus_gmu_platform.h"
++#ifdef V171_HOST_TEST
++#include "v171_test_shim.h"
++#else
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++#include <uuid/uuid.h>
++/* The BSD-exported thread header hides this actual kernel-private API. */
++extern kern_return_t thread_terminate(thread_t);
++#endif
++extern uuid_string_t bootsessionuuid_string;
++#define V171_MAX_STEPS 65536u
++#define V171_MAX_US UINT64_C(180000000)
++#define V171_MAX_HINT_TRIES 128u
++static unsigned attempted,wait_event;
++static bool boot_printed;
++
++static bool enabled(void)
++{
++    static const char *const required[]={"venus","venusgmu","venusgpuobs",
++        "venusgmutransports","venusgmudependencies","venusgmubootstrap","venusgmummu"};
++    for(unsigned i=0;i<sizeof(required)/sizeof(required[0]);i++){
++        unsigned value=0;
++        (void)PE_parse_boot_argn(required[i],&value,sizeof(value));
++        if(value!=1u)return false;
++    }
++    unsigned diagnostic=0;
++    (void)PE_parse_boot_argn("venusgmuread",&diagnostic,sizeof(diagnostic));
++    return diagnostic==0u;
++}
++static bool now_us(uint64_t *out)
++{
++    uint64_t ns=0;
++    absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
++    *out=ns/1000u;return *out!=0;
++}
++static enum vg2_result clock_check(uint64_t *previous,uint64_t end)
++{
++    uint64_t now=0;
++    if(!now_us(&now)||now<*previous)return VG2_CLOCK;
++    *previous=now;return now>=end?VG2_TIMEOUT:VG2_OK;
++}
++static bool actual_boot_uuid(char out[37])
++{
++    char second[37];const volatile char *source=bootsessionuuid_string;
++    for(unsigned i=0;i<37u;i++)out[i]=source[i];
++    __atomic_thread_fence(__ATOMIC_ACQUIRE);
++    for(unsigned i=0;i<37u;i++)second[i]=source[i];
++    unsigned nonzero=0;
++    for(unsigned i=0;i<37u;i++)if(out[i]!=second[i])return false;
++    if(out[36])return false;
++    for(unsigned i=0;i<36u;i++){
++        char c=out[i];
++        if(i==8u||i==13u||i==18u||i==23u){if(c!='-')return false;continue;}
++        if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F')))return false;
++        nonzero|=(unsigned)(c!='0');
++    }
++    return nonzero!=0;
++}
++/* No extra backend call, clock read, wait or log may follow a failed hint:
++ * an uncertain release can deliberately retain its actual execution scope. */
++static bool unlocked_hint(const struct v169_platform_ref *ref,uint32_t *delay)
++{
++    for(unsigned i=0;i<V171_MAX_HINT_TRIES;i++){
++        enum vg2_result r=v169_pacing_query(ref,delay);
++        if(r==VG2_OK)return true;
++        if(r!=VG2_AGAIN)return false;
++#if defined(__aarch64__) || defined(__arm64__)
++        __asm__ volatile("yield":::"memory");
++#endif
++    }
++    return false;
++}
++static bool actual_snapshot(const struct v169_platform_ref *ref,
++    struct v169_result *snapshot,enum vg2_result *status)
++{
++    for(unsigned i=0;i<V171_MAX_HINT_TRIES;i++){
++        *status=v169_result_query(ref,snapshot);
++        /* AGAIN with a zeroed output means the API lock was busy. A pending
++         * initialized session has a nonzero actual clock sample instead. */
++        if(*status!=VG2_AGAIN||snapshot->sampled_at_us)return true;
++        uint32_t unused=0;if(!unlocked_hint(ref,&unused))return false;
++    }
++    return false;
++}
++static const char *stage_name(enum v169_stage stage)
++{
++    static const char *const names[]={"new","wait-source","register","qmp-open",
++        "prepare","smmu-leaves","post-capture","map","irq","bind-p2","p2",
++        "ack-observed","failed"};
++    return (unsigned)stage<sizeof(names)/sizeof(names[0])?names[(unsigned)stage]:"invalid";
++}
++static void report(const struct v169_result *r,enum vg2_result worker_result,unsigned steps)
++{
++    char boot[37];
++    if(!boot_printed&&actual_boot_uuid(boot)){
++        printf("VENUS GMU171: boot=%s\n",boot);boot_printed=true;
++    }
++    printf("VENUS GMU171: result=%s driver=%s stage=%s power=%u p2=%u steps=%u write-attempts=%u scopes=%u source-us=%llu retained=%u fw-init=%u fresh-ack=%u renderer=0\n",
++        vg2_result_name(worker_result),vg2_result_name(r->result),stage_name(r->stage),
++        (unsigned)r->power_state,(unsigned)r->p2_state,steps,r->writes,r->scopes,
++        r->sampled_at_us,r->mappings_retained,r->firmware_init_observed,r->fresh_version_ack);
++    if(r->dt_source_chipid)printf("VENUS GMU171: dt-source-chipid=0x%08x\n",r->dt_source_chipid);
++    if(r->ownership_epoch&&r->run_nonce)printf("VENUS GMU171: epoch=%llu nonce=%llu\n",r->ownership_epoch,r->run_nonce);
++    if(r->post_sampled_at_us)printf("VENUS GMU171: confirmed-reset=%u post-source-us=%llu\n",
++        r->confirmed_reset,r->post_sampled_at_us);
++    if(r->fresh_version_ack)printf("VENUS GMU171: ack-version=0x%08x\n",r->ack_version);
++}
++static enum vg2_result wait_without_scope(uint32_t delay,uint64_t *previous,uint64_t end)
++{
++    if(!delay)return VG2_OK;
++    if(delay>250000u)return VG2_ARGUMENT;
++    enum vg2_result r=clock_check(previous,end);if(r!=VG2_OK)return r;
++    uint64_t wake=*previous+delay;
++    if(wake<*previous||wake>end)wake=end;
++    if(wake>UINT64_MAX/1000u)return VG2_RANGE;
++    uint64_t absolute=0;nanoseconds_to_absolutetime(wake*1000u,&absolute);
++    if(assert_wait_deadline((event_t)&wait_event,THREAD_UNINT,absolute)==THREAD_WAITING)
++        (void)thread_block(THREAD_CONTINUE_NULL);
++    return clock_check(previous,end);
++}
++static void worker(void *argument,wait_result_t wait_result)
++{
++    (void)argument;(void)wait_result;
++    const struct v169_platform_ref *ref=NULL;
++    struct v169_result snapshot={0};
++    enum vg2_result result=v169_xnu_start(true,&ref);
++    unsigned steps=0;uint64_t previous=0,end=0;uint32_t delay=0;
++    if(!ref){ /* A rejected default gate cannot own a driver scope. */
++        printf("VENUS GMU171: no-driver-ref result=%s renderer=0\n",vg2_result_name(result));
++        goto done;
++    }
++    if(!unlocked_hint(ref,&delay))goto done;
++    if(!now_us(&previous)||previous>UINT64_MAX-V171_MAX_US)result=VG2_CLOCK;
++    else end=previous+V171_MAX_US;
++    enum v169_stage last_stage=V169_NEW;
++    while(result==VG2_AGAIN&&steps<V171_MAX_STEPS){
++        enum vg2_result query=VG2_STATE;
++        if(!actual_snapshot(ref,&snapshot,&query))goto done;
++        if(query!=VG2_OK&&query!=VG2_AGAIN){result=query;break;}
++        if(!unlocked_hint(ref,&delay))goto done;
++        if(snapshot.stage!=last_stage){
++            printf("VENUS GMU171: stage=%s source-us=%llu\n",stage_name(snapshot.stage),snapshot.sampled_at_us);
++            last_stage=snapshot.stage;
++        }
++        result=clock_check(&previous,end);if(result!=VG2_OK)break;
++        result=v169_xnu_step(ref);++steps;
++        if(!unlocked_hint(ref,&delay))goto done;
++        if(result==VG2_AGAIN){
++            enum vg2_result waited=wait_without_scope(delay,&previous,end);
++            if(waited!=VG2_OK){result=waited;break;}
++        }
++    }
++    if(result==VG2_AGAIN)result=VG2_LIMIT;
++    if(!unlocked_hint(ref,&delay))goto done;
++    {
++        enum vg2_result query=VG2_STATE;
++        if(!actual_snapshot(ref,&snapshot,&query))goto done;
++        if(query==VG2_AGAIN&&result==VG2_OK)result=VG2_STATE;
++        if(query!=VG2_OK&&query!=VG2_AGAIN)result=query;
++        if(!unlocked_hint(ref,&delay))goto done;
++        if(result==VG2_OK&&(snapshot.stage!=V169_ACK_OBSERVED||
++            !snapshot.firmware_init_observed||!snapshot.fresh_version_ack||!snapshot.ack_version))result=VG2_STATE;
++        report(&snapshot,result,steps);
++    }
++done:
++    (void)thread_terminate(current_thread());
++}
++void venus_gmu_worker_init(void);
++void venus_gmu_worker_init(void)
++{
++    if(!enabled())return;
++    unsigned expected=0;
++    if(!__atomic_compare_exchange_n(&attempted,&expected,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;
++    thread_t thread;
++    kern_return_t r=kernel_thread_start(worker,NULL,&thread);
++    if(r==KERN_SUCCESS)thread_deallocate(thread);
++    else printf("VENUS GMU171: worker-start-failed=%d no-retry=1\n",r);
++}
++#endif

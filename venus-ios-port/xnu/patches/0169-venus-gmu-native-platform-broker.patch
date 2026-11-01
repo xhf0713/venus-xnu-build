@@ -1,0 +1,1606 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -123,6 +123,9 @@
+ bsd/dev/venus_gpu/venus_gmu_transport_rsc.c	standard
+ bsd/dev/venus_gpu/venus_gmu_bootstrap_rsc.c	standard
+ bsd/dev/venus_gpu/venus_gmu_firmware_source.c	standard
++bsd/dev/venus_gpu/venus_gmu_native_decode.c	standard
++bsd/dev/venus_gpu/venus_gmu_native_source.c	standard
++bsd/dev/venus_gpu/venus_gmu_platform.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies_xnu.c	standard
+ bsd/dev/venus_gpu/venus_gmu_readonly.c	standard
+--- a/bsd/dev/venus_gpu/venus_gmu_dependencies_xnu.c
++++ b/bsd/dev/venus_gpu/venus_gmu_dependencies_xnu.c
+@@ -3,6 +3,7 @@
+ #include "venus_gmu_dependencies.h"
+ #include "venus_gmu_transports.h"
+ #include "venus_gmu_bootstrap.h"
++#include "venus_gmu_platform.h"
+ #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(VENUS_DEPENDENCIES_HOST_TEST)
+ #ifdef VENUS_DEPENDENCIES_HOST_TEST
+ #include "venus_dependencies_test_shim.h"
+@@ -170,6 +171,8 @@
+     if(!required||(required&~127u))return VG2_ARGUMENT;
+     struct v163_scope_view view={0};enum vg2_result r=query(ref,scope,session,id,live,&view,end);
+     if(r!=VG2_OK)return r;
++    if(required&(V164_GMU_HUB|V164_SMMU_BUS))
++        return v169_observed_dependencies(ref,scope,session,id,live,required,out,end);
+     return v167_observed_dependencies(ref,scope,session,id,live,required,out,end);
+ }
+ enum vg2_result v164_v161_dependencies(void *context,const void *scope,
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_native_decode.c
+@@ -0,0 +1,116 @@
++#include "venus_gmu_native_source.h"
++#include "venus_gmu_native_schema.h"
++#define MAX_DEPTH 32u
++#define MAX_PATH 512u
++#define MAX_TOKENS 131072u
++static void zero(void *p,size_t n)
++{ uint8_t *b=p;for(size_t i=0;i<n;i++)b[i]=0; }
++static bool equal(const uint8_t *a,const uint8_t *b,size_t n)
++{ for(size_t i=0;i<n;i++)if(a[i]!=b[i])return false;return true; }
++static uint32_t be32(const uint8_t *p)
++{ return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3]; }
++static uint64_t be64(const uint8_t *p)
++{ return ((uint64_t)be32(p)<<32)|be32(p+4); }
++static bool span(size_t size,size_t off,size_t bytes)
++{ return off<=size&&bytes<=size-off; }
++static bool same_text(const char *a,const char *b)
++{ while(*a&&*a==*b){a++;b++;}return *a==*b; }
++static bool overlap(uint32_t a,uint32_t n,uint32_t b,uint32_t m)
++{ return n&&m&&(a<=b?b-a<n:a-b<m); }
++static struct venus_range range32(const uint8_t *p)
++{ return (struct venus_range){be32(p),be32(p+4)}; }
++enum vg2_result v169_native_decode(const uint8_t *bytes,size_t size,struct v169_native_profile *out)
++{
++    uint32_t stack[MAX_DEPTH]={0},depth=0,path_len=0,tokens=0;
++    bool children[MAX_DEPTH]={0},root_seen=false,root_closed=false,ended=false;
++    char path[MAX_PATH]={0};
++    const uint8_t *fields[V169_NATIVE_FIELDS]={0};
++    if(out)zero(out,sizeof(*out));
++    if(!bytes||!out)return VG2_ARGUMENT;
++    if(size<40u||size>1048576u)return VG2_RANGE;
++    if(be32(bytes)!=0xd00dfeedu||be32(bytes+4)!=size||be32(bytes+20)!=17u||be32(bytes+24)>17u)
++        return VG2_FORMAT;
++    uint32_t structure=be32(bytes+8),strings=be32(bytes+12),reserve=be32(bytes+16);
++    uint32_t strings_size=be32(bytes+32),structure_size=be32(bytes+36);
++    if(structure<40u||strings<40u||reserve<40u||(structure&3u)||(reserve&7u)||
++        !structure_size||!strings_size||!span(size,structure,structure_size)||!span(size,strings,strings_size)||
++        overlap(structure,structure_size,strings,strings_size))return VG2_RANGE;
++    uint32_t reserved_end=reserve;
++    for(unsigned i=0;;i++){
++        if(i>=128u||!span(size,reserved_end,16u))return VG2_RANGE;
++        uint64_t base=be64(bytes+reserved_end),count=be64(bytes+reserved_end+8u);reserved_end+=16u;
++        if(!base&&!count)break;
++        if(!count||base>UINT64_MAX-count)return VG2_RANGE;
++    }
++    if(overlap(reserve,reserved_end-reserve,structure,structure_size)||
++        overlap(reserve,reserved_end-reserve,strings,strings_size))return VG2_OVERLAP;
++    uint32_t at=structure,end=structure+structure_size;
++    while(at<end){
++        if(++tokens>MAX_TOKENS||!span(end,at,4u))return VG2_LIMIT;
++        uint32_t token=be32(bytes+at);at+=4u;
++        if(token==1u){
++            if(root_closed||depth==MAX_DEPTH)return VG2_FORMAT;
++            uint32_t name=at,length=0;
++            while(at<end&&bytes[at]){
++                uint8_t ch=bytes[at++];if(++length>127u||ch<' '||ch>'~'||ch=='/')return VG2_FORMAT;
++            }
++            if(at>=end)return VG2_FORMAT;
++            ++at;if(at>UINT32_MAX-3u)return VG2_RANGE;at=(at+3u)&~3u;if(at>end)return VG2_RANGE;
++            stack[depth]=path_len;children[depth]=false;
++            if(!depth){
++                if(root_seen||length)return VG2_FORMAT;
++                root_seen=true;path[0]='/';path[1]=0;path_len=1u;
++            }else{
++                if(!length)return VG2_FORMAT;children[depth-1u]=true;
++                uint32_t slash=path_len>1u?1u:0u;
++                if(length+slash>=MAX_PATH-path_len)return VG2_RANGE;
++                if(slash)path[path_len++]='/';
++                for(uint32_t i=0;i<length;i++)path[path_len++]=(char)bytes[name+i];path[path_len]=0;
++            }
++            ++depth;
++        }else if(token==2u){
++            if(!depth)return VG2_FORMAT;
++            path_len=stack[--depth];path[path_len]=0;if(!depth)root_closed=true;
++        }else if(token==3u){
++            if(!depth||children[depth-1u]||!span(end,at,8u))return VG2_FORMAT;
++            uint32_t length=be32(bytes+at),name=be32(bytes+at+4u);at+=8u;
++            if(!span(end,at,length)||name>=strings_size)return VG2_RANGE;
++            uint32_t finish=name;
++            while(finish<strings_size&&bytes[strings+finish]){
++                if(finish-name>=127u)return VG2_FORMAT;++finish;
++            }
++            if(finish==name||finish==strings_size)return VG2_FORMAT;
++            const char *property=(const char *)(bytes+strings+name);
++            for(uint32_t i=0;i<V169_NATIVE_FIELDS;i++){
++                const struct v169_schema *s=&native_schema[i];
++                if(!same_text(path,s->path)||!same_text(property,s->property))continue;
++                if(fields[i])return VG2_FORMAT;
++                if(length!=s->size||!equal(bytes+at,s->bytes,length))return VG2_POLICY;
++                fields[i]=bytes+at;
++            }
++            if(length>UINT32_MAX-at-3u)return VG2_RANGE;at=(at+length+3u)&~3u;
++            if(at>end)return VG2_RANGE;
++        }else if(token==4u){
++            /* NOP is allowed between structured tokens, never read as data. */
++        }else if(token==9u){
++            if(!root_seen||!root_closed||depth||at!=end)return VG2_FORMAT;
++            ended=true;break;
++        }else return VG2_FORMAT;
++    }
++    if(!ended)return VG2_FORMAT;
++    for(uint32_t i=0;i<V169_NATIVE_FIELDS;i++)if(!fields[i])return VG2_MISSING;
++    out->dt_chipid=be32(fields[F_CHIPID]);out->hfi_intid=be32(fields[F_GMU_IRQ]+4u)+32u;
++    out->ao_intid=be32(fields[F_GMU_IRQ]+16u)+32u;out->ddr_type=be32(fields[F_DDR_TYPE]);
++    out->speedbin=be32(fields[F_SPEEDBIN]);out->default_level=be32(fields[F_DEFAULT_LEVEL]);
++    out->default_gpu_hz=be32(fields[F_DEFAULT_FREQ]);out->ddr_min_index=be32(fields[F_DEFAULT_BW_MIN]);
++    if(out->ddr_min_index>=native_schema[F_DDR_TABLE].size/4u){zero(out,sizeof(*out));return VG2_RANGE;}
++    out->ddr_min_kBps=be32(fields[F_DDR_TABLE]+4u*out->ddr_min_index);
++    out->gpu=range32(fields[F_GPU_REG]);out->rscc=range32(fields[F_GPU_REG]+16u);
++    out->rdpm_cx=range32(fields[F_GPU_REG]+40u);out->gmu=range32(fields[F_GMU_REG]);
++    out->pdc=range32(fields[F_GMU_REG]+8u);out->gpucc=range32(fields[F_GPUCC]);
++    out->gcc=range32(fields[F_GCC]);out->smmu=range32(fields[F_SM_REG]);
++    out->tcu=range32(fields[F_SM_REG]+8u);out->gicd=range32(fields[F_GIC]);
++    out->cx_gdsc=be32(fields[F_CX_GDSC]);out->cx_status=be32(fields[F_CX_HW]);
++    out->gx_gdsc=be32(fields[F_GX_GDSC]);out->gx_clamp=be32(fields[F_GX_CLAMP]);
++    out->checked_fields=V169_NATIVE_FIELDS;return VG2_OK;
++}
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_native_schema.h
+@@ -0,0 +1,78 @@
++/* Generated from exact current Venus DT SHA293dfa...ead90. Address/IRQ/clock profile only; no personal identifiers or firmware. */
++#ifndef VENUS_GMU_NATIVE_SCHEMA169_H
++#define VENUS_GMU_NATIVE_SCHEMA169_H
++enum v169_field { F_GPU_REG,F_CHIPID,F_GPU_IRQ,F_GPU_CLOCKS,F_GMU_REG,F_GMU_IRQ,F_GMU_CLOCKS,F_GMU_CLOCK_NAMES,F_SM_REG,F_SM_CLOCKS,F_SM_CLOCK_NAMES,F_SM_ACTLR,F_SM_SKIP,F_SM_SPLIT,F_SM_THREE,F_SM_COHERENT,F_SM_GMU_ROUTE,F_GPUCC,F_GCC,F_GIC,F_GIC_COMPAT,F_CX_GDSC,F_CX_WAIT,F_CX_TIMEOUT,F_CX_PARENT,F_GX_GDSC,F_CX_HW,F_GX_CLAMP,F_DDR_TYPE,F_DDR_TABLE,F_SPEEDBIN,F_DEFAULT_LEVEL,F_DEFAULT_REG,F_DEFAULT_FREQ,F_DEFAULT_BW_MIN, V169_NATIVE_FIELDS };
++struct v169_schema { const char *path,*property; const uint8_t *bytes; uint32_t size; };
++static const uint8_t expected_0[]={0x03,0xd0,0x00,0x00,0x00,0x04,0x00,0x00,0x03,0xd6,0x10,0x00,0x00,0x00,0x08,0x00,0x03,0xde,0x00,0x00,0x00,0x01,0x00,0x00,0x03,0xd8,0xb0,0x00,0x00,0x00,0x20,0x00,0x06,0x90,0x00,0x00,0x00,0x08,0x00,0x00,0x00,0x63,0x40,0x00,0x00,0x00,0x10,0x00,0x00,0x63,0x60,0x00,0x00,0x00,0x10,0x00};
++static const uint8_t expected_1[]={0x06,0x06,0x00,0x01};
++static const uint8_t expected_2[]={0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x2c,0x00,0x00,0x00,0x04};
++static const uint8_t expected_3[]={0x00,0x00,0x00,0x2e,0x00,0x00,0x00,0x2f,0x00,0x00,0x00,0x2e,0x00,0x00,0x00,0x30,0x00,0x00,0x00,0x32,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x32,0x00,0x00,0x00,0x04,0x00,0x00,0x00,0x32,0x00,0x00,0x00,0x10,0x00,0x00,0x00,0x32,0x00,0x00,0x00,0x12,0x00,0x00,0x00,0x32,0x00,0x00,0x00,0x14,0x00,0x00,0x00,0x2b,0x00,0x00,0x00,0x00};
++static const uint8_t expected_4[]={0x03,0xd6,0xa0,0x00,0x00,0x03,0x40,0x00,0x0b,0x29,0x00,0x00,0x00,0x01,0x00,0x00};
++static const uint8_t expected_5[]={0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x30,0x00,0x00,0x00,0x04,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x31,0x00,0x00,0x00,0x04};
++static const uint8_t expected_6[]={0x00,0x00,0x00,0x32,0x00,0x00,0x00,0x04,0x00,0x00,0x00,0x32,0x00,0x00,0x00,0x0a,0x00,0x00,0x00,0x2e,0x00,0x00,0x00,0x1b,0x00,0x00,0x00,0x2e,0x00,0x00,0x00,0x2f,0x00,0x00,0x00,0x32,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x32,0x00,0x00,0x00,0x14,0x00,0x00,0x00,0x2b,0x00,0x00,0x00,0x00};
++static const uint8_t expected_7[]={0x67,0x6d,0x75,0x5f,0x63,0x6c,0x6b,0x00,0x63,0x78,0x6f,0x5f,0x63,0x6c,0x6b,0x00,0x61,0x78,0x69,0x5f,0x63,0x6c,0x6b,0x00,0x6d,0x65,0x6d,0x6e,0x6f,0x63,0x5f,0x63,0x6c,0x6b,0x00,0x61,0x68,0x62,0x5f,0x63,0x6c,0x6b,0x00,0x68,0x75,0x62,0x5f,0x63,0x6c,0x6b,0x00,0x61,0x70,0x62,0x5f,0x70,0x63,0x6c,0x6b,0x00};
++static const uint8_t expected_8[]={0x03,0xda,0x00,0x00,0x00,0x02,0x00,0x00,0x03,0xdc,0x20,0x00,0x00,0x00,0x00,0x20};
++static const uint8_t expected_9[]={0x00,0x00,0x00,0x2e,0x00,0x00,0x00,0x2f,0x00,0x00,0x00,0x2e,0x00,0x00,0x00,0x30,0x00,0x00,0x00,0x32,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x32,0x00,0x00,0x00,0x10,0x00,0x00,0x00,0x32,0x00,0x00,0x00,0x04,0x00,0x00,0x00,0x32,0x00,0x00,0x00,0x14,0x00,0x00,0x00,0x32,0x00,0x00,0x00,0x12};
++static const uint8_t expected_10[]={0x67,0x63,0x63,0x5f,0x67,0x70,0x75,0x5f,0x6d,0x65,0x6d,0x6e,0x6f,0x63,0x5f,0x67,0x66,0x78,0x00,0x67,0x63,0x63,0x5f,0x67,0x70,0x75,0x5f,0x73,0x6e,0x6f,0x63,0x5f,0x64,0x76,0x6d,0x5f,0x67,0x66,0x78,0x00,0x67,0x70,0x75,0x5f,0x63,0x63,0x5f,0x61,0x68,0x62,0x00,0x67,0x70,0x75,0x5f,0x63,0x63,0x5f,0x68,0x6c,0x6f,0x73,0x31,0x5f,0x76,0x6f,0x74,0x65,0x5f,0x67,0x70,0x75,0x5f,0x73,0x6d,0x6d,0x75,0x5f,0x63,0x6c,0x6b,0x00,0x67,0x70,0x75,0x5f,0x63,0x63,0x5f,0x63,0x78,0x5f,0x67,0x6d,0x75,0x5f,0x63,0x6c,0x6b,0x00,0x67,0x70,0x75,0x5f,0x63,0x63,0x5f,0x68,0x75,0x62,0x5f,0x63,0x78,0x5f,0x69,0x6e,0x74,0x5f,0x63,0x6c,0x6b,0x00,0x67,0x70,0x75,0x5f,0x63,0x63,0x5f,0x68,0x75,0x62,0x5f,0x61,0x6f,0x6e,0x5f,0x63,0x6c,0x6b,0x00};
++static const uint8_t expected_11[]={0x00,0x00,0x00,0x00,0x00,0x00,0x04,0x00,0x00,0x00,0x03,0x2b,0x00,0x00,0x00,0x01,0x00,0x00,0x04,0x00,0x00,0x00,0x03,0x2b,0x00,0x00,0x00,0x02,0x00,0x00,0x04,0x00,0x00,0x00,0x03,0x2b,0x00,0x00,0x00,0x04,0x00,0x00,0x04,0x00,0x00,0x00,0x03,0x2b,0x00,0x00,0x00,0x05,0x00,0x00,0x04,0x00,0x00,0x00,0x03,0x2b,0x00,0x00,0x00,0x07,0x00,0x00,0x04,0x00,0x00,0x00,0x03,0x2b};
++static const uint8_t expected_12[]={0};
++static const uint8_t expected_13[]={0};
++static const uint8_t expected_14[]={0};
++static const uint8_t expected_15[]={0};
++static const uint8_t expected_16[]={0x00,0x00,0x00,0xeb,0x00,0x00,0x00,0x05,0x00,0x00,0x04,0x00};
++static const uint8_t expected_17[]={0x03,0xd9,0x00,0x00,0x00,0x00,0x90,0x00};
++static const uint8_t expected_18[]={0x00,0x10,0x00,0x00,0x00,0x1f,0x00,0x00};
++static const uint8_t expected_19[]={0x17,0xa0,0x00,0x00,0x00,0x01,0x00,0x00,0x17,0xa6,0x00,0x00,0x00,0x10,0x00,0x00};
++static const uint8_t expected_20[]={0x61,0x72,0x6d,0x2c,0x67,0x69,0x63,0x2d,0x76,0x33,0x00};
++static const uint8_t expected_21[]={0x03,0xd9,0x10,0x6c,0x00,0x00,0x00,0x04};
++static const uint8_t expected_22[]={0x00,0x00,0x00,0x08};
++static const uint8_t expected_23[]={0x00,0x00,0x01,0xf4};
++static const uint8_t expected_24[]={0x00,0x00,0x00,0x1f};
++static const uint8_t expected_25[]={0x03,0xd9,0x10,0x0c,0x00,0x00,0x00,0x04};
++static const uint8_t expected_26[]={0x03,0xd9,0x15,0x40,0x00,0x00,0x00,0x04};
++static const uint8_t expected_27[]={0x03,0xd9,0x15,0x8c,0x00,0x00,0x00,0x04};
++static const uint8_t expected_28[]={0x00,0x00,0x00,0x08};
++static const uint8_t expected_29[]={0x00,0x00,0x00,0x00,0x00,0x0b,0xeb,0xc2,0x00,0x1a,0xe1,0xb6,0x00,0x20,0x9a,0x8e,0x00,0x28,0x97,0x3c,0x00,0x2d,0xc6,0xc0,0x00,0x3c,0x9e,0x30,0x00,0x5c,0xaf,0x6a,0x00,0x65,0xce,0x03,0x00,0x7c,0xb1,0x63,0x00,0xa3,0x14,0x0c,0x00,0xbe,0x7f,0x17};
++static const uint8_t expected_30[]={0x00,0x00,0x00,0x00};
++static const uint8_t expected_31[]={0x00,0x00,0x00,0x09};
++static const uint8_t expected_32[]={0x00,0x00,0x00,0x09};
++static const uint8_t expected_33[]={0x12,0xc6,0x84,0xc0};
++static const uint8_t expected_34[]={0x00,0x00,0x00,0x02};
++static const struct v169_schema native_schema[V169_NATIVE_FIELDS]={
++    {"/soc/qcom,kgsl-3d0@3d00000","reg",expected_0,56u},
++    {"/soc/qcom,kgsl-3d0@3d00000","qcom,chipid",expected_1,4u},
++    {"/soc/qcom,kgsl-3d0@3d00000","interrupts",expected_2,12u},
++    {"/soc/qcom,kgsl-3d0@3d00000","clocks",expected_3,64u},
++    {"/soc/qcom,gmu@3d69000","reg",expected_4,16u},
++    {"/soc/qcom,gmu@3d69000","interrupts",expected_5,24u},
++    {"/soc/qcom,gmu@3d69000","clocks",expected_6,56u},
++    {"/soc/qcom,gmu@3d69000","clock-names",expected_7,60u},
++    {"/soc/kgsl-smmu@3da0000","reg",expected_8,16u},
++    {"/soc/kgsl-smmu@3da0000","clocks",expected_9,56u},
++    {"/soc/kgsl-smmu@3da0000","clock-names",expected_10,141u},
++    {"/soc/kgsl-smmu@3da0000","qcom,actlr",expected_11,72u},
++    {"/soc/kgsl-smmu@3da0000","qcom,skip-init",expected_12,0u},
++    {"/soc/kgsl-smmu@3da0000","qcom,split-tables",expected_13,0u},
++    {"/soc/kgsl-smmu@3da0000","qcom,use-3-lvl-tables",expected_14,0u},
++    {"/soc/kgsl-smmu@3da0000","dma-coherent",expected_15,0u},
++    {"/soc/qcom,gmu@3d69000","iommus",expected_16,12u},
++    {"/soc/qcom,gpucc@3d90000","reg",expected_17,8u},
++    {"/soc/qcom,gcc@100000","reg",expected_18,8u},
++    {"/soc/interrupt-controller@17a00000","reg",expected_19,16u},
++    {"/soc/interrupt-controller@17a00000","compatible",expected_20,11u},
++    {"/soc/qcom,gdsc@3d9106c","reg",expected_21,8u},
++    {"/soc/qcom,gdsc@3d9106c","qcom,clk-dis-wait-val",expected_22,4u},
++    {"/soc/qcom,gdsc@3d9106c","qcom,gds-timeout",expected_23,4u},
++    {"/soc/qcom,gdsc@3d9106c","parent-supply",expected_24,4u},
++    {"/soc/qcom,gdsc@3d9100c","reg",expected_25,8u},
++    {"/soc/syscon@3d91540","reg",expected_26,8u},
++    {"/soc/syscon@3d9158c","reg",expected_27,8u},
++    {"/memory","ddr_device_type",expected_28,4u},
++    {"/soc/qcom,kgsl-3d0@3d00000","qcom,bus-table-ddr8",expected_29,48u},
++    {"/soc/qcom,kgsl-3d0@3d00000/qcom,gpu-pwrlevel-bins/qcom,gpu-pwrlevels-0","qcom,speed-bin",expected_30,4u},
++    {"/soc/qcom,kgsl-3d0@3d00000/qcom,gpu-pwrlevel-bins/qcom,gpu-pwrlevels-0","qcom,initial-pwrlevel",expected_31,4u},
++    {"/soc/qcom,kgsl-3d0@3d00000/qcom,gpu-pwrlevel-bins/qcom,gpu-pwrlevels-0/qcom,gpu-pwrlevel@9","reg",expected_32,4u},
++    {"/soc/qcom,kgsl-3d0@3d00000/qcom,gpu-pwrlevel-bins/qcom,gpu-pwrlevels-0/qcom,gpu-pwrlevel@9","qcom,gpu-freq",expected_33,4u},
++    {"/soc/qcom,kgsl-3d0@3d00000/qcom,gpu-pwrlevel-bins/qcom,gpu-pwrlevels-0/qcom,gpu-pwrlevel@9","qcom,bus-min-ddr8",expected_34,4u},
++};
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_native_source.c
+@@ -0,0 +1,58 @@
++/* Native device-tree source only. No peripheral map/read/write or boot caller. */
++#include "venus_gmu_native_source.h"
++#include "venus_sha256.h"
++#ifdef V169_HOST_TEST
++#include "v169_test_shim.h"
++#else
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#endif
++struct v169_native_ref { uint32_t source; };
++static const struct v169_native_ref private_ref={169u};
++static const uint8_t expected_sha[32]={0x29,0x3d,0xfa,0x10,0x58,0xc1,0xe5,0xb1,
++    0x1f,0x70,0x7e,0x51,0x04,0xaa,0xd2,0x82,0x8e,0x84,0x94,0x4d,0x15,0xab,0xae,0x47,
++    0x17,0x2c,0x23,0x96,0xb1,0x4e,0xad,0x90};
++static struct {
++    uint32_t state;
++    enum vg2_result failure;
++    uint8_t bytes[V169_NATIVE_DT_BYTES],sha[32];
++    struct v169_native_profile profile;
++} native;
++static bool same(const uint8_t *a,const uint8_t *b,size_t n)
++{ for(size_t i=0;i<n;i++)if(a[i]!=b[i])return false;return true; }
++static enum vg2_result fail(enum vg2_result r)
++{ native.failure=r;__atomic_store_n(&native.state,3u,__ATOMIC_RELEASE);return r; }
++enum vg2_result v169_xnu_native_get(bool enabled,const struct v169_native_ref **out)
++{
++    unsigned venus=0,driver=0,diagnostic=0;
++    if(out)*out=NULL;
++    if(!enabled)return VG2_DISABLED;
++    (void)PE_parse_boot_argn("venus",&venus,sizeof(venus));
++    (void)PE_parse_boot_argn("venusgmu",&driver,sizeof(driver));
++    (void)PE_parse_boot_argn("venusgmuread",&diagnostic,sizeof(diagnostic));
++    if(venus!=1u||driver!=1u||diagnostic)return VG2_DISABLED;
++    if(!out)return VG2_ARGUMENT;
++    unsigned state=__atomic_load_n(&native.state,__ATOMIC_ACQUIRE);
++    if(state==2u){*out=&private_ref;return VG2_OK;}
++    if(state==3u)return native.failure;
++    unsigned empty=0;
++    if(!__atomic_compare_exchange_n(&native.state,&empty,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return VG2_AGAIN;
++    DTEntry entry=NULL;const void *property=NULL;unsigned int bytes=0;
++    if(SecureDTLookupEntry(NULL,V169_NATIVE_ADT_NODE,&entry)!=kSuccess||!entry||
++        SecureDTGetProperty(entry,V169_NATIVE_ADT_PROPERTY,&property,&bytes)!=kSuccess||!property)return fail(VG2_MISSING);
++    if(bytes!=sizeof(native.bytes))return fail(VG2_RANGE);
++    const uint8_t *source=property;
++    for(size_t i=0;i<sizeof(native.bytes);i++)native.bytes[i]=source[i];
++    if(!vg2_sha256(native.bytes,sizeof(native.bytes),native.sha)||!same(native.sha,expected_sha,32))return fail(VG2_HASH);
++    enum vg2_result r=v169_native_decode(native.bytes,sizeof(native.bytes),&native.profile);
++    if(r!=VG2_OK)return fail(r);
++    __atomic_store_n(&native.state,2u,__ATOMIC_RELEASE);*out=&private_ref;return VG2_OK;
++}
++enum vg2_result v169_native_query(const struct v169_native_ref *ref,
++    const struct v169_native_profile **profile,uint8_t sha[32])
++{
++    if(profile)*profile=NULL;if(sha)for(unsigned i=0;i<32;i++)sha[i]=0;
++    if(!profile||!sha||ref!=&private_ref)return VG2_ARGUMENT;
++    if(__atomic_load_n(&native.state,__ATOMIC_ACQUIRE)!=2u)return VG2_MISSING;
++    *profile=&native.profile;for(unsigned i=0;i<32;i++)sha[i]=native.sha[i];return VG2_OK;
++}
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_native_source.h
+@@ -0,0 +1,29 @@
++#ifndef VENUS_GMU_NATIVE_SOURCE169_H
++#define VENUS_GMU_NATIVE_SOURCE169_H
++#include "venus_gmu_contract.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define V169_NATIVE_DT_BYTES 776903u
++#define V169_NATIVE_ADT_NODE "/venus-gmu-platform"
++#define V169_NATIVE_ADT_PROPERTY "native-dtb"
++struct v169_native_ref;
++struct v169_native_profile {
++    uint32_t dt_chipid, hfi_intid, ao_intid, ddr_type, speedbin;
++    uint32_t default_level, default_gpu_hz, ddr_min_index, ddr_min_kBps;
++    struct venus_range gpu, gmu, gpucc, gcc, rscc, pdc, smmu, tcu, gicd, rdpm_cx;
++    uint64_t cx_gdsc, cx_status, gx_gdsc, gx_clamp;
++    uint32_t checked_fields;
++};
++/* Exact native DT capture supplied in this boot's ADT, not a runtime silicon
++ * measurement. Only the actual private source reader mints a reference. */
++enum vg2_result v169_xnu_native_get(bool enabled,const struct v169_native_ref **);
++enum vg2_result v169_native_query(const struct v169_native_ref *,
++    const struct v169_native_profile **,uint8_t sha256[32]);
++/* Pure bounded parser. Output is data only and cannot mint a source ref.
++ * The actual source reader separately verifies the full exact SHA/length. */
++enum vg2_result v169_native_decode(const uint8_t *,size_t,struct v169_native_profile *);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.c
+@@ -0,0 +1,983 @@
++/*169 actual composite backend. Hardware authority remains with real private
++ * 163/165/167 providers. This file owns the source-limited post-prepare leaves,
++ * native161 callbacks and the whole162 execution lease. No automatic entry. */
++#include "venus_gmu_platform.h"
++#include "venus_gmu_native_source.h"
++#include "venus_gmu_firmware_source.h"
++#include "venus_gmu_bootstrap.h"
++#include "venus_gmu_smmu.h"
++#include "venus_gmu_transports.h"
++#include "venus_sha256.h"
++#include <dev/venus_gpu_votes/venus_gmu_votes.h>
++#ifdef V169_HOST_TEST
++#include "v169_platform_test_shim.h"
++#else
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <uuid/uuid.h>
++#include <mach/vm_param.h>
++#include <pexpert/pexpert.h>
++extern vm_offset_t ml_io_map(vm_offset_t,vm_size_t);
++extern vm_offset_t ml_io_map_with_prot(vm_offset_t,vm_size_t,vm_prot_t);
++#endif
++extern uuid_string_t bootsessionuuid_string;
++#define V169_SCOPE_COUNT (3u*VG2_P2_MAX_STEPS+1024u)
++#define V169_LOG_IOVA 0x60002000u
++#define V169_HFI_IOVA 0x60003000u
++#define V169_POST_CAPS (V164_GMU_HUB|V164_SMMU_BUS)
++#define V169_ALL_CAPS (V167_BOOTSTRAP_CAPS|V169_POST_CAPS)
++#define GPU UINT64_C(0x03d00000)
++#define CC UINT64_C(0x03d90000)
++#define GCC UINT64_C(0x00100000)
++#define WORD(x) (GPU+(uint64_t)(x)*4u)
++#define RESET_PA WORD(0x1f800)
++#define HFI_MASK_PA WORD(0x1f993)
++#define HFI_INFO_PA WORD(0x1f992)
++#define AO_MASK_PA WORD(0x23b06)
++#define AO_STATUS_PA WORD(0x23b05)
++#define POST_WORDS 22u
++#define V169_WAIT_US UINT64_C(120000000)
++#define V169_OPERATION_US UINT64_C(100000)
++/* Retained immutable provenance of the reviewed161 register-order program,
++ * checked by the build receipt against this incremental source. A plan hash
++ * never asserts execution; actual receipts are emitted only by161. */
++#include "venus_gmu_platform_plan.h"
++struct v169_platform_ref { uint32_t private_tag; };
++static const struct v169_platform_ref platform_ref={169u};
++enum token_kind { TOKEN_POWER=1, TOKEN_INTERNAL, TOKEN_P2, TOKEN_CHILD };
++struct v169_post_view { uint32_t raw[POST_WORDS];uint64_t sampled_at_us; };
++struct v169_token {
++    const struct v163_scope *canonical;
++    const struct v165_scope *mapping;
++    struct v169_token *parent;
++    struct v167_pin_view rails;
++    struct v169_post_view post;
++    uintptr_t thread;
++    uint64_t deadline,last_read_pa;
++    uint32_t active,kind,capabilities,last_read_value;
++    bool holds31,holds96,last_read_valid,child_used;
++};
++struct v169_window { uint64_t pa;uint32_t bytes;bool writable;vm_offset_t va; };
++static struct v169_context {
++    unsigned lifecycle,api_lock,stop;
++    enum vg2_result failure;
++    enum v169_stage stage;
++    struct vg2_p2 p2;
++    struct v161_session power;
++    struct v161_identity identity;
++    const struct v169_native_ref *native_ref;
++    const struct v169_native_profile *native;
++    const struct v168_firmware_ref *firmware_ref;
++    struct venus_blob firmware;
++    struct vg2_memory_plan plan;
++    const struct vgr_live_ref *live;
++    const struct vgr_report *resources;
++    const struct v163_root_ref *root;
++    const struct v167_ref *bootstrap;
++    const struct v164_ref *observation;
++    const struct v165_owned_ref *memory_owner;
++    struct vg2_runtime_evidence evidence;
++    struct v169_token *active_root,*active_child;
++    uint8_t native_digest[32],firmware_digest[32];
++    uint64_t last_us,wait_deadline,operation_deadline,leaf_started,post_sampled;
++    uint32_t token_count,writes,leaf_index,confirmed_reset;
++    bool leaf_written,post_owned,mapping_ready,irq_owned,reset_known;
++    struct v169_post_view first_post;
++    struct v165_fault_view faults;
++    struct v161_irq_receipt irq;
++    struct v169_window windows[9];
++} owner;
++static struct v169_token token_slots[V169_SCOPE_COUNT];
++static bool same(const void *aa,const void *bb,size_t n)
++{ const uint8_t *a=aa,*b=bb;for(size_t i=0;i<n;i++)if(a[i]!=b[i])return false;return true; }
++static bool id_same(const struct v161_identity *a,const struct v161_identity *b)
++{ return a&&b&&a->epoch==b->epoch&&a->run_nonce==b->run_nonce&&a->p2_session==b->p2_session&&
++    same(a->boot_id,b->boot_id,16)&&same(a->observation_digest,b->observation_digest,32); }
++static bool clock_us(void *context,uint64_t *out)
++{
++    uint64_t ns=0;(void)context;if(!out)return false;
++    absolutetime_to_nanoseconds(mach_absolute_time(),&ns);*out=ns/1000u;return *out!=0;
++}
++static enum vg2_result tick(uint64_t end)
++{
++    uint64_t now=0;if(!end||!clock_us(NULL,&now)||now<owner.last_us)return VG2_CLOCK;
++    owner.last_us=now;return now<end?VG2_OK:VG2_TIMEOUT;
++}
++static enum vg2_result poison(enum vg2_result r)
++{
++    if(r==VG2_OK||r==VG2_AGAIN)r=VG2_IO;
++    unsigned empty=0;
++    if(__atomic_compare_exchange_n(&owner.stop,&empty,(unsigned)r+1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))owner.failure=r;
++    owner.stage=V169_FAILED;return (enum vg2_result)(__atomic_load_n(&owner.stop,__ATOMIC_ACQUIRE)-1u);
++}
++static enum vg2_result stopped(void)
++{ unsigned code=__atomic_load_n(&owner.stop,__ATOMIC_ACQUIRE);return code?(enum vg2_result)(code-1u):VG2_OK; }
++static bool gates(bool enabled)
++{
++    static const char *const names[]={"venus","venusgmu","venusgpuobs","venusgmutransports",
++        "venusgmudependencies","venusgmubootstrap","venusgmummu"};
++    if(!enabled)return false;
++    for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++){
++        unsigned value=0;(void)PE_parse_boot_argn(names[i],&value,sizeof(value));if(value!=1u)return false;
++    }
++    unsigned diagnostic=0;(void)PE_parse_boot_argn("venusgmuread",&diagnostic,sizeof(diagnostic));return diagnostic==0;
++}
++static int hexchar(char c)
++{ if(c>='0'&&c<='9')return c-'0';if(c>='a'&&c<='f')return c-'a'+10;if(c>='A'&&c<='F')return c-'A'+10;return -1; }
++static bool actual_uuid(uint8_t out[16])
++{
++    char a[37],b[37];const volatile char *src=bootsessionuuid_string;
++    for(unsigned i=0;i<37u;i++)a[i]=src[i];__atomic_thread_fence(__ATOMIC_ACQUIRE);
++    for(unsigned i=0;i<37u;i++)b[i]=src[i];
++    if(!same(a,b,37)||a[36])return false;
++    unsigned j=0,any=0;
++    for(unsigned i=0;i<36u;){
++        if(i==8u||i==13u||i==18u||i==23u){if(a[i++]!='-')return false;continue;}
++        int high=hexchar(a[i++]),low=hexchar(a[i++]);if(high<0||low<0||j>=16u)return false;
++        out[j]=(uint8_t)((high<<4)|low);any|=out[j++];
++    }
++    return j==16u&&any!=0;
++}
++static bool known_token(const struct v169_token *t)
++{
++    uintptr_t p=(uintptr_t)t,a=(uintptr_t)&token_slots[0],b=(uintptr_t)&token_slots[V169_SCOPE_COUNT];
++    return p>=a&&p<b&&(p-a)%sizeof(token_slots[0])==0;
++}
++static enum vg2_result transport_guard(const struct v169_token *t,uint64_t end)
++{
++    if(!known_token(t)||!t->active||t->thread!=(uintptr_t)current_thread()||
++        (t!=owner.active_root&&t!=owner.active_child)||!end||end>t->deadline||
++        !__atomic_load_n(&owner.api_lock,__ATOMIC_ACQUIRE))return VG2_STALE;
++    enum vg2_result r=stopped();if(r!=VG2_OK)return r;
++    r=tick(end);if(r!=VG2_OK)return r;
++    if(t->parent&&(t->parent!=owner.active_root||!t->parent->active||t->parent->thread!=t->thread))return VG2_STALE;
++    struct v163_scope_view view={0};
++    r=v163_scope_query(t->canonical,&owner.power,&owner.identity,owner.live,&view,end);
++    if(r!=VG2_OK)return r;
++    if(view.root!=owner.root||view.resources!=owner.resources||view.live_resources!=owner.live||
++        !id_same(view.identity,&owner.identity))return VG2_STALE;
++    return tick(end);
++}
++static vm_offset_t mapped(uint64_t pa,bool write)
++{
++    if(pa&3u)return 0;
++    for(unsigned i=0;i<9u;i++){
++        const struct v169_window *w=&owner.windows[i];
++        if(w->va&&pa>=w->pa&&pa-w->pa<=w->bytes-4u&&(!write||w->writable))
++            return w->va+(vm_offset_t)(pa-w->pa);
++    }
++    return 0;
++}
++static bool raw_read(const struct v169_token *t,uint64_t pa,uint32_t *out,uint64_t end)
++{
++    vm_offset_t va;if(!out||transport_guard(t,end)!=VG2_OK||(va=mapped(pa,false))==0)return false;
++#ifdef V169_HOST_TEST
++    *out=v169_test_read32(va);
++#else
++    *out=*(const volatile uint32_t *)va;__asm__ volatile("dmb oshld":::"memory");
++#endif
++    return transport_guard(t,end)==VG2_OK;
++}
++static bool raw_write(const struct v169_token *t,uint64_t pa,uint32_t value,uint64_t end)
++{
++    vm_offset_t va;if(transport_guard(t,end)!=VG2_OK||(va=mapped(pa,true))==0)return false;
++    ++owner.writes;
++#ifdef V169_HOST_TEST
++    bool delivered=v169_test_write32(va,value);
++    if(!delivered){poison(VG2_IO);return false;}
++#else
++    __asm__ volatile("dmb oshst":::"memory");*(volatile uint32_t *)va=value;
++    __asm__ volatile("dsb osh":::"memory");
++#endif
++    enum vg2_result r=transport_guard(t,end);if(r!=VG2_OK){poison(r);return false;}return true;
++}
++static bool publish(void *context,const void *token,uint64_t end)
++{
++    if(context!=&owner||transport_guard(token,end)!=VG2_OK)return false;
++#ifdef V169_HOST_TEST
++    v169_test_barrier();
++#else
++    __asm__ volatile("dmb osh\n dsb osh":::"memory");
++#endif
++    return transport_guard(token,end)==VG2_OK;
++}
++static enum vg2_result map_windows(uint64_t end)
++{
++    /* Writable windows are additionally limited by per-stage exact policy.
++     * No SMMU alias is created here: all of its access stays inside165. */
++    static const struct v169_window windows[9]={
++        {0x03d68000u,0x38000u,true,0},{0x03d0c000u,0x4000u,true,0},
++        {0x00150000u,0x4000u,true,0},{0x00170000u,0x4000u,true,0},
++        {0x03dc0000u,0x4000u,false,0},{0x17a00000u,0x4000u,false,0},
++        {0x00634000u,0x4000u,true,0},{0x03de0000u,0x10000u,true,0},
++        {0x0b290000u,0x10000u,true,0}};
++    for(unsigned i=0;i<9u;i++){
++        enum vg2_result r=tick(end);if(r!=VG2_OK)return r;
++        owner.windows[i]=windows[i];
++        owner.windows[i].va=windows[i].writable?ml_io_map((vm_offset_t)windows[i].pa,windows[i].bytes):
++            ml_io_map_with_prot((vm_offset_t)windows[i].pa,windows[i].bytes,VM_PROT_READ);
++        r=tick(end);if(r!=VG2_OK)return r;if(!owner.windows[i].va)return VG2_MISSING;
++    }
++    return VG2_OK;
++}
++static bool branch_on(uint32_t v)
++{ return v!=UINT32_MAX&&(!(v&0x80000000u)||(v&0xf0000000u)==0x20000000u); }
++static enum vg2_result rails_capture(struct v169_token *t,uint64_t end)
++{
++    if(!owner.bootstrap)return VG2_MISSING;
++    enum vg2_result r=v167_pins_query(owner.bootstrap,t->canonical,&owner.power,&owner.identity,
++        owner.live,&t->rails,end);if(r!=VG2_OK)return r;
++    r=tick(end);if(r!=VG2_OK)return r;
++    if(t->rails.reference!=owner.bootstrap||t->rails.owner!=owner.root||
++        !id_same(t->rails.identity,&owner.identity)||t->rails.capabilities!=V167_BOOTSTRAP_CAPS||
++        !t->rails.sampled_at_us||t->rails.sampled_at_us>owner.last_us||
++        t->rails.gpll0_main_hz!=600000000u||t->rails.gpll0_div_hz!=300000000u||
++        !t->rails.xo_cookie||!t->rails.xo_acknowledged_at_us)return VG2_MISSING;
++    for(unsigned i=0;i<3u;i++)if(t->rails.level[i]<384u||!t->rails.rail_cookie[i]||
++        !t->rails.rail_acknowledged_at_us[i])return VG2_MISSING;
++    t->holds31=true;return VG2_OK;
++}
++static const uint64_t post_addresses[POST_WORDS]={
++    CC+0x106cu,CC+0x1540u,RESET_PA,CC+0x100cu,CC+0x158cu,
++    CC+0x1120u,CC+0x1124u,CC+0x117cu,CC+0x1180u,CC+0x11bcu,
++    CC+0x1098u,CC+0x109cu,GCC+0x71154u,GCC+0x7100cu,CC+0x1078u,CC+0x1204u,
++    GCC+0x71018u,CC+0x5000u,CC+0x1178u,GCC+0x52000u,UINT64_C(0x03dc2018),WORD(0x1f8d0)};
++static enum vg2_result post_read(struct v169_token *t,struct v169_post_view *v,uint64_t end)
++{
++    if(!t->holds31)return VG2_MISSING;
++    for(unsigned i=0;i<POST_WORDS;i++){
++        if(!raw_read(t,post_addresses[i],&v->raw[i],end))return VG2_IO;
++        if(v->raw[i]==UINT32_MAX)return VG2_MISSING;
++    }
++    enum vg2_result r=tick(end);if(r!=VG2_OK)return r;v->sampled_at_us=owner.last_us;return VG2_OK;
++}
++static enum vg2_result post_validate(const struct v169_post_view *v)
++{
++    const uint32_t *a=v->raw;
++    if((a[0]&0xf007u)!=0x8000u||!(a[1]&0x80000000u)||
++        !owner.reset_known||a[2]!=owner.confirmed_reset)return VG2_POLICY;
++    /* Quiescence is required only while initializing the owned165 namespace.
++     * Firmware execution may change GX status later; it cannot revoke the
++     * real retained CX/clock/bus pins or change our confirmed reset phase. */
++    if(!owner.mapping_ready&&(a[2]!=1u||(a[3]&0x80000000u)||
++        !(a[4]&1u)||(a[21]&0xc0u)!=0xc0u))return VG2_POLICY;
++    if((a[5]&0x80000001u)||(a[7]&0x80000001u)||
++        (a[6]&0x10371fu)!=0x100602u||(a[9]&15u)>1u)return VG2_POLICY;
++    uint32_t hub=(a[9]&15u)?0x100503u:0x100603u;
++    if((a[8]&0x10371fu)!=hub||hub!=owner.power.hub_config)return VG2_POLICY;
++    /* Branch HALT, native SKIP and native HWCG paths stay distinct. */
++    for(unsigned i=10u;i<=18u;i++)if(!(a[i]&1u))return VG2_MISSING;
++    if(!branch_on(a[10])||!branch_on(a[11])||
++        (!(a[13]&2u)&&!branch_on(a[13]))||!branch_on(a[15])||
++        !branch_on(a[16])||!branch_on(a[17])||!branch_on(a[18]))return VG2_MISSING;
++    uint32_t votes=(1u<<16)|((a[9]&15u)?(1u<<15):0u);
++    if((a[19]&votes)!=votes||!a[20])return VG2_MISSING;
++    return VG2_OK;
++}
++static enum vg2_result post_capture(struct v169_token *t,uint64_t end)
++{
++    if(!owner.post_owned||!t->holds31)return VG2_MISSING;
++    struct v169_post_view a={0},b={0};enum vg2_result r=post_read(t,&a,end);if(r!=VG2_OK)return r;
++    r=post_read(t,&b,end);if(r!=VG2_OK)return r;
++    for(unsigned i=0;i<POST_WORDS;i++){
++        /* GX/clamp/SPTPRAC quiescence is only an initialization condition.
++         * After mapping is owned, FW may legitimately transition those three
++         * fields. Continue comparing reset and every actual clock/bus pin. */
++        if(owner.mapping_ready&&(i==3u||i==4u||i==21u))continue;
++        if(a.raw[i]!=b.raw[i])return VG2_STALE;
++    }
++    r=post_validate(&b);if(r!=VG2_OK)return r;
++    t->post=b;t->holds96=true;owner.post_sampled=b.sampled_at_us;return VG2_OK;
++}
++enum vg2_result v169_observed_dependencies(const struct v164_ref *ref,const struct v163_scope *scope,
++    const struct v161_session *session,const struct v161_identity *id,const struct vgr_live_ref *live,
++    uint32_t required,struct v164_dependency_view *out,uint64_t end)
++{
++    if(out)*out=(struct v164_dependency_view){0};
++    if(!out||!required||(required&~V169_ALL_CAPS))return VG2_ARGUMENT;
++    if(ref!=owner.observation||session!=&owner.power||live!=owner.live||!id_same(id,&owner.identity))return VG2_STALE;
++    struct v169_token *t=owner.active_root;
++    if(!t||!t->holds31||!t->holds96||!owner.post_owned||
++        (scope!=t->canonical&&(!owner.active_child||scope!=owner.active_child->canonical)))return VG2_MISSING;
++    enum vg2_result r=transport_guard(t,end);if(r!=VG2_OK)return r;
++    /* Actual164 private authentication, no caller-populated observation. */
++    struct v164_observation observation={0};
++    r=v164_observation_query(ref,scope,session,id,live,&observation,end);if(r!=VG2_OK)return r;
++    if(!id_same(&observation.identity,&owner.identity))return VG2_STALE;
++    uint64_t sampled=t->post.sampled_at_us<t->rails.sampled_at_us?t->post.sampled_at_us:t->rails.sampled_at_us;
++    if(!sampled||sampled>owner.last_us)return VG2_STALE;
++    /* Reuse is limited to this exact held root lease, and preserves ORIGINAL
++     * sampling time. Every new root execution scope makes actual fresh reads. */
++    *out=(struct v164_dependency_view){ref,owner.root,&owner.identity,sampled,V169_ALL_CAPS,0};return VG2_OK;
++}
++static enum vg2_result release_token(struct v169_token *t)
++{
++    if(!known_token(t)||!t->active||t->thread!=(uintptr_t)current_thread())return VG2_STALE;
++    if(t==owner.active_root&&owner.active_child)return poison(VG2_STATE);
++    enum vg2_result r=VG2_OK;
++    if(t->mapping){r=v165_scope_release(t->mapping);t->mapping=NULL;}
++    enum vg2_result next=v163_scope_release(t->canonical);
++    if(r==VG2_OK)r=next;
++    t->active=0;
++    if(t==owner.active_child)owner.active_child=NULL;
++    else if(t==owner.active_root)owner.active_root=NULL;
++    else r=VG2_STALE;
++    return r==VG2_OK?r:poison(r);
++}
++static enum vg2_result root_acquire(uint32_t kind,uint32_t caps,bool full,uint64_t end,struct v169_token **out)
++{
++    if(out)*out=NULL;if(!out||owner.active_root||owner.active_child)return VG2_STATE;
++    if(owner.token_count>=V169_SCOPE_COUNT)return VG2_LIMIT;
++    enum vg2_result r=tick(end);if(r!=VG2_OK)return r;
++    const struct v163_scope *canonical=NULL;
++    r=v163_scope_acquire(owner.root,&owner.power,&owner.identity,NULL,end,&canonical);
++    if(r!=VG2_OK)return r;if(!canonical)return VG2_IO;
++    struct v169_token *t=&token_slots[owner.token_count++];
++    t->canonical=canonical;t->thread=(uintptr_t)current_thread();t->deadline=end;
++    t->kind=kind;t->capabilities=caps;t->active=1;owner.active_root=t;
++    r=transport_guard(t,end);if(r!=VG2_OK)goto failed;
++    if(caps&V161_PARENT_PIN){r=rails_capture(t,end);if(r!=VG2_OK)goto failed;}
++    if(full){
++        r=post_capture(t,end);if(r!=VG2_OK)goto failed;
++        r=v165_scope_acquire(owner.memory_owner,t->canonical,owner.observation,end,&t->mapping);
++        if(r!=VG2_OK)goto failed;
++        if(owner.mapping_ready){
++            struct v165_memory_view mapping={0};
++            r=v165_mapping_query(t->mapping,&mapping,end);if(r!=VG2_OK)goto failed;
++            if(!mapping.mapping||!mapping.memory||mapping.memory->hfi_iova!=V169_HFI_IOVA||
++                mapping.memory->log_iova!=V169_LOG_IOVA){r=VG2_STALE;goto failed;}
++            r=v165_fault_query(t->mapping,&owner.faults,end);if(r!=VG2_OK)goto failed;
++            if(owner.faults.owner!=owner.memory_owner){r=VG2_STALE;goto failed;}
++        }
++    }
++    *out=t;return VG2_OK;
++failed:
++    {enum vg2_result released=release_token(t);if(released!=VG2_OK)return released;}
++    return r;
++}
++static enum vg2_result power_acquire(void *context,const struct v161_session *session,
++    const struct v161_identity *id,const void *parent,uint32_t caps,uint64_t end,const void **out)
++{
++    if(out)*out=NULL;
++    if(context!=&owner||!out||session!=&owner.power||!id_same(id,&owner.identity))return VG2_STALE;
++    uint32_t base=V161_QMP|V161_SHARED_RPMH;
++    uint32_t prepared=base|V161_CX|V161_CLOCKS|V161_PARENT_PIN|V161_CM3|V161_RDPM_CX;
++    if(!parent){
++        uint32_t expected=owner.power.state==V161_QMP_SUBMIT||owner.power.state==V161_QMP_WAIT||
++            owner.power.state==V161_DEPENDENCIES?base:prepared;
++        if(caps!=expected||owner.stage!=V169_PREPARE)return VG2_POLICY;
++        struct v169_token *t=NULL;enum vg2_result r=root_acquire(TOKEN_POWER,caps,false,end,&t);
++        if(r==VG2_OK)*out=t;return r;
++    }
++    struct v169_token *p=(struct v169_token *)(uintptr_t)parent;
++    if(!known_token(p)||p!=owner.active_root||p->kind!=TOKEN_P2||!p->mapping||
++        !p->holds31||!p->holds96||p->child_used||owner.active_child||
++        transport_guard(p,end)!=VG2_OK)return VG2_STALE;
++    uint32_t expected=prepared|V161_GBIF|V161_IRQ_OWNER;
++    if(owner.p2.state==VG2_P2_NATIVE_POST_FW)expected|=V161_PDC_RSCC;
++    else if(owner.p2.state!=VG2_P2_PRE_RESET_SETUP)return VG2_POLICY;
++    if(caps!=expected||!owner.irq_owned||owner.token_count>=V169_SCOPE_COUNT)return VG2_MISSING;
++    const struct v163_scope *child=NULL;
++    enum vg2_result r=v163_scope_acquire(owner.root,&owner.power,&owner.identity,p->canonical,end,&child);
++    if(r!=VG2_OK)return r;if(!child)return VG2_IO;
++    p->child_used=true;
++    struct v169_token *t=&token_slots[owner.token_count++];
++    t->parent=p;t->canonical=child;t->thread=p->thread;t->deadline=end;t->kind=TOKEN_CHILD;
++    t->capabilities=caps;t->active=1;t->holds31=true;t->holds96=true;
++    t->rails=p->rails;t->post=p->post;owner.active_child=t;
++    r=transport_guard(t,end);
++    if(r!=VG2_OK){(void)release_token(t);return r;}*out=t;return VG2_OK;
++}
++static void power_release(void *context,const void *token)
++{
++    if(context!=&owner){poison(VG2_STALE);return;}
++    (void)release_token((struct v169_token *)(uintptr_t)token);
++}
++static enum vg2_result power_qmp_submit(void *context,const void *token,const struct v161_packet *packet,
++    uint64_t *cookie,uint64_t end)
++{
++    const struct v169_token *t=token;
++    if(context!=&owner||transport_guard(t,end)!=VG2_OK||t->kind!=TOKEN_POWER||
++        owner.power.state!=V161_QMP_SUBMIT)return VG2_STALE;
++    return v163_qmp_submit(t->canonical,packet,cookie,end);
++}
++static enum vg2_result power_qmp_poll(void *context,const void *token,uint64_t cookie,
++    struct v161_delivery *out,uint64_t end)
++{
++    const struct v169_token *t=token;
++    if(context!=&owner||transport_guard(t,end)!=VG2_OK||t->kind!=TOKEN_POWER||
++        owner.power.state!=V161_QMP_WAIT||cookie!=owner.power.qmp_cookie)return VG2_STALE;
++    return v163_qmp_poll(t->canonical,cookie,out,end);
++}
++static enum vg2_result power_dependencies(void *context,const void *token,const struct v161_binding *binding,
++    struct v161_dependencies *out,uint64_t end)
++{
++    struct v169_token *t=(struct v169_token *)(uintptr_t)token;
++    if(out)*out=(struct v161_dependencies){0};
++    if(context!=&owner||!out||binding!=&owner.power.binding||
++        transport_guard(t,end)!=VG2_OK||t->kind!=TOKEN_POWER||
++        owner.power.state!=V161_DEPENDENCIES)return VG2_STALE;
++    enum vg2_result r;
++    if(!owner.bootstrap){
++        /* The first actual binding retains the native2s budget clipped to
++         * this161 run's original deadline; subsequent steps never extend it. */
++        r=v167_bootstrap_bind(true,t->canonical,&owner.power,&owner.identity,owner.live,end,&owner.bootstrap);
++        if(r!=VG2_OK)return r;
++    }
++    r=v167_bootstrap_step(owner.bootstrap,t->canonical,end);if(r!=VG2_OK)return r;
++    r=rails_capture(t,end);if(r!=VG2_OK)return r;
++    /* Initial observation ONLY after the true producer is ready; a pre-PLL
++     * call would permanently consume164's one-shot observer with failure. */
++    if(!owner.observation){
++        r=v164_xnu_observe(true,t->canonical,&owner.power,&owner.identity,owner.live,end,&owner.observation);
++        if(r!=VG2_OK)return r;
++    }
++    return v167_observed_v161(owner.observation,t->canonical,binding,out,end);
++}
++static enum vg2_result power_ddr_submit(void *context,const void *token,const struct v161_binding *binding,
++    uint32_t ab,uint32_t ib,uint64_t *cookie,uint64_t end)
++{
++    const struct v169_token *t=token;
++    if(context!=&owner||binding!=&owner.power.binding||transport_guard(t,end)!=VG2_OK||
++        t->kind!=TOKEN_CHILD||!t->parent->mapping||owner.power.state!=V161_DDR_SUBMIT||
++        ab||ib!=owner.native->ddr_min_kBps)return VG2_STALE;
++    return v163_ddr_submit(t->canonical,ab,ib,cookie,end);
++}
++static enum vg2_result power_ddr_poll(void *context,const void *token,uint64_t cookie,
++    struct v161_delivery *out,uint64_t end)
++{
++    const struct v169_token *t=token;
++    if(context!=&owner||transport_guard(t,end)!=VG2_OK||t->kind!=TOKEN_CHILD||
++        owner.power.state!=V161_DDR_WAIT||cookie!=owner.power.ddr_cookie)return VG2_STALE;
++    return v163_ddr_poll(t->canonical,cookie,out,end);
++}
++/*161 operation numbers are pinned by platform_plan to this exact source.
++ * A matching address in a broad CPU window never grants write authority. */
++static bool power_policy(const struct v161_op *op)
++{
++    if(!op||!op->pa||(op->pa&3u))return false;
++    if(owner.power.state==V161_PREPARE){
++        if(op->pa==CC+0x106cu)return op->mask==1u||op->mask==0xf006u;
++        if(op->pa==CC+0x1540u)return op->mask==0x80000000u;
++        if(op->pa==CC+0x11bcu)return op->mask==15u;
++        if(op->pa==0x00634f18u)return op->kind==2u&&op->value==200u&&op->mask==UINT32_MAX;
++        if(op->pa==GCC+0x52000u)return op->kind==1u&&
++            op->mask==((1u<<16)|(owner.power.hub_div==2u?(1u<<15):0u))&&op->value==op->mask;
++        if(op->pa==CC+0x1120u||op->pa==CC+0x117cu)
++            return op->mask==1u||op->mask==2u||op->mask==0x80000000u;
++        if(op->pa==CC+0x1124u)return op->mask==0x10371fu&&op->value==0x100602u;
++        if(op->pa==CC+0x1180u)return op->mask==0x10371fu&&op->value==owner.power.hub_config&&
++            (op->value==0x100603u||op->value==0x100503u);
++        static const uint64_t leaves[]={CC+0x1098u,CC+0x109cu,GCC+0x71154u,GCC+0x7100cu,CC+0x1078u,CC+0x1204u};
++        for(unsigned i=0;i<sizeof(leaves)/sizeof(leaves[0]);i++)if(op->pa==leaves[i])
++            return (op->kind==1u&&op->mask==1u&&op->value==1u)||
++                (op->kind==4u&&op->mask==0x80000000u&&op->value==0u);
++        return op->pa==RESET_PA&&op->kind==3u&&op->mask==UINT32_MAX&&op->value==1u;
++    }
++    if(owner.power.state==V161_NATIVE_CONFIG){
++        static const uint32_t fixed[][2]={
++            {0x1f8f1u,1u},{0x1f8f0u,1u},{0x1f9ccu,1u},{0x1f801u,2u},
++            {0x1f984u,1u},{0x23b11u,0x80a008a0u},{0x1f82du,0x4052u},{0x3c45u,0u},
++            {0x1f901u,0u},{0x1f982u,0x06060100u},{0x1f40fu,1u},{0x1f400u,1u},{0x1f401u,1u},
++            {0x1f8c0u,0x09c40400u},{0x1f8c1u,0x000a1680u},{0x1f8c2u,0x000a1680u}};
++        for(unsigned i=0;i<sizeof(fixed)/sizeof(fixed[0]);i++)if(op->pa==WORD(fixed[i][0])&&
++            op->kind==2u&&op->mask==UINT32_MAX&&op->value==fixed[i][1])return true;
++        if(op->kind==2u&&op->mask==UINT32_MAX&&
++            ((op->pa==WORD(0x1f985)&&op->value==V169_HFI_IOVA)||
++             (op->pa==WORD(0x1f900)&&op->value==V169_LOG_IOVA)))return true;
++        if(op->kind==1u&&op->mask==op->value&&
++            ((op->pa==WORD(0x1f8c0)&&(op->mask==3u||op->mask==5u))||
++             (op->pa==WORD(0x1f8e8)&&op->mask==0xf11u)))return true;
++        return op->kind==3u&&op->mask==UINT32_MAX&&
++            ((op->pa==WORD(0x1d3f8)&&op->value==owner.plan.expected_core_version)||
++             (op->pa==WORD(0x1d3fc)&&op->value==owner.plan.expected_hfi_version));
++    }
++    if(owner.power.state==V161_POST_FW){
++        if(!owner.p2.fresh_fw_init_observed||!owner.p2.reset_released||owner.confirmed_reset!=0u)return false;
++        if(op->kind!=2u)return false;
++        if(op->pa==0x0b294520u)return op->value==0u&&op->mask==UINT32_MAX;
++        if(op->pa==0x0b294500u)return op->value==0x80000001u&&op->mask==UINT32_MAX;
++        static const uint32_t rscc[][3]={
++            {4u,0x01000000u,0x01000000u},{0xbu,1u,UINT32_MAX},{0xeu,0u,UINT32_MAX},{0xdu,0u,UINT32_MAX},
++            {0x10u,0u,UINT32_MAX},{0xfu,0u,UINT32_MAX},{0x12u,0x80000000u,UINT32_MAX},{0x11u,0u,UINT32_MAX},
++            {0x100u,0u,UINT32_MAX},{8u,0x4520u,UINT32_MAX},{9u,0x4510u,UINT32_MAX},{0xau,0x4514u,UINT32_MAX},
++            {0x180u,0xeaaae5a0u,UINT32_MAX},{0x181u,0xe1a1ebabu,UINT32_MAX},{0x182u,0xa2e0a581u,UINT32_MAX},
++            {0x183u,0xecac82e2u,UINT32_MAX},{0x184u,0x0020edadu,UINT32_MAX}};
++        for(unsigned i=0;i<sizeof(rscc)/sizeof(rscc[0]);i++)if(op->pa==UINT64_C(0x03de0000)+(uint64_t)rscc[i][0]*4u)
++            return op->value==rscc[i][1]&&op->mask==rscc[i][2];
++    }
++    return false;
++}
++static bool power_read(void *context,const void *token,uint64_t pa,uint32_t *out,uint64_t end)
++{
++    struct v169_token *t=(struct v169_token *)(uintptr_t)token;
++    if(context!=&owner||!out||transport_guard(t,end)!=VG2_OK||!t->holds31||
++        (t->kind!=TOKEN_POWER&&t->kind!=TOKEN_CHILD))return false;
++    bool allowed=false;
++    if(owner.power.op_index<owner.power.op_count){
++        const struct v161_op *op=&owner.power.ops[owner.power.op_index];
++        allowed=power_policy(op)&&op->pa==pa;
++    }
++    if(owner.power.state==V161_DDR_WAIT){
++        static const uint32_t words[]={0x1f800,0x1f982,0x1f985,0x1f984,0x1f900,0x1d3f8,0x1d3fc};
++        for(unsigned i=0;i<sizeof(words)/sizeof(words[0]);i++)if(pa==WORD(words[i]))allowed=true;
++    }
++    if(owner.p2.state==VG2_P2_NATIVE_POST_FW&&
++        (owner.power.state==V161_BEFORE_RESET_READY||owner.power.state==V161_POST_FW||owner.power.state==V161_POST_PROGRAMMED)&&
++        (pa==WORD(0x1f81c)||pa==WORD(0x1d3f8)||pa==WORD(0x1d3fc)))allowed=true;
++    if(!allowed||!raw_read(t,pa,out,end))return false;
++    if(*out==UINT32_MAX)return false;
++    t->last_read_valid=true;t->last_read_pa=pa;t->last_read_value=*out;return true;
++}
++static bool power_write(void *context,const void *token,uint64_t pa,uint32_t value,uint64_t end)
++{
++    struct v169_token *t=(struct v169_token *)(uintptr_t)token;
++    if(context!=&owner||transport_guard(t,end)!=VG2_OK||!t->holds31||
++        (t->kind!=TOKEN_POWER&&t->kind!=TOKEN_CHILD)||owner.power.op_index>=owner.power.op_count)return false;
++    const struct v161_op *op=&owner.power.ops[owner.power.op_index];
++    if(!power_policy(op)||op->pa!=pa)return false;
++    uint32_t expected=op->value;
++    if(op->kind!=2u){
++        if(op->kind!=1u&&op->kind!=6u&&op->kind!=7u&&op->kind!=9u)return false;
++        if(!t->last_read_valid||t->last_read_pa!=pa)return false;
++        if(op->kind==7u){if(op->slot>=2u)return false;expected=owner.power.saved_force[op->slot];}
++        expected=(t->last_read_value&~op->mask)|(expected&op->mask);
++    }
++    if(value!=expected)return false;
++    t->last_read_valid=false;return raw_write(t,pa,value,end);
++}
++static enum vg2_result irq_capture(struct v169_token *t,bool initial,uint64_t end)
++{
++    if(transport_guard(t,end)!=VG2_OK||!t->holds96||!owner.mapping_ready||
++        owner.native->hfi_intid!=336u||owner.native->ao_intid!=337u)return VG2_MISSING;
++    uint32_t typer,enable,active,hfi,ao,hmask,amask;
++    if(!raw_read(t,owner.native->gicd.base+4u,&typer,end)||typer==UINT32_MAX||
++        ((typer&31u)+1u)*32u<=337u||
++        !raw_read(t,owner.native->gicd.base+0x128u,&enable,end)||
++        !raw_read(t,owner.native->gicd.base+0x328u,&active,end))return VG2_IO;
++    if(enable==UINT32_MAX||active==UINT32_MAX||((enable|active)&0x00030000u))return VG2_MISSING;
++    /* No security group inference from NS RAZ, no distributor writes. */
++    if(!raw_read(t,HFI_INFO_PA,&hfi,end)||!raw_read(t,AO_STATUS_PA,&ao,end))return VG2_IO;
++    if((hfi&~7u)||(ao&~0x12u))return VG2_POLICY;
++    if(initial){
++        if(owner.irq_owned)return VG2_STATE;
++        if(!raw_write(t,HFI_MASK_PA,UINT32_MAX,end)||!raw_write(t,AO_MASK_PA,UINT32_MAX,end))return VG2_IO;
++    }
++    if(!raw_read(t,HFI_MASK_PA,&hmask,end)||!raw_read(t,AO_MASK_PA,&amask,end)||
++        hmask!=UINT32_MAX||amask!=UINT32_MAX)return VG2_IO;
++    if(!raw_read(t,HFI_INFO_PA,&hfi,end)||!raw_read(t,AO_STATUS_PA,&ao,end)||
++        (hfi&~7u)||(ao&~0x12u))return VG2_POLICY;
++    enum vg2_result r=tick(end);if(r!=VG2_OK)return r;
++    owner.irq.identity=owner.identity;owner.irq.retained_owner_ref=&owner.irq;
++    owner.irq.observed_at_us=owner.last_us;owner.irq.hfi_mask=hmask;owner.irq.ao_mask=amask;
++    owner.irq.hfi_faults=hfi&~7u;owner.irq.ao_faults=ao&~0x12u;
++    owner.irq_owned=true;return VG2_OK;
++}
++static enum vg2_result power_irq(void *context,const void *token,const struct v161_identity *id,
++    uint32_t hmask,uint32_t amask,struct v161_irq_receipt *out,uint64_t end)
++{
++    if(out)*out=(struct v161_irq_receipt){0};
++    struct v169_token *t=(struct v169_token *)(uintptr_t)token;
++    if(context!=&owner||!out||!id_same(id,&owner.identity)||transport_guard(t,end)!=VG2_OK||
++        t->kind!=TOKEN_CHILD||owner.power.state!=V161_IRQ||!owner.irq_owned||
++        hmask!=UINT32_MAX||amask!=UINT32_MAX)return VG2_STALE;
++    enum vg2_result r=irq_capture(t,false,end);if(r==VG2_OK)*out=owner.irq;return r;
++}
++static uint64_t p2_end(void)
++{ return owner.p2.deadline_us<owner.p2.total_deadline_us?owner.p2.deadline_us:owner.p2.total_deadline_us; }
++static enum vg2_result p2_acquire(void *context,const struct vg2_p2 *session,
++    const struct vg2_runtime_evidence *evidence,const void **out)
++{
++    if(out)*out=NULL;
++    if(context!=&owner||!out||session!=&owner.p2||evidence!=&owner.evidence||
++        owner.stage!=V169_P2||!owner.mapping_ready||!owner.irq_owned)return VG2_STALE;
++    uint32_t caps=V161_QMP|V161_SHARED_RPMH|V161_CX|V161_CLOCKS|V161_PARENT_PIN|V161_CM3|V161_RDPM_CX|
++        V161_GBIF|V161_IRQ_OWNER|V161_PDC_RSCC;
++    struct v169_token *t=NULL;enum vg2_result r=root_acquire(TOKEN_P2,caps,true,p2_end(),&t);
++    if(r==VG2_OK)*out=t;return r;
++}
++static void p2_release(void *context,const void *token)
++{ power_release(context,token); }
++static bool p2_guard(const void *token,uint64_t end)
++{
++    const struct v169_token *t=token;
++    return transport_guard(t,end)==VG2_OK&&t==owner.active_root&&t->kind==TOKEN_P2&&
++        t->mapping&&t->holds31&&t->holds96&&!owner.active_child&&owner.irq_owned;
++}
++static bool tcm_word(uint64_t pa,uint32_t *expected)
++{
++    const struct vg2_p2 *p=&owner.p2;
++    if(p->state!=VG2_P2_UPLOAD_FW||p->upload_record>=owner.plan.firmware.count)return false;
++    const struct venus_gmu_record *r=&owner.plan.firmware.records[p->upload_record];
++    if(r->region!=VENUS_ITCM&&r->region!=VENUS_DTCM)return false;
++    uint32_t base=r->region==VENUS_ITCM?0u:0x10004000u;
++    uint64_t first=WORD(r->region==VENUS_ITCM?0x1b400u:0x1c400u)+(r->address-base);
++    uint32_t limit=p->upload_offset+VG2_P2_TCM_WORDS_PER_STEP*4u;if(limit>r->size)limit=r->size;
++    if((pa&3u)||pa<first+p->upload_offset||pa-first>=limit)return false;
++    size_t offset=r->payload_offset+(size_t)(pa-first);
++    if(offset>owner.firmware.size||owner.firmware.size-offset<4u)return false;
++    const uint8_t *b=owner.firmware.bytes+offset;
++    *expected=(uint32_t)b[0]|((uint32_t)b[1]<<8)|((uint32_t)b[2]<<16)|((uint32_t)b[3]<<24);return true;
++}
++static bool p2_read(void *context,const void *token,uint64_t pa,uint32_t *out,uint64_t end)
++{
++    if(context!=&owner||!out||!p2_guard(token,end))return false;
++    enum vg2_p2_state state=owner.p2.state;bool allow=false;uint32_t ignored;
++    if(tcm_word(pa,&ignored))allow=true;
++    if(state==VG2_P2_BOUND)allow=pa==RESET_PA;
++    if(state==VG2_P2_PRE_RESET_SETUP||state==VG2_P2_RELEASE_RESET){
++        static const uint32_t critical[]={0x1f800u,0x1f982u,0x1f985u,0x1f984u,0x1f900u,
++            0x1d3f8u,0x1d3fcu,0x1f993u,0x23b06u};
++        for(unsigned i=0;i<sizeof(critical)/sizeof(critical[0]);i++)if(pa==WORD(critical[i]))allow=true;
++        if(state==VG2_P2_RELEASE_RESET&&pa==WORD(0x1f81c))allow=true;
++    }
++    if(state==VG2_P2_WAIT_FW)allow=pa==WORD(0x1f81c)||pa==WORD(0x1d3f8)||pa==WORD(0x1d3fc);
++    if(state==VG2_P2_NATIVE_POST_FW)allow=pa==WORD(0x1f980);
++    if(state==VG2_P2_WAIT_HFI)allow=pa==WORD(0x1f81c)||pa==WORD(0x1f980);
++    if(state==VG2_P2_WAIT_ACK)allow=pa==WORD(0x1f81c);
++    return allow&&raw_read(token,pa,out,end);
++}
++static bool p2_write(void *context,const void *token,uint64_t pa,uint32_t value,uint64_t end)
++{
++    if(context!=&owner||!p2_guard(token,end))return false;
++    uint32_t expected;
++    if(tcm_word(pa,&expected))return value==expected&&raw_write(token,pa,value,end);
++    enum vg2_p2_state state=owner.p2.state;
++    if(state==VG2_P2_RELEASE_RESET&&owner.p2.pre_reset_verified&&
++        owner.power.state==V161_BEFORE_RESET_READY&&owner.reset_known&&owner.confirmed_reset==1u){
++        if(pa==WORD(0x1f81c)&&value==0u)return raw_write(token,pa,value,end);
++        if(pa==RESET_PA&&value==0u){
++            /* Transition only after this exact own write AND immediate actual
++             * readback. Failure keeps unknown hardware, with no retry/undo. */
++            if(!raw_write(token,pa,value,end))return false;
++            uint32_t observed=UINT32_MAX;
++            if(!raw_read(token,pa,&observed,end)||observed!=0u){poison(VG2_IO);return false;}
++            owner.confirmed_reset=observed;return true;
++        }
++    }
++    if(!owner.reset_known||owner.confirmed_reset||!owner.p2.reset_released)return false;
++    if(state==VG2_P2_NATIVE_POST_FW&&owner.power.state==V161_POST_PROGRAMMED&&
++        owner.p2.fresh_fw_init_observed&&pa==WORD(0x1f986)&&value==1u)return raw_write(token,pa,value,end);
++    if(state==VG2_P2_SEND_QUERY&&owner.p2.fresh_hfi_status_observed&&owner.p2.pending.active&&
++        owner.p2.request_header&&pa==WORD(0x1f994)&&value==1u)return raw_write(token,pa,value,end);
++    return false;
++}
++static bool p2_faults(void *context,const void *token)
++{
++    struct v169_token *t=(struct v169_token *)(uintptr_t)token;uint64_t end=p2_end();
++    if(context!=&owner||!p2_guard(t,end))return false;
++    enum vg2_result r=v165_fault_query(t->mapping,&owner.faults,end);
++    if(r!=VG2_OK||owner.faults.owner!=owner.memory_owner)return false;
++    return irq_capture(t,false,end)==VG2_OK;
++}
++static enum vg2_result p2_pre(void *context,const void *token,const struct vg2_pre_reset_request *request,
++    uint64_t step_id,struct vg2_pre_reset_receipt *out,uint64_t end)
++{
++    if(context!=&owner||!p2_guard(token,end)||request!=&owner.p2.pre_reset_request||
++        owner.p2.state!=VG2_P2_PRE_RESET_SETUP||!owner.reset_known||owner.confirmed_reset!=1u)return VG2_STALE;
++    return v161_p2_pre_reset(&owner.power,token,request,step_id,out,end);
++}
++static enum vg2_result p2_post(void *context,const void *token,const struct vg2_fw_observation *fresh,uint64_t end)
++{
++    if(context!=&owner||!p2_guard(token,end)||fresh!=&owner.p2.fresh_fw||
++        owner.p2.state!=VG2_P2_NATIVE_POST_FW||!owner.p2.fresh_fw_init_observed||
++        !owner.reset_known||owner.confirmed_reset)return VG2_STALE;
++    return v161_postfw_step(&owner.power,token,fresh,end);
++}
++static bool owned_cpu_interval(const struct v169_token *t,const volatile void *address,size_t bytes,uint64_t end)
++{
++    if(!bytes||!address||!p2_guard(t,end))return false;
++    struct v165_memory_view view={0};
++    if(v165_mapping_query(t->mapping,&view,end)!=VG2_OK||!view.mapping||!view.memory)return false;
++    const struct vg2_runtime_evidence *e=view.mapping;uintptr_t p=(uintptr_t)address;
++    if(bytes>UINTPTR_MAX-p)return false;
++    uintptr_t stop=p+bytes;
++    while(p<stop){
++        const struct vg2_owned_page *found=NULL;
++        for(size_t i=0;i<e->page_count;i++){
++            const struct vg2_owned_page *page=&e->pages[i];uintptr_t first=(uintptr_t)page->cpu;
++            if(p>=first&&p-first<VG2_PAGE_BYTES){found=page;break;}
++        }
++        if(!found||found->cache_policy!=VG2_UNCACHED_SHARED||!found->iommu_mapping_verified||
++            !found->privileged_read_write||!found->nonsecure)return false;
++        size_t take=VG2_PAGE_BYTES-(p-(uintptr_t)found->cpu);if(take>stop-p)take=stop-p;p+=take;
++    }
++    return p2_guard(t,end);
++}
++static bool p2_memory_visibility(void *context,const void *token,const volatile void *address,size_t bytes,uint64_t end)
++{
++    if(context!=&owner||!owned_cpu_interval(token,address,bytes,end))return false;
++    /* Actual165 buffers have verified Normal-NC CPU mappings and matching
++     * SMMU attributes. Order loads AND stores; do not pretend to clean WB RAM.
++     *165 alone owns the separate real WB page-table cache maintenance. */
++    return publish(context,token,end);
++}
++static bool power_publish(void *context,const void *token,uint64_t end)
++{
++    const struct v169_token *t=token;
++    return context==&owner&&transport_guard(t,end)==VG2_OK&&t->holds31&&
++        (t->kind==TOKEN_POWER||t->kind==TOKEN_CHILD)&&publish(context,token,end);
++}
++static bool p2_publish(void *context,const void *token,uint64_t end)
++{ return context==&owner&&p2_guard(token,end)&&publish(context,token,end); }
++static const struct v161_io power_io={
++    &owner,power_acquire,power_release,clock_us,power_read,power_write,power_publish,
++    power_qmp_submit,power_qmp_poll,power_dependencies,power_irq,power_ddr_submit,power_ddr_poll};
++static const struct vg2_io p2_io={
++    &owner,p2_acquire,p2_release,clock_us,p2_read,p2_write,p2_faults,p2_pre,p2_post,
++    p2_memory_visibility,p2_memory_visibility,p2_publish,p2_publish};
++static enum vg2_result smmu_leaf_step(struct v169_token *t,uint64_t end)
++{
++    static const uint64_t leaves[]={GCC+0x71018u,CC+0x5000u,CC+0x1178u};
++    if(owner.power.state!=V161_PREPARED||!t->holds31||owner.leaf_index>=3u)return VG2_STATE;
++    uint32_t value,back;uint64_t pa=leaves[owner.leaf_index];
++    if(!raw_read(t,pa,&value,end)||value==UINT32_MAX)return VG2_IO;
++    if(!owner.leaf_written){
++        owner.leaf_started=owner.last_us;
++        /* Preserve every unrelated register bit and submit at most once.
++         * Already-enabled still requires actual readback/halt validation. */
++        if(!(value&1u)&&!raw_write(t,pa,value|1u,end))return VG2_IO;
++        owner.leaf_written=true;
++        if(!raw_read(t,pa,&back,end)||back==UINT32_MAX||
++            !(back&1u)||(back&0x0ffffffeu)!=(value&0x0ffffffeu))return VG2_IO;
++        value=back;
++    }
++    if(!(value&1u))return VG2_IO;
++    if(!branch_on(value))return owner.last_us-owner.leaf_started>=200u?VG2_TIMEOUT:VG2_AGAIN;
++    ++owner.leaf_index;owner.leaf_written=false;owner.leaf_started=0;
++    return owner.leaf_index==3u?VG2_OK:VG2_AGAIN;
++}
++static enum vg2_result establish_post(struct v169_token *t,uint64_t end)
++{
++    if(owner.post_owned||owner.power.state!=V161_PREPARED||owner.leaf_index!=3u||!t->holds31)return VG2_STATE;
++    struct v169_post_view a={0},b={0};enum vg2_result r=post_read(t,&a,end);if(r!=VG2_OK)return r;
++    r=post_read(t,&b,end);if(r!=VG2_OK)return r;
++    if(!same(a.raw,b.raw,sizeof(a.raw)))return VG2_STALE;
++    if(b.raw[2]!=1u)return VG2_POLICY;
++    owner.confirmed_reset=b.raw[2];owner.reset_known=true;
++    r=post_validate(&b);if(r!=VG2_OK)return r;
++    owner.first_post=b;owner.post_sampled=b.sampled_at_us;owner.post_owned=true;
++    t->post=b;t->holds96=true;return VG2_OK;
++}
++static void put32(uint8_t *b,size_t *at,uint32_t v)
++{ for(unsigned j=0;j<4u;j++)b[(*at)++]=(uint8_t)(v>>(j*8u)); }
++static enum vg2_result plan_provenance(struct vg2_pre_reset_plan *out)
++{
++    /* Derive immutable plan identities from actual source identities plus
++     * explicitly reviewed semantics; this does not claim any write/ACK. */
++    if(!out||!owner.native||owner.native->checked_fields!=35u||
++        owner.native->dt_chipid!=0x06060001u||owner.native->ddr_min_kBps!=1761718u||
++        owner.native->ddr_type!=8u||owner.native->default_level!=9u||
++        !same(owner.firmware_digest,owner.plan.firmware_sha256,32)||
++        !owner.resources||owner.resources->magic!=0x0c0330dbu)return VG2_MISSING;
++    uint8_t native[160]={ 'V','1','6','9','N','A','T',0 };size_t at=8;
++    memcpy(native+at,owner.native_digest,32);at+=32;memcpy(native+at,owner.firmware_digest,32);at+=32;
++    memcpy(native+at,v169_reviewed_power_sha256,32);at+=32;
++    put32(native,&at,owner.native->dt_chipid);put32(native,&at,V169_LOG_IOVA);put32(native,&at,V169_HFI_IOVA);
++    put32(native,&at,owner.plan.expected_core_version);put32(native,&at,owner.plan.expected_hfi_version);
++    put32(native,&at,UINT32_MAX);put32(native,&at,UINT32_MAX);
++    if(!vg2_sha256(native,at,out->native_plan_digest))return VG2_HASH;
++    uint8_t ddr[192]={ 'V','1','6','9','D','D','R',0 };at=8;
++    memcpy(ddr+at,owner.identity.observation_digest,32);at+=32;
++    memcpy(ddr+at,owner.native_digest,32);at+=32;
++    put32(ddr,&at,owner.native->ddr_type);put32(ddr,&at,owner.native->default_level);
++    put32(ddr,&at,owner.native->ddr_min_index);put32(ddr,&at,owner.native->ddr_min_kBps);put32(ddr,&at,0u);
++    /* Same native VCD ordering and pure BCM computation as real163. This
++     * supplies a reviewed plan identity only;163 owns actual submission/ACK. */
++    unsigned order[3]={4u,5u,6u};
++    for(unsigned i=1u;i<3u;i++)for(unsigned j=i;j>0u&&
++        owner.resources->resources[order[j]].bcm_vcd<owner.resources->resources[order[j-1u]].bcm_vcd;j--){
++        unsigned swap=order[j];order[j]=order[j-1u];order[j-1u]=swap;
++    }
++    struct vgv_bcm bcm[3];uint32_t votes[3],wait_mask=0;
++    for(unsigned i=0;i<3u;i++){
++        unsigned index=order[i];const struct vgr_resource *r=&owner.resources->resources[index];
++        if(r->state!=VGR_OBSERVED||!r->rpmh_address||(index!=6u&&(!r->bcm_unit||!r->bcm_width)))return VG2_MISSING;
++        bcm[i]=(struct vgv_bcm){r->rpmh_address,r->bcm_unit,r->bcm_width,r->bcm_vcd,index==4u?16u:index==5u?4u:0u,index==6u};
++        put32(ddr,&at,index);put32(ddr,&at,r->rpmh_address);put32(ddr,&at,r->bcm_unit);
++        put32(ddr,&at,r->bcm_width);put32(ddr,&at,r->bcm_vcd);
++    }
++    if(venus_gmu_bcm_ib_votes(bcm,3u,owner.native->ddr_min_kBps,votes,&wait_mask)!=VGV_OK)return VG2_FORMAT;
++    for(unsigned i=0;i<3u;i++)put32(ddr,&at,votes[i]);put32(ddr,&at,wait_mask);
++    if(at>sizeof(ddr)||!vg2_sha256(ddr,at,out->ddr_plan_digest))return VG2_HASH;
++    out->version=VG2_PRE_RESET_PLAN_VERSION;out->native_config_reviewed=true;out->ddr_plan_reviewed=true;
++    out->ddr_min_kBps=owner.native->ddr_min_kBps;out->ddr_ab_kBps=0u;
++    out->hfi_interrupt_mask=UINT32_MAX;out->ao_interrupt_mask=UINT32_MAX;return VG2_OK;
++}
++static enum vg2_result complete_evidence(struct v169_token *t,uint64_t end)
++{
++    if(!t->mapping||!t->holds31||!t->holds96||!owner.mapping_ready||!owner.irq_owned||
++        !owner.reset_known||owner.confirmed_reset!=1u)return VG2_MISSING;
++    struct v165_memory_view view={0};enum vg2_result r=v165_mapping_query(t->mapping,&view,end);if(r!=VG2_OK)return r;
++    r=v165_fault_query(t->mapping,&owner.faults,end);if(r!=VG2_OK)return r;
++    r=irq_capture(t,false,end);if(r!=VG2_OK)return r;
++    const struct vg2_runtime_evidence *m=view.mapping;
++    if(!m||!view.memory||m->owned_ram_count>VG2_MAX_OWNED_RAM||m->page_count>VG2_MAX_PAGES||
++        !same(m->boot_id,owner.identity.boot_id,16)||!same(m->observation_digest,owner.identity.observation_digest,32)||
++        m->ownership_epoch!=owner.identity.epoch||m->run_nonce!=owner.identity.run_nonce)return VG2_STALE;
++    struct vg2_runtime_evidence *e=&owner.evidence;
++    /* Deliberately enumerate only165's mapping facts. It cannot supply reset,
++     * voltage/clock, chip identity, IRQ ownership or native plan provenance. */
++    memcpy(e->boot_id,owner.identity.boot_id,16);memcpy(e->observation_digest,owner.identity.observation_digest,32);
++    e->ownership_epoch=owner.identity.epoch;e->run_nonce=owner.identity.run_nonce;
++    e->gmu_stream_id=m->gmu_stream_id;e->gmu_stream_mask=m->gmu_stream_mask;
++    e->context_supplied=m->context_supplied;e->smr_supplied=m->smr_supplied;e->route_owned=m->route_owned;
++    e->page_table_owned=m->page_table_owned;e->context_bank=m->context_bank;e->context_count=m->context_count;
++    e->smr_index=m->smr_index;e->smr_count=m->smr_count;e->observed_ttbr=m->observed_ttbr;
++    e->decoded_page_table_pa=m->decoded_page_table_pa;e->owned_page_table=m->owned_page_table;
++    e->ttbr_decoding_verified=m->ttbr_decoding_verified;e->translation_attributes_verified=m->translation_attributes_verified;
++    e->fault_baseline_clean=m->fault_baseline_clean&&owner.faults.owner==owner.memory_owner&&
++        !owner.faults.global_fsr&&!owner.faults.context_fsr&&!owner.faults.global_status&&!owner.faults.context_status;
++    e->owned_ram_count=m->owned_ram_count;for(size_t i=0;i<m->owned_ram_count;i++)e->owned_ram[i]=m->owned_ram[i];
++    e->page_count=m->page_count;for(size_t i=0;i<m->page_count;i++)e->pages[i]=m->pages[i];
++    /* Independent actual-source observations under the same current lease. */
++    e->observed_chipid=owner.native->dt_chipid; /* explicitly DT-source identity */
++    e->cx_mx_domains_on=(t->post.raw[1]&0x80000000u)&&t->rails.level[V164_RAIL_CX]>=384u&&t->rails.level[V164_RAIL_MX]>=384u;
++    e->gmu_hub_clocks_on=t->holds96&&t->post.sampled_at_us!=0;e->smmu_bus_on=e->gmu_hub_clocks_on;
++    e->gmu_reset_asserted=t->post.raw[2]==1u&&owner.confirmed_reset==1u;
++    e->hfi_poll_irq_route_owned=owner.irq_owned&&owner.irq.retained_owner_ref==&owner.irq;
++    e->hfi_message_irq_masked=owner.irq.hfi_mask==UINT32_MAX;
++    r=plan_provenance(&e->pre_reset);if(r!=VG2_OK)return r;
++    e->pdc_rsc_plan_reviewed=e->pre_reset.native_config_reviewed;
++    struct vg2_hfi hfi={0};return vg2_validate_runtime(&owner.plan,e,&hfi);
++}
++static enum vg2_result sources_ready(void)
++{
++    enum vg2_result r=tick(owner.wait_deadline);if(r!=VG2_OK)return r;
++    if(!v163_touch_completed())return VG2_AGAIN;
++    const struct vgr_live_ref *live=venus_gpu_resources_live_ref();
++    if(!live||!actual_uuid(owner.identity.boot_id))return VG2_AGAIN;
++    const struct vgr_report *report=NULL;const uint8_t *snapshot=NULL;size_t bytes=0;
++    if(venus_gpu_resources_live_view(live,&report,&snapshot,&bytes)!=VGR_OK||
++        !report||!snapshot||bytes!=VGR_DB_BYTES)return VG2_MISSING;
++    if(!vg2_sha256(snapshot,bytes,owner.identity.observation_digest))return VG2_HASH;
++    r=tick(owner.wait_deadline);if(r!=VG2_OK)return r;
++    owner.identity.epoch=owner.last_us;owner.identity.run_nonce=owner.last_us;
++    owner.identity.p2_session=&owner.p2;owner.live=live;owner.resources=report;
++    /* Identity labels do not grant access. Source references, exclusive165
++     * namespace claim and real163/167 execution leases do that below. */
++    if(owner.last_us>UINT64_MAX-1000000u)return VG2_CLOCK;
++    uint64_t end=owner.last_us+1000000u;
++    r=map_windows(end);if(r!=VG2_OK)return r;
++    r=v165_xnu_prepare(true,&owner.power,&owner.identity,owner.live,owner.firmware,
++        V169_LOG_IOVA,V169_HFI_IOVA,end,&owner.memory_owner);
++    if(r!=VG2_OK)return r;
++    if(!owner.memory_owner)return VG2_MISSING;
++    owner.stage=V169_REGISTER;return VG2_AGAIN;
++}
++static enum vg2_result bind_power(void)
++{
++    struct v161_binding binding={0};binding.identity=owner.identity;binding.resources=owner.resources;
++    binding.live_resources=owner.live;binding.owner_root=owner.root;binding.shared_owner=owner.root;
++    binding.memory=&owner.plan;binding.hfi_iova=V169_HFI_IOVA;binding.log_iova=V169_LOG_IOVA;
++    binding.hfi_interrupt_mask=UINT32_MAX;binding.ao_interrupt_mask=UINT32_MAX;
++    return v161_bind(&owner.power,true,&binding,&power_io,5000000u);
++}
++static enum vg2_result step_locked(void)
++{
++    enum vg2_result r=stopped();if(r!=VG2_OK)return r;
++    if(owner.stage==V169_ACK_OBSERVED)return VG2_OK;
++    if(owner.stage==V169_WAIT_SOURCE)return sources_ready();
++    if(owner.stage==V169_REGISTER){
++        r=v163_xnu_register(true,&owner.power,&owner.identity,owner.live,&owner.root);
++        if(r!=VG2_OK)return r;if(!owner.root)return VG2_MISSING;
++        if(tick(UINT64_MAX)!=VG2_OK||owner.last_us>UINT64_MAX-2000000u)return VG2_CLOCK;
++        owner.operation_deadline=owner.last_us+2000000u;owner.stage=V169_QMP_OPEN;return VG2_AGAIN;
++    }
++    if(owner.stage==V169_PREPARE){
++        r=v161_prepare_step(&owner.power);
++        if(r==VG2_OK){
++            if(owner.power.state!=V161_PREPARED||!owner.bootstrap||!owner.observation)return VG2_MISSING;
++            if(tick(UINT64_MAX)!=VG2_OK||owner.last_us>UINT64_MAX-1000000u)return VG2_CLOCK;
++            owner.operation_deadline=owner.last_us+1000000u;owner.stage=V169_SMMU_LEAVES;return VG2_AGAIN;
++        }
++        return r;
++    }
++    if(owner.stage==V169_P2){
++        r=vg2_p2_step(&owner.p2);
++        if(r==VG2_OK){
++            if(owner.p2.state!=VG2_P2_ACK_OBSERVED||!owner.p2.fresh_fw_init_observed||
++                !owner.p2.fresh_hfi_status_observed||!owner.p2.ack_header||
++                owner.p2.ack_version!=owner.plan.expected_core_version)return VG2_STALE;
++            owner.stage=V169_ACK_OBSERVED;
++        }
++        return r;
++    }
++    bool full=owner.stage==V169_MAP||owner.stage==V169_IRQ||owner.stage==V169_BIND_P2;
++    uint32_t caps=V161_QMP|V161_SHARED_RPMH;
++    if(owner.stage!=V169_QMP_OPEN)caps|=V161_PARENT_PIN;
++    struct v169_token *t=NULL;r=root_acquire(TOKEN_INTERNAL,caps,full,owner.operation_deadline,&t);
++    if(r!=VG2_OK)return r;
++    switch(owner.stage){
++    case V169_QMP_OPEN:
++        r=v163_qmp_open_step(t->canonical,owner.operation_deadline);break;
++    case V169_SMMU_LEAVES:
++        r=smmu_leaf_step(t,owner.operation_deadline);if(r==VG2_OK){owner.stage=V169_POST_CAPTURE;r=VG2_AGAIN;}break;
++    case V169_POST_CAPTURE:
++        r=establish_post(t,owner.operation_deadline);if(r==VG2_OK){owner.stage=V169_MAP;r=VG2_AGAIN;}break;
++    case V169_MAP:
++        r=v165_map_step(t->mapping,owner.operation_deadline);
++        if(r==VG2_OK){owner.mapping_ready=true;owner.stage=V169_IRQ;r=VG2_AGAIN;}break;
++    case V169_IRQ:
++        r=irq_capture(t,true,owner.operation_deadline);
++        if(r==VG2_OK){owner.stage=V169_BIND_P2;r=VG2_AGAIN;}break;
++    case V169_BIND_P2:
++        r=complete_evidence(t,owner.operation_deadline);break;
++    default:r=VG2_STATE;break;
++    }
++    enum vg2_result released=release_token(t);if(released!=VG2_OK)return released;
++    if(r==VG2_OK&&owner.stage==V169_QMP_OPEN){
++        r=bind_power();if(r==VG2_OK){owner.stage=V169_PREPARE;return VG2_AGAIN;}
++    }else if(r==VG2_OK&&owner.stage==V169_BIND_P2){
++        uint32_t sequence=(uint32_t)(owner.identity.run_nonce%4095u)+1u;
++        r=vg2_p2_bind(&owner.p2,true,owner.firmware,V169_LOG_IOVA,V169_HFI_IOVA,
++            &owner.evidence,&p2_io,sequence,1000000u);
++        if(r==VG2_AGAIN)owner.stage=V169_P2;
++    }
++    return r;
++}
++enum vg2_result v169_xnu_start(bool enabled,const struct v169_platform_ref **out)
++{
++    if(out)*out=NULL;if(!out)return VG2_ARGUMENT;
++    if(!gates(enabled))return VG2_DISABLED;
++    unsigned zero=0;if(!__atomic_compare_exchange_n(&owner.lifecycle,&zero,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return VG2_STATE;
++    __atomic_store_n(&owner.api_lock,1u,__ATOMIC_RELEASE);
++    *out=&platform_ref; /* retained diagnostic handle even on a source failure */
++    enum vg2_result r=v168_xnu_firmware_get(true,&owner.firmware_ref);
++    if(r==VG2_OK)r=v168_firmware_query(owner.firmware_ref,&owner.firmware,owner.firmware_digest);
++    if(r==VG2_OK)r=v169_xnu_native_get(true,&owner.native_ref);
++    if(r==VG2_OK)r=v169_native_query(owner.native_ref,&owner.native,owner.native_digest);
++    if(r==VG2_OK)r=vg2_native_memory_plan(owner.firmware,V169_LOG_IOVA,V169_HFI_IOVA,&owner.plan);
++    if(r==VG2_OK&&(!clock_us(NULL,&owner.last_us)||owner.last_us>UINT64_MAX-V169_WAIT_US))r=VG2_CLOCK;
++    if(r==VG2_OK){
++        owner.wait_deadline=owner.last_us+V169_WAIT_US;owner.stage=V169_WAIT_SOURCE;
++        *out=&platform_ref;__atomic_store_n(&owner.lifecycle,2u,__ATOMIC_RELEASE);r=VG2_AGAIN;
++    }else{r=poison(r);__atomic_store_n(&owner.lifecycle,3u,__ATOMIC_RELEASE);}
++    __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return r;
++}
++enum vg2_result v169_xnu_step(const struct v169_platform_ref *ref)
++{
++    if(ref!=&platform_ref)return VG2_ARGUMENT;
++    unsigned lifecycle=__atomic_load_n(&owner.lifecycle,__ATOMIC_ACQUIRE);
++    if(lifecycle!=2u)return lifecycle==3u?stopped():VG2_STATE;
++    unsigned unlocked=0;
++    if(!__atomic_compare_exchange_n(&owner.api_lock,&unlocked,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return VG2_AGAIN;
++    enum vg2_result r=step_locked();
++    if(r!=VG2_OK&&r!=VG2_AGAIN)r=poison(r);
++    __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return r;
++}
++enum vg2_result v169_result_query(const struct v169_platform_ref *ref,struct v169_result *out)
++{
++    if(out)*out=(struct v169_result){0};if(!out||ref!=&platform_ref)return VG2_ARGUMENT;
++    unsigned unlocked=0;
++    if(!__atomic_compare_exchange_n(&owner.api_lock,&unlocked,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return VG2_AGAIN;
++    enum vg2_result r=stopped();
++    if(r==VG2_OK&&owner.stage!=V169_ACK_OBSERVED)r=VG2_AGAIN;
++    *out=(struct v169_result){owner.stage,r,owner.power.state,owner.p2.state,owner.last_us,
++        owner.identity.epoch,owner.identity.run_nonce,owner.post_sampled,owner.native?owner.native->dt_chipid:0u,
++        owner.token_count,owner.writes,owner.confirmed_reset,owner.p2.ack_version,
++        owner.memory_owner!=NULL,owner.p2.fresh_fw_init_observed,owner.stage==V169_ACK_OBSERVED};
++    __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return VG2_OK;
++}
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.h
+@@ -0,0 +1,40 @@
++#ifndef VENUS_GMU_PLATFORM169_H
++#define VENUS_GMU_PLATFORM169_H
++#include "venus_gmu_power.h"
++#include "venus_gmu_dependencies.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define V169_XNU_DEFAULT_ENABLED 0
++struct v169_platform_ref;
++enum v169_stage { V169_NEW, V169_WAIT_SOURCE, V169_REGISTER, V169_QMP_OPEN,
++    V169_PREPARE, V169_SMMU_LEAVES, V169_POST_CAPTURE, V169_MAP,
++    V169_IRQ, V169_BIND_P2, V169_P2, V169_ACK_OBSERVED, V169_FAILED };
++struct v169_result {
++    enum v169_stage stage;
++    enum vg2_result result;
++    enum v161_state power_state;
++    enum vg2_p2_state p2_state;
++    uint64_t sampled_at_us, ownership_epoch, run_nonce, post_sampled_at_us;
++    uint32_t dt_source_chipid, scopes, writes, confirmed_reset, ack_version;
++    bool mappings_retained, firmware_init_observed, fresh_version_ack;
++};
++/* Default off, one-shot source validation and callable bounded stages. No
++ * automatic boot caller/worker, device operation or teardown. Exact driver
++ * gates and diagnostic mutual exclusion are checked before registration.
++ * Start/step serialize the API; hardware stages additionally own real163,
++ * 167,169 and165 references for their entire operation. Unknown writes poison
++ * this boot and keep every mapping, allocation and resource reference. */
++enum vg2_result v169_xnu_start(bool enabled,const struct v169_platform_ref **);
++enum vg2_result v169_xnu_step(const struct v169_platform_ref *);
++enum vg2_result v169_result_query(const struct v169_platform_ref *,struct v169_result *);
++/* Concrete private post-prepare producer used by164 only after authenticating
++ * its actual observation. No public set-ready/set-capability constructor.
++ * Copies/foreign/stale scope identities fail before peripheral access. */
++enum vg2_result v169_observed_dependencies(const struct v164_ref *,
++    const struct v163_scope *,const struct v161_session *,const struct v161_identity *,
++    const struct vgr_live_ref *,uint32_t required,struct v164_dependency_view *,uint64_t);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_platform_plan.h
+@@ -0,0 +1,5 @@
++#ifndef VENUS_GMU_PLATFORM_PLAN169_H
++#define VENUS_GMU_PLATFORM_PLAN169_H
++/* Build receipt pins the actual reviewed incremental161 source. Plan only. */
++static const uint8_t v169_reviewed_power_sha256[32]={0xdd,0x54,0x54,0xc3,0xee,0x5c,0x4c,0x1e,0xfd,0xf5,0x4a,0x4a,0xfc,0xa0,0x14,0xab,0xce,0xa1,0xb7,0xc4,0x72,0x39,0xde,0xd7,0xad,0x1,0xb0,0xa1,0x4b,0xac,0x9e,0xa9};
++#endif
+--- a/bsd/dev/venus_gpu/venus_gmu_power.c
++++ b/bsd/dev/venus_gpu/venus_gmu_power.c
+@@ -190,7 +190,7 @@
+                 }
+         }else if(op->kind==POLL){
+             bool hwcg=op->slot==8u&&(value&2u);
+-            bool clk_on=(op->slot==8u||op->slot==9u)&&((value&0x70000000u)==0x20000000u);
++            bool clk_on=(op->slot==8u||op->slot==9u)&&((value&0xf0000000u)==0x20000000u);
+             if(!hwcg&&!clk_on&&(value&op->mask)!=op->value){
+                 if(s->last_us-s->op_started_us>=op->timeout_us)return VG2_TIMEOUT;
+                 return VG2_AGAIN;
+@@ -346,7 +346,12 @@
+     uint64_t entry,acquire_deadline=outer&&outer<s->deadline_us?outer:s->deadline_us;
+     if(!s->io.monotonic_us(s->io.context,&entry))return stop_without_scope(s,VG2_CLOCK,output);
+     if(entry>=acquire_deadline)return stop_without_scope(s,VG2_TIMEOUT,output);
+-    uint32_t caps=V161_QMP|V161_CX|V161_CLOCKS|V161_PARENT_PIN|V161_CM3|V161_SHARED_RPMH|V161_RDPM_CX;
++    /* QMP and dependency establishment create their own real retained pins.
++     * Requiring CX/PLL readiness before their original transactions would
++     * either deadlock the phase or force a synthetic ownership assertion. */
++    uint32_t caps=V161_QMP|V161_SHARED_RPMH;
++    if(phase||s->state==V161_PREPARE||s->state==V161_PREPARED)
++        caps|=V161_CX|V161_CLOCKS|V161_PARENT_PIN|V161_CM3|V161_RDPM_CX;
+     if(phase)caps|=V161_GBIF|V161_IRQ_OWNER;
+     if(phase==2)caps|=V161_PDC_RSCC;
+     const void *token=NULL;
+--- a/bsd/dev/venus_gpu/venus_gmu_smmu.h
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu.h
+@@ -46,6 +46,18 @@
+  */
+ enum vg2_result v165_mapping_query(const struct v165_scope *,
+     struct v165_memory_view *, uint64_t deadline_us);
++/*169 incremental read-only query. Uses the already-owned private engine
++ * geometry and route; does not retry initialization, TLBI or clear faults.
++ * Reset/GX quiescence was an initialization prerequisite, not a permanent
++ * requirement after this session has legitimately released CM3 reset. */
++struct v165_fault_view {
++    const struct v165_owned_ref *owner;
++    uint64_t sampled_at_us;
++    uint32_t global_fsr, global_status, context_fsr, context_status;
++    uint32_t context_bank, smr_index, sctlr, smr, s2cr;
++};
++enum vg2_result v165_fault_query(const struct v165_scope *,
++    struct v165_fault_view *, uint64_t deadline_us);
+ void v165_abandon(const struct v165_owned_ref *); /* stop only; no undo/free */
+ #ifdef __cplusplus
+ }
+--- a/bsd/dev/venus_gpu/venus_gmu_smmu_memory.c
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu_memory.c
+@@ -61,6 +61,9 @@
+         if(venus_ranges_overlap((struct venus_range){pa,l->pool_bytes},venus_a660_expected.windows[i]))return VG2_OVERLAP;
+     return VG2_OK;
+ }
++/*169: CPU-managed RAM starts above4GiB on this actual ADT. PTE/table PA
++ * fields support48 bits; IOVAs remain32-bit. The actual ID2-derived IAS/OAS
++ * check in select_namespace still runs before the first peripheral write. */
+ static enum vg2_result table_layout_check(const struct v165_layout *l,uint64_t pa,const uint64_t *t,size_t bytes)
+ {
+     if(!l||!t||((uintptr_t)t&7u)||!pa||(pa&16383u))return VG2_ALIGNMENT;
+@@ -68,7 +71,7 @@
+         l->buffer_bytes!=l->page_count*4096u||l->pool_bytes!=l->buffer_span+l->table_span||
+         l->table_span!=round_cpu(l->table_count*4096u)||bytes!=l->table_span||
+         l->buffer_span!=round_cpu(l->page_count*4096u)||
+-        pa>UINT64_C(0x100000000)-l->pool_bytes)return VG2_RANGE;
++        pa>UINT64_C(0x1000000000000)-l->pool_bytes)return VG2_RANGE;
+     if(l->tables[0].level!=1||l->tables[0].key||l->tables[1].level||l->tables[1].key)return VG2_FORMAT;
+     for(uint32_t i=2;i<l->table_count;++i){
+         if(l->tables[i].level<2||l->tables[i].level>3)return VG2_FORMAT;
+--- a/bsd/dev/venus_gpu/venus_gmu_smmu_xnu.c
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu_xnu.c
+@@ -1,3 +1,4 @@
++#include "venus_gmu_smmu.h" /*169 public fault-view declaration before overlay internals */
+ #include "venus_gmu_smmu_internal.h"
+ #include "venus_gmu_smmu_owner.h"
+ #include "venus_gmu_dependencies.h"
+@@ -152,7 +153,7 @@
+         }else if(attr!=(off<owned.layout.buffer_span?VM_WIMG_WCOMB:VM_WIMG_DEFAULT))return VG2_IO;
+         r=budget(end);if(r!=VG2_OK)return r;
+     }
+-    return v165_pool_validate(&owned.layout,owned.pool_pa,(uint64_t)owned.pool,32u);
++    return v165_pool_validate(&owned.layout,owned.pool_pa,(uint64_t)owned.pool,48u);
+ }
+ enum vg2_result v165_xnu_prepare(bool enabled,const struct v161_session *session,
+     const struct v161_identity *identity,const struct vgr_live_ref *source,struct venus_blob firmware,
+@@ -176,11 +177,16 @@
+     if(PAGE_SIZE!=V165_CPU_PAGE_BYTES||PAGE_SHIFT!=14)return terminal(VG2_POLICY);
+     owned.session=session;owned.identity=*identity;owned.live=source;
+     r=budget(end);if(r!=VG2_OK)return terminal(r);
+-    /* One real allocation, below4GiB (all supported SMMUv2 OAS encodings).
++    /* One real allocation in actual managed RAM (this boot starts at4GiB).
++     * max_pnum=0 means no artificial physical ceiling in XNU's actual
++     * vm_page_find_contiguous; sweet_ufs uses the same allocator convention.
++     * Preparation verifies48-bit architectural PA/native-RAM bounds only.
++     * ID2-derived IAS/OAS are checked before any controller write; absence of
++     * sufficient hardware width retains the allocation and fails closed.
+      * No external resource lease is held across kernel allocation/map locks.
+      * NOPAGEWAIT suppresses allocator page waits; it is NOT preemption. */
+     kern_return_t kr=kmem_alloc_contig(kernel_map,&owned.pool,owned.layout.pool_bytes,
+-        V165_CPU_PAGE_BYTES-1u,(ppnum_t)(UINT32_MAX>>PAGE_SHIFT),0,
++        V165_CPU_PAGE_BYTES-1u,0,0,
+         KMA_DATA|KMA_NOPAGEWAIT|KMA_ZERO,VM_KERN_MEMORY_IOKIT);
+     r=budget(end);if(r!=VG2_OK)return terminal(r); /* retain even if it just arrived late */
+     if(kr!=KERN_SUCCESS||!owned.pool)return terminal(VG2_MISSING);
+@@ -387,5 +393,29 @@
+     *view=(struct v165_memory_view){&owned.memory,&owned.evidence,V165_CPU_PAGE_BYTES,
+         owned.layout.table_count,owned.layout.buffer_span-owned.layout.buffer_bytes};return VG2_OK;
+ }
++enum vg2_result v165_fault_query(const struct v165_scope *s,
++    struct v165_fault_view *out,uint64_t end)
++{
++    if(out)*out=(struct v165_fault_view){0};if(!out)return VG2_ARGUMENT;
++    enum vg2_result r=guard(s,end);if(r!=VG2_OK)return r;
++    const struct v165_engine *e=&owned.engine;
++    const struct v165_geometry *g=&e->before[0].geometry;
++    if(!e->ready||e->poisoned||__atomic_load_n(&owned.lifecycle,__ATOMIC_ACQUIRE)!=3u||
++        !g->cb_count||e->cb>=g->cb_count||e->smr>=g->smr_count)return VG2_MISSING;
++    uint64_t cb=V165_SMMU_PA+g->cb_base+((uint64_t)e->cb<<g->page_shift);
++    struct v165_fault_view v={.owner=&owned,.context_bank=e->cb,.smr_index=e->smr};
++    if(!read32(NULL,s,V165_SMMU_PA+0x48u,&v.global_fsr,end)||
++        !read32(NULL,s,V165_SMMU_PA+0x74u,&v.global_status,end)||
++        !read32(NULL,s,cb+0x58u,&v.context_fsr,end)||
++        !read32(NULL,s,cb+0x7f4u,&v.context_status,end)||
++        !read32(NULL,s,cb,&v.sctlr,end)||
++        !read32(NULL,s,V165_SMMU_PA+0x800u+e->smr*4u,&v.smr,end)||
++        !read32(NULL,s,V165_SMMU_PA+0xc00u+e->smr*4u,&v.s2cr,end))return terminal(VG2_IO);
++    r=guard(s,end);if(r!=VG2_OK)return terminal(r);
++    if(v.global_fsr||v.global_status||v.context_fsr||v.context_status||
++        v.sctlr!=e->expected_sctlr||v.smr!=e->expected_smr||v.s2cr!=e->expected_s2cr)
++        return terminal(VG2_IO);
++    v.sampled_at_us=owned.last_us;*out=v;return VG2_OK;
++}
+ void v165_abandon(const struct v165_owned_ref *ref)
+ { if(ref==&owned)terminal(VG2_STATE); }
+--- /dev/null
++++ b/tools/venus-add-gmu-platform.py
+@@ -0,0 +1,110 @@
++#!/usr/bin/env python3
++"""Add this phone's exact native DT source to a new ADT; no device operation.
++
++Run after venus-add-gmu-firmware.py when building an explicit GMU driver image.
++Usage: venus-add-gmu-platform.py INPUT_ADT NATIVE_DTB OUTPUT_ADT
++Existing ADT properties and children remain byte-identical. Inputs are external
++artifacts and must not be committed. Output paths are never overwritten.
++"""
++import argparse
++import hashlib
++import json
++import os
++from pathlib import Path
++import struct
++
++import adt
++
++NATIVE_BYTES = 776903
++NATIVE_SHA256 = "293dfa1058c1e5b11f707e5104aad2828e84944d15abae47172c2396b14ead90"
++NODE = "venus-gmu-platform"
++MAX_ADT_BYTES = 32 * 1024 * 1024
++
++
++def require(value, message):
++    if not value:
++        raise ValueError(message)
++
++
++def validate_adt(data):
++    require(8 <= len(data) <= MAX_ADT_BYTES, "ADT size outside bounds")
++    nodes = 0
++
++    def walk(at, depth):
++        nonlocal nodes
++        nodes += 1
++        require(depth <= 64 and nodes <= 4096, "ADT tree exceeds bounds")
++        require(at + 8 <= len(data), "Truncated ADT node")
++        props, children = struct.unpack_from("<II", data, at)
++        require(props <= 256 and children <= 1024, "ADT count exceeds bounds")
++        at += 8
++        names = set()
++        for _ in range(props):
++            require(at + 36 <= len(data), "Truncated ADT property")
++            name = data[at:at + 32].split(b"\0", 1)[0]
++            require(name and name not in names, "Empty or duplicate ADT property")
++            names.add(name)
++            size = struct.unpack_from("<I", data, at + 32)[0] & 0x7fffffff
++            at += 36
++            require(size <= len(data) - at, "ADT property escapes input")
++            at += (size + 3) & ~3
++            require(at <= len(data), "Truncated ADT padding")
++        for _ in range(children):
++            at = walk(at, depth + 1)
++        return at
++
++    require(walk(0, 0) == len(data), "Trailing ADT data")
++
++
++def build(original, native):
++    require(len(native) == NATIVE_BYTES, "Wrong native DT length")
++    require(hashlib.sha256(native).hexdigest() == NATIVE_SHA256,
++            "Native DT is not this phone's exact checked capture")
++    validate_adt(original)
++    root, end = adt.parse(original)
++    require(end == len(original) and adt.serialize(root) == original,
++            "Input ADT is not byte-preserving under the canonical parser")
++    require(all(child.name != NODE for child in root.children),
++            "ADT already has a GMU platform source")
++    source = adt.Node()
++    source.props = [("name", 0, NODE.encode() + b"\0"),
++                    ("native-dtb", 0, native)]
++    root.children.append(source)
++    result = adt.serialize(root)
++    validate_adt(result)
++    restored, end = adt.parse(result)
++    require(end == len(result) and restored.children[-1].name == NODE,
++            "New platform source failed roundtrip")
++    require(restored.children[-1].prop("native-dtb") == native,
++            "New native DT bytes differ")
++    restored.children.pop()
++    require(adt.serialize(restored) == original,
++            "An original ADT field changed")
++    return result
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("input_adt", type=Path)
++    parser.add_argument("native_dtb", type=Path)
++    parser.add_argument("output_adt", type=Path)
++    args = parser.parse_args()
++    require(args.input_adt.stat().st_size <= MAX_ADT_BYTES, "ADT too large")
++    require(args.native_dtb.stat().st_size == NATIVE_BYTES, "Wrong native DT length")
++    original = args.input_adt.read_bytes()
++    result = build(original, args.native_dtb.read_bytes())
++    descriptor = os.open(args.output_adt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
++    with os.fdopen(descriptor, "wb") as output:
++        output.write(result)
++        output.flush()
++        os.fsync(output.fileno())
++    require(args.output_adt.read_bytes() == result, "Output readback differs")
++    print(json.dumps({"input_adt_sha256": hashlib.sha256(original).hexdigest(),
++                      "output_adt_sha256": hashlib.sha256(result).hexdigest(),
++                      "output_adt_bytes": len(result), "native_bytes": NATIVE_BYTES,
++                      "native_sha256": NATIVE_SHA256,
++                      "original_adt_preserved": True, "hardware_operations": 0}, indent=2))
++
++
++if __name__ == "__main__":
++    main()

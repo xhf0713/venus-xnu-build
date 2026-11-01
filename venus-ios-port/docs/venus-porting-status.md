@@ -31,7 +31,7 @@ unverified.
 | Parse memory/GIC/PSCI/UFS map | done for Recovery DTB | redacted `fdt_inventory.py` output and `venus_hw_summary.py` |
 | GPU/GMU/SMMU inventory | Recovery DTB plus KGSL runtime registration done | KGSL, GMU, GPUCC, SMMU registers/IRQs, GPU carve-out and `Adreno660v2` sysfs readback |
 | Host shim checks | done for the diagnostic artifact | Homebrew LLVM cross-build, zero C `ABS64` relocations, zero unresolved symbols, and host framebuffer render |
-| XNU build for `venus` | CI run 41316350552, commit f93ae496, built through 0158; build passed | separate validate retains the older 0137 parser advisory; latest completed hardware sample is 0155 dual10xcall; 0158 A78 trial is being deployed |
+| XNU build for `venus` | CI through0171 passed full build, every-patch checks and Linux validate in run41341951875, commit5d189b03 | latest completed hardware sample is0155 dual10xcall;0158 A78 was booted once and still awaits physical/log readback |
 | Diagnostic shim temporary boot | passed | `fastboot boot` returned `OKAY`; user photo shows shim loader and read-only UFS/GPT probe |
 | XNU temporary boot | **done 2026-10-30**: public arm64 SWEET kernel + binary `0136` patch boots on venus to BSD userland (`execve("/sbin/launchd")`) | screen photos transcribed in `NOTES.md` |
 | iOS root and services | journaled HFSX mount and natural keychain database creation verified on 2026-11-01 UTC after restoring the original Keychains uid | matched persistent-log readback and raw catalog metadata; the earlier migration traps are absent in this captured run |
@@ -72,5 +72,8 @@ read-only GPU/GMU inventory, followed by a firmware handshake and one fenced
 2D command. CPU framebuffer output remains the fallback throughout these
 stages.
 
-The next concrete step (root build for venus, why dyld fails, and the Linux
-runbook) is [venus-root-plan.md](venus-root-plan.md).
+The next device step is the pending0158 A78 readback, followed by the reviewed
+X1/all8 route. A separately prepared0171 G1 test will then require actual fresh
+FW_INIT and a new HFI version ACK; source integration or a successful build
+does not establish GPU execution. The earlier root reconstruction/runbook is
+[venus-root-plan.md](venus-root-plan.md).

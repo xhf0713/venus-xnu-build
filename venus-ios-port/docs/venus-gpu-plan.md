@@ -158,8 +158,8 @@ TLB commands once, with bounded sync and no retry after an unknown outcome.
 Current missing retained providers still prevent all of its hardware access.
 The diagnostic only reports 164 source observations and MISSING/held0; it has
 not run on the phone. The 0167 ACTIVE producer and 0168 checked ADT firmware
-source passed full CI run41337791651. Neither has an actual GMU startup caller
-yet. Firmware is passed as ADT data rather than committed into source or
+source passed full CI run41337791651. A later opt-in startup caller is now
+integrated in0171 but has not run on the phone. Firmware is passed as ADT data rather than committed into source or
 written onto the existing root volume.
 
 The current XNU-managed RAM starts at 4 GiB. Review found that 0165's initial
@@ -167,5 +167,29 @@ below-4-GiB allocator/table restriction cannot supply that RAM. The 0169
 incremental source now allows owned physical addresses up to the architectural
 table bound, then checks actual observed SMMU IAS/OAS before any controller
 write. The GMU IOVA limit remains 32 bits. High-memory and insufficient-width
-host witnesses pass; this correction has not yet been integrated or run on
+host witnesses pass; this correction is integrated in0169 but has not run on
 the device. The 0166 read-only image never invokes the allocator.
+
+The0169 concrete broker now connects the private native-DT and firmware
+sources to the existing power, transport, memory and firmware stages. Its
+initial source-only handoff remains immutable;0170 adds the reviewed native
+management-clock/provider preparation before the first GPUCC read. The
+provider only configures a stable cold domain. An already-on domain without
+an owned handoff is reported as missing, before161 prepare access. The native
+retain-regs bit11 operation follows the actual CX-on poll and precedes the
+settle delay; the post-prepare producer independently reads it back. A fresh
+typed provider query is required for each new root scope, while its derived
+child retains the original observation and sample time.
+
+The0171 thin worker is default off, requires all seven explicit driver gates,
+and excludes the0166 diagnostic. It advances the real169 bounded API, keeps
+short hardware polls continuous, and schedules or logs only after the backend
+confirms no active or uncertain-release scope. It reports both worker and
+driver status, real boot UUID/source identity, FW_INIT and a new sequence-
+matched version ACK; renderer remains0. It stops at G1, before GX/CP/SQE/ZAP,
+the startup HFI performance packets or drawing. The complete169–171 source
+series passed build, every-patch checks and Linux validate in CI run41341951875. Host
+models, single-TU compilation and independent source review do not establish
+runtime firmware execution. The separate G1 image/helper preparation must
+bind the actual successful CI kernel and preserve every original ADT field
+and root file while adding only the checked firmware/native-DT source nodes.

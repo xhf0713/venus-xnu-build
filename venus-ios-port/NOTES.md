@@ -1907,5 +1907,63 @@ restriction, keeping32-bit IOVA and enforcing observed SMMU IAS/OAS before
 the first controller write. Actual vm_resident max_pnum0 semantics and native
 GMU's64-bit coherent DMA mask were checked.10 new high-memory/fault witnesses
 pass;32-bit IAS and OAS each reject with zero writes. This source correction
-is not yet integrated or device-tested.169 real platform and170 native
-configuration-bus/GDSC probe remain in progress; no GPU run has occurred.
+was not integrated or device-tested at that checkpoint. The following entry
+records its later source integration; no GPU run has occurred.
+
+### 0169–0171 real backend, provider and worker integrate with full CI
+
+CI5d189b03f5de81c060f798ffe0340f1e06373bea/run41341951875 completed successfully:
+build124953668354, every-patch checks and Linux validate124953668500 all pass.
+Main independently rehashed169's26 sealed files,170's127 and after170's16.
+Original169 patchf7bf07766de0c1d15d6633ef5356139a2c0ac294cdbc38226c1427f3ab000c44
+replays from root168 with zero fuzz/offset. Five changed existing created files
+also match fresh reconstruction through the root168 series. All14 candidates
+and every untouched base file match; the standalone170 C/H match its seal.
+
+Integrated170 patch0cec179392e5c7168f6a21f08f4d706b12fa6903fd7781bd8616a345f30da37c
+combines those C/H, the reviewed three-file after170 increment and exactly one
+standard BSD object. Genuine167 completion and164 authentication precede170
+bind/step/query. A pending or missing/ON-without-handoff provider never reaches
+161 PREPARE. Each new root scope gets a fresh typed170 query; its single child
+borrows the unchanged receipt/time. Native management clock precedes GPUCC
+reads; bit11 follows the real CX-on poll, is allowed by only its exact RMW
+policy, and is independently required in post96. The source-plan digest is
+the actual final power.c SHAef3263cd7293c4f3dbf19ba70d1c82f2b9ec3e364bcf67c52518afe730cae306.
+
+169 also fixes the initial165 high-PA ceiling for the actual managed RAM
+starting at4GiB. Physical pages/table descriptors may use the architectural
+bound; IOVA remains32-bit and actual SMMU IAS/OAS are checked before its first
+controller write. Original165/166/169 seals remain untouched. Ten high-memory
+and fault witnesses, source boundary/helper cases and actual TUs passed in
+their separate package. The final170 integration adds only three targeted
+joint cases and three TUs; it does not rerun the old large models. Successful
+FW/HFI paths in these cases still model OS APIs,163/167 and hardware/FW.
+
+Integrated171 patch2bd07e58aa49d06fa71429c9946f7e4f8bcf527e5f3d3816523644339a07ef51
+adds the approved pacing query, thin worker, one BSD object and one Venus-only
+UFS hook. Worker SHAe3a2c0550bf4f158f9859ed937ac3220e8eec4babd77e2b8390900c4c71a4e09
+requires all seven gates exactly1 and diagnostic0 before one atomic attempt.
+Short native polls get zero scheduler delay, source waits are bounded, and
+all waits/logs require an authenticated no-active-scope hint. Unknown release
+sets a sticky failure and exits quietly without step/retry/forced release.
+The worker limits are65536 steps and180s of checked monotonic time, not a
+hard real-time scheduling guarantee. Standard thread termination is not a
+claim that a retained hardware lease has been released.
+
+The real query ABI returnsOK for a copied snapshot, carrying driver state in
+out.result. Main corrected the new boundary model to that convention, then
+reran only its29 ASan/UBSan cases. All pass with the same final worker SHA as
+the actual BSD TU. Independent read-only review of worker/pacing/ACK/hook
+has no concrete blocker; report SHA1f2818696aaa7e451f55ba08bd38e56d6e56d119ab8db6a4ce987e08309de9fa.
+Final170/171 patches independently replay with zero fuzz/offset and exact
+candidate bytes. Root validation passes171 patches/163 created files/34 Python
+tools/18 shell scripts. Backup/gmu-platform171-20261101 contains771 rehashed
+files/35294898B plus later worker-seal and exactCI metadata supplements.
+
+The G1 helper/image preparation is separate and still underway. No new device
+phase, Recovery identity, deployment intent, runtime result or owner acceptance
+exists. Current fastboot/ADB listings are empty; last known action remains158
+A78's single15:20:31UTC boot. Its real readback, thenX1/all8, remain first when
+the user returns. G1 will target only freshFW_INIT and a new sequence-matched
+HFI version ACK. GX/CP/SQE/ZAP, the startup HFI vote packets, drawing and actual
+iOS acceleration remain unverified and outside this worker's execution path.

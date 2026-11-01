@@ -1,0 +1,484 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -126,6 +126,7 @@
+ bsd/dev/venus_gpu/venus_gmu_native_decode.c	standard
+ bsd/dev/venus_gpu/venus_gmu_native_source.c	standard
+ bsd/dev/venus_gpu/venus_gmu_platform.c	standard
++bsd/dev/venus_gpu/venus_gmu_provider.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies_xnu.c	standard
+ bsd/dev/venus_gpu/venus_gmu_readonly.c	standard
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.c
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.c
+@@ -5,6 +5,7 @@
+ #include "venus_gmu_native_source.h"
+ #include "venus_gmu_firmware_source.h"
+ #include "venus_gmu_bootstrap.h"
++#include "venus_gmu_provider.h"
+ #include "venus_gmu_smmu.h"
+ #include "venus_gmu_transports.h"
+ #include "venus_sha256.h"
+@@ -53,11 +54,12 @@
+     const struct v165_scope *mapping;
+     struct v169_token *parent;
+     struct v167_pin_view rails;
++    struct v170_receipt provider;
+     struct v169_post_view post;
+     uintptr_t thread;
+     uint64_t deadline,last_read_pa;
+     uint32_t active,kind,capabilities,last_read_value;
+-    bool holds31,holds96,last_read_valid,child_used;
++    bool holds31,holds96,holds_provider,last_read_valid,child_used;
+ };
+ struct v169_window { uint64_t pa;uint32_t bytes;bool writable;vm_offset_t va; };
+ static struct v169_context {
+@@ -76,6 +78,7 @@
+     const struct vgr_report *resources;
+     const struct v163_root_ref *root;
+     const struct v167_ref *bootstrap;
++    const struct v170_ref *provider;
+     const struct v164_ref *observation;
+     const struct v165_owned_ref *memory_owner;
+     struct vg2_runtime_evidence evidence;
+@@ -84,6 +87,7 @@
+     uint64_t last_us,wait_deadline,operation_deadline,leaf_started,post_sampled;
+     uint32_t token_count,writes,leaf_index,confirmed_reset;
+     bool leaf_written,post_owned,mapping_ready,irq_owned,reset_known;
++    bool provider_ready; /* only actual170 step OK plus authentic query can set */
+     struct v169_post_view first_post;
+     struct v165_fault_view faults;
+     struct v161_irq_receipt irq;
+@@ -172,7 +176,7 @@
+ }
+ static bool raw_read(const struct v169_token *t,uint64_t pa,uint32_t *out,uint64_t end)
+ {
+-    vm_offset_t va;if(!out||transport_guard(t,end)!=VG2_OK||(va=mapped(pa,false))==0)return false;
++    vm_offset_t va;if(!out||transport_guard(t,end)!=VG2_OK||!t->holds_provider||(va=mapped(pa,false))==0)return false;
+ #ifdef V169_HOST_TEST
+     *out=v169_test_read32(va);
+ #else
+@@ -182,7 +186,7 @@
+ }
+ static bool raw_write(const struct v169_token *t,uint64_t pa,uint32_t value,uint64_t end)
+ {
+-    vm_offset_t va;if(transport_guard(t,end)!=VG2_OK||(va=mapped(pa,true))==0)return false;
++    vm_offset_t va;if(transport_guard(t,end)!=VG2_OK||!t->holds_provider||(va=mapped(pa,true))==0)return false;
+     ++owner.writes;
+ #ifdef V169_HOST_TEST
+     bool delivered=v169_test_write32(va,value);
+@@ -239,6 +243,22 @@
+         !t->rails.rail_acknowledged_at_us[i])return VG2_MISSING;
+     t->holds31=true;return VG2_OK;
+ }
++/* Concrete management/configuration ownership is separate from31 and96.
++ * Capture once on each new canonical scope; children borrow this unchanged
++ * original receipt while that exact irrevocable parent remains held. */
++static enum vg2_result provider_capture(struct v169_token *t,uint64_t end)
++{
++    if(!owner.provider||!t->holds31)return VG2_MISSING;
++    enum vg2_result r=v170_provider_query(owner.provider,t->canonical,&owner.power,&owner.identity,
++        owner.live,&t->provider,end);if(r!=VG2_OK)return r;
++    r=tick(end);if(r!=VG2_OK)return r;
++    if(t->provider.reference!=owner.provider||t->provider.bootstrap!=owner.bootstrap||
++        t->provider.owner!=owner.root||!id_same(t->provider.identity,&owner.identity)||
++        !t->provider.sampled_at_us||t->provider.sampled_at_us>owner.last_us||
++        !t->provider.management_retained||!t->provider.provider_configured||
++        t->provider.unknown_retained||t->provider.reason!=V170_COLD_CONFIGURED)return VG2_MISSING;
++    t->holds_provider=true;return VG2_OK;
++}
+ static const uint64_t post_addresses[POST_WORDS]={
+     CC+0x106cu,CC+0x1540u,RESET_PA,CC+0x100cu,CC+0x158cu,
+     CC+0x1120u,CC+0x1124u,CC+0x117cu,CC+0x1180u,CC+0x11bcu,
+@@ -256,7 +276,7 @@
+ static enum vg2_result post_validate(const struct v169_post_view *v)
+ {
+     const uint32_t *a=v->raw;
+-    if((a[0]&0xf007u)!=0x8000u||!(a[1]&0x80000000u)||
++    if((a[0]&0xf807u)!=0x8800u||!(a[1]&0x80000000u)||
+         !owner.reset_known||a[2]!=owner.confirmed_reset)return VG2_POLICY;
+     /* Quiescence is required only while initializing the owned165 namespace.
+      * Firmware execution may change GX status later; it cannot revoke the
+@@ -338,7 +358,11 @@
+     t->canonical=canonical;t->thread=(uintptr_t)current_thread();t->deadline=end;
+     t->kind=kind;t->capabilities=caps;t->active=1;owner.active_root=t;
+     r=transport_guard(t,end);if(r!=VG2_OK)goto failed;
+-    if(caps&V161_PARENT_PIN){r=rails_capture(t,end);if(r!=VG2_OK)goto failed;}
++    if(caps&V161_PARENT_PIN){
++        r=rails_capture(t,end);if(r!=VG2_OK)goto failed;
++        if(!owner.provider_ready){r=VG2_MISSING;goto failed;}
++        r=provider_capture(t,end);if(r!=VG2_OK)goto failed;
++    }
+     if(full){
+         r=post_capture(t,end);if(r!=VG2_OK)goto failed;
+         r=v165_scope_acquire(owner.memory_owner,t->canonical,owner.observation,end,&t->mapping);
+@@ -373,7 +397,7 @@
+     }
+     struct v169_token *p=(struct v169_token *)(uintptr_t)parent;
+     if(!known_token(p)||p!=owner.active_root||p->kind!=TOKEN_P2||!p->mapping||
+-        !p->holds31||!p->holds96||p->child_used||owner.active_child||
++        !p->holds31||!p->holds96||!p->holds_provider||p->child_used||owner.active_child||
+         transport_guard(p,end)!=VG2_OK)return VG2_STALE;
+     uint32_t expected=prepared|V161_GBIF|V161_IRQ_OWNER;
+     if(owner.p2.state==VG2_P2_NATIVE_POST_FW)expected|=V161_PDC_RSCC;
+@@ -386,7 +410,7 @@
+     struct v169_token *t=&token_slots[owner.token_count++];
+     t->parent=p;t->canonical=child;t->thread=p->thread;t->deadline=end;t->kind=TOKEN_CHILD;
+     t->capabilities=caps;t->active=1;t->holds31=true;t->holds96=true;
+-    t->rails=p->rails;t->post=p->post;owner.active_child=t;
++    t->rails=p->rails;t->post=p->post;t->provider=p->provider;t->holds_provider=true;owner.active_child=t;
+     r=transport_guard(t,end);
+     if(r!=VG2_OK){(void)release_token(t);return r;}*out=t;return VG2_OK;
+ }
+@@ -434,6 +458,17 @@
+         r=v164_xnu_observe(true,t->canonical,&owner.power,&owner.identity,owner.live,end,&owner.observation);
+         if(r!=VG2_OK)return r;
+     }
++    /* Source-native management leaf and GDSC probe precede161's very first
++     * GPUCC load. A provisional170 ref is no grant; keep DEPENDENCIES pending
++     * until actual cold configuration and a fresh query both succeed. */
++    if(!owner.provider){
++        r=v170_provider_bind(true,t->canonical,owner.bootstrap,&owner.power,&owner.identity,
++            owner.live,end,&owner.provider);if(r!=VG2_OK)return r;
++        if(!owner.provider)return VG2_MISSING;
++    }
++    r=v170_provider_step(owner.provider,t->canonical,end);if(r!=VG2_OK)return r;
++    r=provider_capture(t,end);if(r!=VG2_OK)return r;
++    owner.provider_ready=true;
+     return v167_observed_v161(owner.observation,t->canonical,binding,out,end);
+ }
+ static enum vg2_result power_ddr_submit(void *context,const void *token,const struct v161_binding *binding,
+@@ -459,7 +494,8 @@
+ {
+     if(!op||!op->pa||(op->pa&3u))return false;
+     if(owner.power.state==V161_PREPARE){
+-        if(op->pa==CC+0x106cu)return op->mask==1u||op->mask==0xf006u;
++        if(op->pa==CC+0x106cu)return op->mask==1u||op->mask==0xf006u||
++            (op->kind==1u&&op->mask==0x800u&&op->value==0x800u);
+         if(op->pa==CC+0x1540u)return op->mask==0x80000000u;
+         if(op->pa==CC+0x11bcu)return op->mask==15u;
+         if(op->pa==0x00634f18u)return op->kind==2u&&op->value==200u&&op->mask==UINT32_MAX;
+--- a/bsd/dev/venus_gpu/venus_gmu_platform_plan.h
++++ b/bsd/dev/venus_gpu/venus_gmu_platform_plan.h
+@@ -1,5 +1,5 @@
+ #ifndef VENUS_GMU_PLATFORM_PLAN169_H
+ #define VENUS_GMU_PLATFORM_PLAN169_H
+ /* Build receipt pins the actual reviewed incremental161 source. Plan only. */
+-static const uint8_t v169_reviewed_power_sha256[32]={0xdd,0x54,0x54,0xc3,0xee,0x5c,0x4c,0x1e,0xfd,0xf5,0x4a,0x4a,0xfc,0xa0,0x14,0xab,0xce,0xa1,0xb7,0xc4,0x72,0x39,0xde,0xd7,0xad,0x1,0xb0,0xa1,0x4b,0xac,0x9e,0xa9};
++static const uint8_t v169_reviewed_power_sha256[32]={0xef,0x32,0x63,0xcd,0x72,0x93,0xc4,0xf3,0xdb,0xf1,0x9b,0xa7,0xd,0x1c,0x82,0xf2,0xb9,0xec,0x3e,0x36,0x4b,0xcf,0x67,0xc5,0x25,0x18,0xaf,0xe7,0x30,0xca,0xe3,0x6};
+ #endif
+--- a/bsd/dev/venus_gpu/venus_gmu_power.c
++++ b/bsd/dev/venus_gpu/venus_gmu_power.c
+@@ -110,6 +110,8 @@
+     add(s,RMW,CC+0x106c,1,0,0,0);
+     add(s,DELAY,0,0,0,1,0);
+     add(s,POLL,CC+0x1540,0x80000000u,0x80000000u,500,0);
++    /* NativeDTretain-regs: gdsc_enable sets bit11 only after successfulON. */
++    add(s,RMW,CC+0x106c,0x800u,0x800u,0,0);
+     add(s,DELAY,0,0,0,2,0);
+     add(s,READ_HUB,CC+0x11bc,15,0,0,0);
+     /* Native caller passes200000, helper divides by1000: annotation200.
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_provider.c
+@@ -0,0 +1,257 @@
++/*170 nativeprovider subset, exact7ede gdsc_probe930 and GCC critical2232.
++ * No fullGPUCC probe: excludes3D PLLs, arbitraryroots, GX/CM3/SMMU writes. */
++#include "venus_gmu_provider.h"
++#include "venus_gmu_transports.h"
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(VENUS_PROVIDER_HOST_TEST)
++#ifdef VENUS_PROVIDER_HOST_TEST
++#include "venus_provider_test_shim.h"
++#else
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++extern vm_offset_t ml_io_map_with_prot(vm_offset_t,vm_size_t,vm_prot_t);
++#endif
++#define GCC_PAGE UINT64_C(0x00170000)
++#define CC_PAGE UINT64_C(0x03d90000)
++#define PAGE_BYTES 0x4000u
++#define CFG 0x1004u
++#define STATUS_MASK 0xf0000000u
++#define FORCE_OFF (1u<<22)
++#define CONFIG_MASK 0xf006u
++#define CONFIG_VALUE 0x8000u
++#define MAX_STEPS 512u
++#define MAX_ACCESS 128u
++#define TOTAL_US UINT64_C(1000000)
++enum stage {NEW,CFG_WAIT,PROBE,WRITE_CONFIG,VERIFY_CONFIG,READY,ON_UNOWNED,STOPPED};
++struct v170_ref {unsigned source_private;};
++static const struct v170_ref private_ref={170u};
++static struct {
++    unsigned lifecycle,steps,polls,accesses;
++    enum stage stage;
++    enum vg2_result failure,io_error;
++    const struct v167_ref *bootstrap;
++    const struct v161_session *session;
++    const struct vgr_live_ref *source;
++    const struct v163_root_ref *owner;
++    struct v161_identity identity;
++    vm_offset_t gcc,cc;
++    struct v170_receipt receipt;
++    uint64_t end_us,last_us,next_poll;
++    uint32_t gcc_initial,gcc_target,gdscr_target;
++    bool write_attempted,cx_write_attempted;
++} provider;
++static bool equal(const uint8_t *a,const uint8_t *b,size_t n)
++{for(size_t i=0;i<n;i++)if(a[i]!=b[i])return false;return true;}
++static bool same_id(const struct v161_identity *a,const struct v161_identity *b)
++{return a&&b&&a->epoch==b->epoch&&a->run_nonce==b->run_nonce&&a->p2_session==b->p2_session&&equal(a->boot_id,b->boot_id,16)&&equal(a->observation_digest,b->observation_digest,32);}
++static bool now_us(uint64_t *us)
++{uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);*us=ns/1000u;return ns!=0;}
++static enum vg2_result stop(enum vg2_result result,enum v170_reason reason)
++{
++    if(result==VG2_AGAIN)result=VG2_STALE;
++    provider.stage=STOPPED;provider.failure=result;provider.receipt.reason=reason;provider.receipt.provider_configured=false;
++    provider.receipt.unknown_retained|=provider.write_attempted;return result;
++}
++static enum vg2_result io_result(void)
++{return provider.io_error==VG2_OK?VG2_IO:provider.io_error;}
++static bool tick(const struct v163_scope *scope,uint64_t end)
++{
++    struct v163_scope_view view={0};uint64_t current=0;
++    enum vg2_result r=v163_scope_query(scope,provider.session,&provider.identity,provider.source,&view,end);
++    if(r!=VG2_OK){provider.io_error=r;return false;}
++    if(view.root!=provider.owner||!same_id(view.identity,&provider.identity)){provider.io_error=VG2_STALE;return false;}
++    if(!now_us(&current)||current<provider.last_us){provider.io_error=VG2_CLOCK;return false;}
++    provider.last_us=current;
++    if(current>=end){provider.io_error=VG2_TIMEOUT;return false;}
++    return true;
++}
++static uint32_t load(vm_offset_t base,uint32_t offset)
++{
++#ifdef VENUS_PROVIDER_HOST_TEST
++    return v170_test_load(base,offset);
++#else
++    uint32_t value=*(const volatile uint32_t *)(base+offset);
++    __asm__ volatile("dmb oshld" ::: "memory");return value;
++#endif
++}
++static void store(vm_offset_t base,uint32_t offset,uint32_t value)
++{
++#ifdef VENUS_PROVIDER_HOST_TEST
++    v170_test_store(base,offset,value);
++#else
++    __asm__ volatile("dmb oshst" ::: "memory");*(volatile uint32_t *)(base+offset)=value;
++    __asm__ volatile("dsb osh" ::: "memory");
++#endif
++}
++static bool read(const struct v163_scope *scope,bool cc,uint32_t offset,uint32_t *out,uint64_t end)
++{
++    if(!out||++provider.accesses>MAX_ACCESS){provider.io_error=VG2_LIMIT;return false;}
++    if(!tick(scope,end))return false;
++    *out=load(cc?provider.cc:provider.gcc,offset);
++    if(*out==UINT32_MAX){provider.io_error=VG2_IO;return false;}
++    return tick(scope,end);
++}
++static bool native_clock(uint32_t value)
++{
++    if(!(value&1u)||(value&FORCE_OFF))return false;
++    if(value&2u)return true; /* exactnative HWCG bypass, not an invented onbit */
++    uint32_t masked=value&STATUS_MASK;
++    return !(masked&0x80000000u)||masked==0x20000000u;
++}
++static bool management(const struct v163_scope *scope,uint32_t *value,uint64_t end)
++{
++    if(!read(scope,false,CFG,value,end))return false;
++    if(!native_clock(*value)){provider.io_error=VG2_MISSING;return false;}
++    return true;
++}
++static bool manager_read(const struct v163_scope *scope,uint32_t offset,uint32_t *out,uint64_t end)
++{
++    uint32_t clock=0;
++    if(offset!=0x106cu&&offset!=0x1540u&&offset!=0x100cu&&offset!=0x158cu){provider.io_error=VG2_POLICY;return false;}
++    /* Actualcriticalleaf proof precedes EVERY manager load; no read-down check. */
++    return management(scope,&clock,end)&&read(scope,true,offset,out,end);
++}
++static bool tuple(const struct v163_scope *scope,struct v170_tuple *out,uint64_t end)
++{
++    return management(scope,&out->gcc_cfg_ahb,end)&&
++        manager_read(scope,0x106c,&out->cx_gdscr,end)&&manager_read(scope,0x1540,&out->cx_status,end)&&
++        manager_read(scope,0x100c,&out->gx_gdscr,end)&&manager_read(scope,0x158c,&out->gx_clamp,end);
++}
++static bool same_tuple(const struct v170_tuple *a,const struct v170_tuple *b)
++{
++    return ((a->gcc_cfg_ahb^b->gcc_cfg_ahb)&~STATUS_MASK)==0&&a->cx_gdscr==b->cx_gdscr&&
++        a->cx_status==b->cx_status&&a->gx_gdscr==b->gx_gdscr&&a->gx_clamp==b->gx_clamp;
++}
++static enum vg2_result pins(const struct v163_scope *scope,const struct v167_ref *ref,
++    const struct v161_session *session,const struct v161_identity *id,const struct vgr_live_ref *source,
++    struct v167_pin_view *view,uint64_t end)
++{
++    enum vg2_result r=v167_pins_query(ref,scope,session,id,source,view,end);if(r!=VG2_OK)return r;
++    if(view->reference!=ref||view->capabilities!=31u||!same_id(view->identity,id)||
++        view->level[0]<384u||view->level[1]<384u||view->level[2]<384u)return VG2_MISSING;
++    return VG2_OK;
++}
++enum vg2_result v170_provider_bind(bool enabled,const struct v163_scope *scope,const struct v167_ref *ref,
++    const struct v161_session *session,const struct v161_identity *id,const struct vgr_live_ref *source,
++    uint64_t end,const struct v170_ref **out)
++{
++    unsigned venus=0,gate=V170_XNU_DEFAULT_ENABLED;if(out)*out=NULL;if(!out)return VG2_ARGUMENT;
++    if(!enabled)return VG2_DISABLED;
++    PE_parse_boot_argn("venus",&venus,sizeof(venus));PE_parse_boot_argn("venusgmu",&gate,sizeof(gate));
++    if(venus!=1u||gate!=1u)return VG2_DISABLED;
++    struct v167_pin_view view={0};enum vg2_result r=pins(scope,ref,session,id,source,&view,end);if(r!=VG2_OK)return r;
++    if(provider.lifecycle)return VG2_STATE;
++    provider.lifecycle=1u;provider.bootstrap=ref;provider.owner=view.owner;provider.identity=*id;
++    provider.session=session;provider.source=source;provider.last_us=view.sampled_at_us;
++    provider.receipt=(struct v170_receipt){.reference=&private_ref,.bootstrap=ref,.owner=view.owner,.identity=&provider.identity,.reason=V170_CLOCK_PENDING};
++    if(provider.last_us>UINT64_MAX-TOTAL_US)return stop(VG2_CLOCK,V170_FAILED);
++    provider.end_us=provider.last_us+TOTAL_US;if(end<provider.end_us)provider.end_us=end;
++    provider.gcc=ml_io_map_with_prot((vm_offset_t)GCC_PAGE,PAGE_BYTES,VM_PROT_READ|VM_PROT_WRITE);
++    if(!provider.gcc||!tick(scope,end))return stop(VG2_IO,V170_FAILED);
++    provider.stage=NEW;provider.lifecycle=2u;*out=&private_ref;return VG2_OK;
++}
++enum vg2_result v170_provider_step(const struct v170_ref *ref,const struct v163_scope *scope,uint64_t end)
++{
++    if(ref!=&private_ref)return VG2_ARGUMENT;
++    struct v163_scope_view source_view={0};
++    enum vg2_result r=v163_scope_query(scope,provider.session,&provider.identity,provider.source,&source_view,end);
++    if(r!=VG2_OK)return r; /* nonowner/busy cannot mutate another execution */
++    if(provider.lifecycle!=2u||source_view.root!=provider.owner)return VG2_STATE;
++    if(provider.stage==STOPPED)return provider.failure;
++    if(provider.stage==ON_UNOWNED)return VG2_MISSING;
++    if(provider.stage==READY)return VG2_OK;
++    if(end>provider.end_us)end=provider.end_us;
++    struct v167_pin_view held={0};r=pins(scope,provider.bootstrap,provider.session,&provider.identity,provider.source,&held,end);
++    if(r!=VG2_OK)return stop(r,V170_SOURCE_CHANGED);
++    provider.accesses=0;provider.io_error=VG2_OK;
++    if(++provider.steps>MAX_STEPS)return stop(VG2_LIMIT,V170_FAILED);
++    if(end>provider.end_us)end=provider.end_us;
++    if(!tick(scope,end))return stop(io_result(),V170_FAILED);
++    if(provider.stage==NEW){
++        uint32_t first=0,second=0;
++        if(!read(scope,false,CFG,&first,end)||!read(scope,false,CFG,&second,end))return stop(io_result(),V170_FAILED);
++        if(((first^second)&~STATUS_MASK)||(second&FORCE_OFF))return stop(VG2_STALE,V170_TRANSITION_CONFLICT);
++        provider.gcc_initial=second;provider.gcc_target=second|1u;
++        if(!(second&1u)){
++            if(!tick(scope,end))return stop(io_result(),V170_FAILED);
++            provider.write_attempted=true;store(provider.gcc,CFG,provider.gcc_target);
++            if(!tick(scope,end))return stop(io_result(),V170_UNKNOWN_WRITE);
++        }
++        provider.stage=CFG_WAIT;return VG2_AGAIN;
++    }
++    if(provider.stage==CFG_WAIT){
++        if(provider.next_poll){if(!tick(scope,end))return stop(io_result(),V170_FAILED);if(provider.last_us<provider.next_poll)return VG2_AGAIN;}
++        uint32_t value=0;
++        if(!read(scope,false,CFG,&value,end))return stop(io_result(),V170_FAILED);
++        provider.receipt.actual.gcc_cfg_ahb=value;provider.receipt.sampled_at_us=provider.last_us;
++        if((value&~STATUS_MASK)!=(provider.gcc_target&~STATUS_MASK))return stop(VG2_IO,V170_UNKNOWN_WRITE);
++        if(!native_clock(value)){
++            if(++provider.polls>=200u)return stop(VG2_TIMEOUT,V170_FAILED);
++            provider.next_poll=provider.last_us+1u;return VG2_AGAIN;
++        }
++        provider.receipt.management_retained=true;
++        provider.cc=ml_io_map_with_prot((vm_offset_t)CC_PAGE,PAGE_BYTES,VM_PROT_READ|VM_PROT_WRITE);
++        if(!provider.cc||!tick(scope,end))return stop(VG2_IO,V170_FAILED);
++        provider.stage=PROBE;provider.receipt.reason=V170_COLD_PENDING;return VG2_AGAIN;
++    }
++    struct v170_tuple a={0},b={0};
++    if(!tuple(scope,&a,end)||!tuple(scope,&b,end))return stop(io_result(),V170_FAILED);
++    if(!same_tuple(&a,&b))return stop(VG2_STALE,V170_TRANSITION_CONFLICT);
++    provider.receipt.actual=b;provider.receipt.sampled_at_us=provider.last_us;
++    if(provider.stage==PROBE){
++        provider.receipt.before=b;
++        if((b.cx_gdscr^b.cx_status)&0x80000000u)return stop(VG2_STALE,V170_TRANSITION_CONFLICT);
++        if(b.cx_status&0x80000000u){
++            provider.stage=ON_UNOWNED;provider.receipt.reason=V170_INHERITED_ON;return VG2_MISSING;
++        }
++        if(!(b.cx_gdscr&1u))return stop(VG2_POLICY,V170_TRANSITION_CONFLICT);
++        if((b.gx_gdscr&0x80000000u)||!(b.gx_gdscr&1u)||!(b.gx_clamp&1u))return stop(VG2_POLICY,V170_GX_CONFLICT);
++        provider.gdscr_target=(b.cx_gdscr&~CONFIG_MASK)|CONFIG_VALUE;
++        provider.stage=WRITE_CONFIG;return VG2_AGAIN;
++    }
++    if(provider.stage==WRITE_CONFIG){
++        if(!same_tuple(&b,&provider.receipt.before))return stop(VG2_STALE,V170_SOURCE_CHANGED);
++        if(b.cx_gdscr!=provider.gdscr_target){
++            if(!tick(scope,end))return stop(io_result(),V170_FAILED);
++            provider.write_attempted=provider.cx_write_attempted=true;
++            store(provider.cc,0x106cu,provider.gdscr_target);
++            if(!tick(scope,end))return stop(io_result(),V170_UNKNOWN_WRITE);
++        }
++        provider.stage=VERIFY_CONFIG;return VG2_AGAIN;
++    }
++    if(provider.stage==VERIFY_CONFIG){
++        if(b.cx_gdscr!=provider.gdscr_target||b.cx_status!=provider.receipt.before.cx_status||
++            b.gx_gdscr!=provider.receipt.before.gx_gdscr||b.gx_clamp!=provider.receipt.before.gx_clamp)
++            return stop(VG2_STALE,V170_UNKNOWN_WRITE);
++        provider.stage=READY;provider.receipt.reason=V170_COLD_CONFIGURED;provider.receipt.provider_configured=true;return VG2_OK;
++    }
++    return stop(VG2_STATE,V170_FAILED);
++}
++enum vg2_result v170_provider_query(const struct v170_ref *ref,const struct v163_scope *scope,
++    const struct v161_session *session,const struct v161_identity *id,const struct vgr_live_ref *source,
++    struct v170_receipt *out,uint64_t end)
++{
++    if(out)*out=(struct v170_receipt){0};if(!out||ref!=&private_ref)return VG2_ARGUMENT;
++    struct v167_pin_view held={0};enum vg2_result r=pins(scope,provider.bootstrap,session,id,source,&held,end);if(r!=VG2_OK)return r;
++    if(provider.lifecycle!=2u||session!=provider.session||source!=provider.source||!same_id(id,&provider.identity))return VG2_STALE;
++    if(provider.stage!=READY){*out=provider.receipt;return provider.stage==STOPPED?provider.failure:VG2_MISSING;}
++    provider.accesses=0;provider.io_error=VG2_OK;struct v170_tuple a={0},b={0};
++    if(!tuple(scope,&a,end)||!tuple(scope,&b,end)){r=stop(io_result(),V170_FAILED);*out=provider.receipt;return r;}
++    /* Only management/provider configuration is promised. Legitimate161
++     * power-on transitions may change CXstatus/collapse during this query.
++     * FW may later change GX/clamp; fresh values are diagnostics only. */
++    if(((a.gcc_cfg_ahb^b.gcc_cfg_ahb)&~STATUS_MASK)||
++        (a.cx_gdscr&CONFIG_MASK)!=CONFIG_VALUE||(b.cx_gdscr&CONFIG_MASK)!=CONFIG_VALUE){
++        r=stop(VG2_STALE,V170_SOURCE_CHANGED);*out=provider.receipt;return r;}
++    /* CX may now legitimately be on because161 enabled it; this ref never
++     * claims that action or reset. Configuration/criticalclock stay retained. */
++    provider.receipt.actual=b;provider.receipt.sampled_at_us=provider.last_us;*out=provider.receipt;return VG2_OK;
++}
++const char *v170_reason_name(enum v170_reason reason)
++{
++    static const char *const names[]={"not-bound","management-clock-pending","cold-provider-pending","cold-provider-configured","inherited-on-no-handoff","transition-conflict","inherited-gx-conflict","source-changed","unknown-write-retained","provider-failed"};
++    return (unsigned)reason<sizeof(names)/sizeof(names[0])?names[reason]:"invalid-reason";
++}
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_provider.h
+@@ -0,0 +1,42 @@
++#ifndef VENUS_GMU_PROVIDER170_H
++#define VENUS_GMU_PROVIDER170_H
++#include "venus_gmu_bootstrap.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define V170_XNU_DEFAULT_ENABLED 0
++struct v170_ref;
++enum v170_reason { V170_NOT_BOUND, V170_CLOCK_PENDING, V170_COLD_PENDING,
++    V170_COLD_CONFIGURED, V170_INHERITED_ON, V170_TRANSITION_CONFLICT,
++    V170_GX_CONFLICT, V170_SOURCE_CHANGED, V170_UNKNOWN_WRITE, V170_FAILED };
++struct v170_tuple {uint32_t gcc_cfg_ahb,cx_gdscr,cx_status,gx_gdscr,gx_clamp;};
++struct v170_receipt {
++    const struct v170_ref *reference;
++    const struct v167_ref *bootstrap;
++    const struct v163_root_ref *owner;
++    const struct v161_identity *identity;
++    struct v170_tuple before,actual;
++    uint64_t sampled_at_us;
++    enum v170_reason reason;
++    bool management_retained,provider_configured,unknown_retained;
++};
++/* Explicitenabled ANDvenus1 ANDoverallvenusgmu1, genuine167active31 and163
++ * canonical scope. No new owner/lock/ready setter or init/worker caller.
++ * The provisional ref is NOT a configuration grant; query must return OK.
++ * One-shot static lifetime, including unknown failures. Never disable/undo. */
++enum vg2_result v170_provider_bind(bool enabled,const struct v163_scope *,
++    const struct v167_ref *,const struct v161_session *,const struct v161_identity *,
++    const struct vgr_live_ref *,uint64_t deadline_us,const struct v170_ref **);
++enum vg2_result v170_provider_step(const struct v170_ref *,const struct v163_scope *,uint64_t deadline_us);
++/* OK only after actualcold setup/readback. InheritedON without a concrete
++ * handoff returnsMISSING with its original observed provenance; no down-GMU
++ * reset read and no GDSCR overwrite. A ready ref ownsmanagement/configuration,
++ * NEVER CX-on,CM3-reset,HUB,SMMU,3D or suspend/resume authority. */
++enum vg2_result v170_provider_query(const struct v170_ref *,const struct v163_scope *,
++    const struct v161_session *,const struct v161_identity *,const struct vgr_live_ref *,
++    struct v170_receipt *,uint64_t deadline_us);
++const char *v170_reason_name(enum v170_reason);
++#ifdef __cplusplus
++}
++#endif
++#endif
