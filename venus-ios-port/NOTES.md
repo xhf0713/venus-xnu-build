@@ -1271,3 +1271,45 @@ step is to verify that run's build job, fetch only its kernel ZIP member,
 preserve the successful lock-screen ADT/root files when packaging, then boot
 and verify actual ST -> HID -> UI response. Preparation and readback scripts
 are under /tmp/venus-touch144. Do not substitute CI success for touch success.
+
+### First 0144 touch trial sent (2026-11-01 UTC)
+
+CI run 41275868469 built exact commit
+92d05fdb345eddb63617edcba6400f64cbd9c6e7 successfully, including the all-patches
+check. The separate advisory validate job still fails at the known 0137
+GNU-patch replay check; the whole workflow is therefore not green. The kernel
+ZIP member was fetched by HTTP ranges, decompressed and CRC-checked; SHA-256
+is 7ea36555a4721d2843152e2082d2c7a76fac5899e8b8aac6f74c3ac54ecfcb3d.
+
+Stage3 image SHA-256 is
+de99402d33bc896ed0ef88931b0dda4de6a774eb17ad3cd77b33728b7c8cc1be. Independent
+packaging readback confirms all nine load segments match the CI kernel; the
+full ADT, four root-file overrides and DTB match the successful 0143 baseline.
+The 582-byte command line retains prior boot settings and adds the opt-in
+Venus stage3/reset1/600-second touch trial plus one-second persistent log flush.
+
+Recovery preflight retained the captured boot ID, root identity and unmounted
+userdata. The user reconnected USB after reboot into fastboot. Product, B slot
+and partition capacity matched; vendor_boot_b was flashed once and the same
+verified handoff shim booted at 2026-11-01T05:24:33.134417+00:00. Screen/touch acceptance is pending.
+No new root-volume block patch was applied. Prepared images, source/tests,
+packaging review and deployment receipts are backed up under
+backup/touch144-20261101.
+
+The first 0144 user observation was Apple logo followed by black screen, with
+no visible lock screen. Recovery readback twice matches SHA-256
+dbe8f51d2f2cd02d17da15009570f38219f9d452529cb377f1f21d7af71aebb8
+(84,478 bytes, flush121, no wrap). The captured log has a journaled HFS mount,
+no captured kernel panic or repeated migration failure, and an orderly
+`SWEET FB: display off` followed by continuing user-space activity. This does
+not yet explain why the lock screen was not observed.
+
+Touch clock/FIFO setup reached protocol1,16x32 FIFOs. GPIO132 is initially
+cfg0x1/io0: GPIO input with pull-down, not an enabled AVDD output. Explicit
+GPIO22 reset completed, but no controller-ready event arrived within100 polls
+(200 GENI operations); the three printed FIFO samples are all zero. Chip ID
+and sysinfo were not queried because reset-ready failure short-circuited the
+next step. `fault=0` establishes only command completion, not slave response.
+Native Recovery regulator sysfs reports L2C enabled at1.8V plus GPIO132 fixed
+regulator enabled, while L3C is disabled with zero users. These are Recovery
+state/cached framework results, not proof of PMIC rail state during XNU boot.
