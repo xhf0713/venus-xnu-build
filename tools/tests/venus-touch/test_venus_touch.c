@@ -13,15 +13,22 @@ static uint32_t se_regs[VT_SE_SIZE / 4u];
 static uint64_t now_ns, sleep_deadline, hid_ready_at;
 static unsigned se_reads, se_writes, writes, aborts, scans, resets;
 static unsigned thread_starts, terminated, hid_count, tests;
+static unsigned avdd_writes, fb_reads, sysinfo_reads, fifo_reads;
+static uint64_t reset_low_at, avdd_enabled_at;
+static bool reset_low_seen, avdd_enable_seen;
 static unsigned opcode, expected, position, reply_size, reply_position;
 static unsigned queued, queue_position;
 static uint8_t last_command[256], reply[256], event_queue[256];
 static uint8_t model_id[2];
 static bool stall_tx, corrupt_rx_count, corrupt_rx_last, rcg_stall;
 static bool scan_error, reset_pending;
-static int boot_venus, boot_enabled, boot_stage;
-struct simulated_hid_event { int slot, down, x, y; };
-static struct simulated_hid_event hid_events[16];
+static bool suppress_ready, invalid_sysinfo, avdd_cfg_ignored, avdd_out_ignored;
+static bool avdd_pad_stuck_low, reset_pad_stuck_low, reset_pad_stuck_high;
+static bool reset_cfg_unreadable_at_release, reset_io_unreadable_at_release;
+static bool reset_config_changed_at_release, reset_raised_at_release;
+static int boot_venus, boot_enabled, boot_stage, boot_reset, boot_avdd;
+struct test_hid_event { int slot, down, x, y; };
+static struct test_hid_event hid_events[16];
 
 static uint32_t *
 reg_address(vm_offset_t base, uint32_t off)
@@ -50,19 +57,22 @@ set_reply(void)
 	reply_position = 0;
 	assert(expected <= sizeof(reply));
 	if (last_command[0] == 0xfb) {
+		fb_reads++;
 		assert(expected == 3 && last_command[1] == 0x20);
 		reply[1] = model_id[0]; reply[2] = model_id[1];
 	} else if (last_command[0] == 0xa7) {
+		sysinfo_reads++;
 		assert(expected == 209 && last_command[1] == 0 && last_command[2] == 0);
-		reply[1] = 0xa5; reply[2] = 1;
+		reply[1] = invalid_sysinfo ? 0u : 0xa5u; reply[2] = 1;
 		reply[17] = 0x84; reply[21] = 0x48;
 		reply[81] = 0x7f; reply[82] = 0x0c;
 		reply[83] = 0x9f; reply[84] = 0x05;
 		reply[85] = 16; reply[86] = 36;
 	} else if (last_command[0] == 0x87) {
+		fifo_reads++;
 		assert((expected - 1u) % 8u == 0);
 		if (reset_pending) {
-			reply[1] = 0x03;
+			if (!suppress_ready) { reply[1] = 0x03; }
 			reset_pending = false;
 		} else if (queue_position < queued) {
 			unsigned n = expected - 1u;
@@ -78,6 +88,30 @@ set_reply(void)
 uint32_t
 venus_test_mmio_read(vm_offset_t base, uint32_t off)
 {
+	if (base == VT_TLMM_PA) {
+		unsigned pin = off / 0x1000u;
+		if (pin == 22u && vt.avdd && vt.reset_held && vt.spi_ready) {
+			if (off % 0x1000u == 0u && reset_cfg_unreadable_at_release) { return 0xffffffffu; }
+			if (off % 0x1000u == 4u && reset_io_unreadable_at_release) { return 0xffffffffu; }
+			if (off % 0x1000u == 4u && reset_raised_at_release) { return VT_PIN_IN | VT_PIN_OUT; }
+			if (off % 0x1000u == 0u && reset_config_changed_at_release) {
+				return tlmm_regs[off / 4u] & ~VT_PIN_OE;
+			}
+		}
+		if (off % 0x1000u == 4u) {
+			uint32_t cfg = tlmm_regs[VT_PIN_CFG(pin) / 4u];
+			uint32_t io = tlmm_regs[off / 4u];
+			if ((cfg & (VT_PIN_FUNC_MASK | VT_PIN_OE)) == VT_PIN_OE) {
+				/* IN is read-only and reflects the driven pad, not a written
+				 * copy of bit0. Fault injection can keep the physical pad low. */
+				io = (io & ~VT_PIN_IN) | ((io & VT_PIN_OUT) ? VT_PIN_IN : 0u);
+				if ((pin == 132u && avdd_pad_stuck_low) ||
+				    (pin == 22u && reset_pad_stuck_low)) { io &= ~VT_PIN_IN; }
+				if (pin == 22u && reset_pad_stuck_high) { io |= VT_PIN_IN; }
+			}
+			return io;
+		}
+	}
 	if (base == VT_WRAP_PA) {
 		assert_se_clock_precondition();
 		assert(off == 4u);
@@ -128,8 +162,27 @@ venus_test_mmio_write(vm_offset_t base, uint32_t off, uint32_t value)
 	} else if (base == VT_TLMM_PA) {
 		unsigned pin = off / 0x1000u;
 		assert((pin >= 48u && pin <= 51u && off % 0x1000u == 0) ||
-		    (pin == 22u && vt.stage == 3 && vt.reset == 1));
+		    (pin == 22u && vt.stage == 3 && vt.reset == 1) ||
+		    (pin == 132u && vt.avdd == 1u && vt.stage == 3u && vt.reset == 1u));
+		if (pin == 132u) {
+			avdd_writes++;
+			/* No AVDD write until reset is actually a GPIO low output. */
+			assert((tlmm_regs[VT_PIN_CFG(22) / 4u] & (VT_PIN_OE | VT_PIN_FUNC_MASK)) == VT_PIN_OE);
+			assert(!(tlmm_regs[VT_PIN_IO(22) / 4u] & VT_PIN_OUT));
+			assert(reset_low_seen);
+			if (off % 0x1000u == 0u) {
+				assert(tlmm_regs[VT_PIN_IO(132) / 4u] & VT_PIN_OUT || avdd_out_ignored);
+				if (avdd_cfg_ignored) { return; }
+			}
+			if (off % 0x1000u == 4u && avdd_out_ignored) { return; }
+		}
+		if (pin >= 48u && pin <= 51u && vt.avdd) {
+			assert(avdd_enable_seen && now_ns - avdd_enabled_at >= 15000000ull);
+			assert(!(tlmm_regs[VT_PIN_IO(22) / 4u] & VT_PIN_OUT));
+		}
 		if (pin == 22u && off % 0x1000u == 4u && (value & VT_PIN_OUT)) {
+			assert(reset_low_seen && now_ns - reset_low_at >= 10000000ull);
+			if (vt.avdd) { assert(avdd_enable_seen && now_ns - avdd_enabled_at >= 15000000ull); }
 			resets++;
 			reset_pending = true;
 		}
@@ -177,6 +230,19 @@ venus_test_mmio_write(vm_offset_t base, uint32_t off, uint32_t value)
 		}
 	}
 	*reg_address(base, off) = value;
+	if (base == VT_TLMM_PA) {
+		unsigned pin = off / 0x1000u;
+		uint32_t cfg = tlmm_regs[VT_PIN_CFG(pin) / 4u];
+		uint32_t io = tlmm_regs[VT_PIN_IO(pin) / 4u];
+		if ((cfg & (VT_PIN_OE | VT_PIN_FUNC_MASK)) == VT_PIN_OE) {
+			if (pin == 22u && !(io & VT_PIN_OUT) && !reset_low_seen) {
+				reset_low_seen = true; reset_low_at = now_ns;
+			}
+			if (pin == 132u && (io & VT_PIN_OUT) && !avdd_enable_seen) {
+				avdd_enable_seen = true; avdd_enabled_at = now_ns;
+			}
+		}
+	}
 }
 
 vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t size)
@@ -203,13 +269,15 @@ int PE_parse_boot_argn(const char *name, void *value, int size)
 	if (!strcmp(name, "venus")) { memcpy(value, &boot_venus, 4); return 1; }
 	if (!strcmp(name, "venustouch")) { memcpy(value, &boot_enabled, 4); return 1; }
 	if (!strcmp(name, "venustouchstage") && boot_stage) { memcpy(value, &boot_stage, 4); return 1; }
+	if (!strcmp(name, "venustouchreset") && boot_reset) { memcpy(value, &boot_reset, 4); return 1; }
+	if (!strcmp(name, "venustouchavdd") && boot_avdd) { memcpy(value, &boot_avdd, 4); return 1; }
 	return 0;
 }
 int sweet_hid_touch_ready(void) { return now_ns >= hid_ready_at; }
 void sweet_hid_touch(int slot, int down, int x, int y)
 {
 	assert(hid_count < sizeof(hid_events) / sizeof(hid_events[0]));
-	hid_events[hid_count++] = (struct simulated_hid_event){slot, down, x, y};
+	hid_events[hid_count++] = (struct test_hid_event){slot, down, x, y};
 }
 
 static void
@@ -223,7 +291,14 @@ reset_model(unsigned stage, bool clocks_on)
 	opcode = expected = position = reply_size = reply_position = 0;
 	stall_tx = corrupt_rx_count = corrupt_rx_last = rcg_stall = false;
 	scan_error = reset_pending = false;
-	boot_venus = boot_enabled = boot_stage = 0;
+	suppress_ready = invalid_sysinfo = avdd_cfg_ignored = avdd_out_ignored = false;
+	avdd_pad_stuck_low = reset_pad_stuck_low = reset_pad_stuck_high = false;
+	reset_cfg_unreadable_at_release = reset_io_unreadable_at_release = false;
+	reset_config_changed_at_release = reset_raised_at_release = false;
+	avdd_writes = fb_reads = sysinfo_reads = fifo_reads = 0;
+	reset_low_at = avdd_enabled_at = 0;
+	reset_low_seen = avdd_enable_seen = false;
+	boot_venus = boot_enabled = boot_stage = boot_reset = boot_avdd = 0;
 	model_id[0] = 0x36; model_id[1] = 0x40;
 	vt.stage = stage; vt.start_delay = 20; vt.div = 4; vt.poll_ms = 100; vt.seconds = 30;
 	gcc_regs[VT_GCC_VOTE / 4u] = 1u << 5; /* unrelated vote must survive */
@@ -251,6 +326,18 @@ passed(const char *name)
 {
 	tests++;
 	fprintf(stderr, "PASS %s\n", name);
+}
+
+static void
+prepare_avdd_handoff(void)
+{
+	reset_model(3u, false);
+	vt.reset = vt.avdd = 1u;
+	/* Actual run144 handoff: inputs, pull-down, OUT latch and pad low. */
+	tlmm_regs[VT_PIN_CFG(22) / 4u] = 1u;
+	tlmm_regs[VT_PIN_IO(22) / 4u] = 0;
+	tlmm_regs[VT_PIN_CFG(132) / 4u] = 1u;
+	tlmm_regs[VT_PIN_IO(132) / 4u] = 0;
 }
 
 int main(void)
@@ -290,7 +377,7 @@ int main(void)
 	reset_model(2, false); tlmm_regs[VT_PIN_IO(132) / 4u] = 0; vt_worker(NULL, 0);
 	assert(writes == 0 && vt.transfers == 0 && resets == 0 && scans == 0 && tlmm_regs[VT_PIN_IO(132) / 4u] == 0); passed("known AVDD-off condition stops before any hardware write");
 	reset_model(3, false); vt.reset = 1; hid_ready_at = 30000000000ull; vt_worker(NULL, 0);
-	assert(scans == 1 && resets == 1 && hid_count == 3 && !vt.parser.active_mask);
+	assert(scans == 1 && resets == 1 && avdd_writes == 0 && hid_count == 3 && !vt.parser.active_mask);
 	assert(hid_events[0].down == 1 && hid_events[0].x == 100 && hid_events[0].y == 200);
 	assert(hid_events[1].down == 1 && hid_events[1].x == 110 && hid_events[1].y == 210 && hid_events[2].down == 0);
 	assert(now_ns >= 60000000000ull && now_ns < 61000000000ull); passed("stage3 explicit reset, late HID, advertised FIFO tail and bounded session");
@@ -302,6 +389,76 @@ int main(void)
 	reset_model(1, false); venus_touch_init(); assert(thread_starts == 0 && writes == 0);
 	reset_model(1, false); boot_venus = boot_enabled = 1; venus_touch_init(); venus_touch_init();
 	assert(thread_starts == 1 && vt.stage == 1 && vt.start_delay == 20); passed("default disabled, opt-in stage1, and single worker");
+
+	prepare_avdd_handoff(); vt_worker(NULL, 0);
+	assert(avdd_writes == 2 && resets == 1 && scans == 1 && hid_count == 3);
+	assert(fb_reads == 2 && sysinfo_reads == 1 && !vt.ready_timeout);
+	assert(tlmm_regs[VT_PIN_CFG(132) / 4u] == 0x201u);
+	assert(venus_test_mmio_read(VT_TLMM_PA, VT_PIN_IO(132)) == 3u);
+	assert(tlmm_regs[VT_PIN_CFG(22) / 4u] == 0x2c0u && !vt.reset_held);
+	passed("run144 input-low handoff: reset held, AVDD OUT before OE, settle15ms before SPI mux and release");
+	prepare_avdd_handoff();
+	tlmm_regs[VT_PIN_CFG(132) / 4u] = (1u << 17) | (1u << 11) | (4u << 6) | (5u << 2) | 3u;
+	vt_worker(NULL, 0);
+	assert(tlmm_regs[VT_PIN_CFG(132) / 4u] == ((1u << 17) | (1u << 11) | (1u << 12) | (4u << 6) | VT_PIN_OE | 3u));
+	assert(scans == 1 && avdd_writes == 2); passed("GPIO132 preserves drive pull reserved fields and enables advertised eGPIO");
+	prepare_avdd_handoff(); avdd_cfg_ignored = true; vt_worker(NULL, 0);
+	assert(avdd_writes == 2 && resets == 0 && vt.transfers == 0 && scans == 0 && vt.reset_held);
+	assert(tlmm_regs[VT_PIN_CFG(48) / 4u] == 0); passed("ignored AVDD config write stops before SPI pin mux and commands");
+	prepare_avdd_handoff(); avdd_out_ignored = true; vt_worker(NULL, 0);
+	assert(avdd_writes == 2 && resets == 0 && vt.transfers == 0 && scans == 0); passed("ignored AVDD latch write cannot pass the pad check");
+	prepare_avdd_handoff(); avdd_pad_stuck_low = true; vt_worker(NULL, 0);
+	assert(tlmm_regs[VT_PIN_IO(132) / 4u] & VT_PIN_OUT);
+	assert(avdd_writes == 2 && resets == 0 && vt.transfers == 0 && scans == 0); passed("AVDD latch high with pad low stops after bounded settle");
+	for (unsigned fail_io = 0; fail_io < 2u; ++fail_io) {
+		prepare_avdd_handoff();
+		tlmm_regs[(fail_io ? VT_PIN_IO(132) : VT_PIN_CFG(132)) / 4u] = 0xffffffffu;
+		vt_worker(NULL, 0);
+		assert(avdd_writes == 0 && !reset_low_seen && resets == 0 && vt.transfers == 0);
+	}
+	passed("unreadable AVDD cfg or IO stops before all GPIO writes");
+	prepare_avdd_handoff(); reset_pad_stuck_high = true; vt_worker(NULL, 0);
+	assert(avdd_writes == 0 && resets == 0 && vt.transfers == 0 && scans == 0); passed("reset pad stuck high blocks AVDD enable");
+	prepare_avdd_handoff(); reset_pad_stuck_low = true; vt_worker(NULL, 0);
+	assert(avdd_writes == 2 && resets == 1 && vt.transfers == 0 && !vt.ready_timeout && fb_reads == 0);
+	passed("reset high latch with low pad stops before controller reads");
+	for (unsigned failure = 0; failure < 4u; ++failure) {
+		prepare_avdd_handoff();
+		reset_cfg_unreadable_at_release = failure == 0u;
+		reset_io_unreadable_at_release = failure == 1u;
+		reset_config_changed_at_release = failure == 2u;
+		reset_raised_at_release = failure == 3u;
+		vt_worker(NULL, 0);
+		assert(avdd_writes == 2 && resets == 0 && vt.transfers == 0 && fb_reads == 0 && scans == 0);
+	}
+	passed("reset release refuses unreadable cfg IO changed configuration or lost low hold");
+	prepare_avdd_handoff(); suppress_ready = true; vt_worker(NULL, 0);
+	assert(vt.ready_timeout && vt.id_valid && fifo_reads == 100 && fb_reads == 2 && sysinfo_reads == 0);
+	assert(vt.transfers == 204 && scans == 0 && now_ns < 22000000000ull);
+	passed("ready timeout logs two valid FB replies but never reads sysinfo or scans");
+	prepare_avdd_handoff(); suppress_ready = true; model_id[0] = model_id[1] = 0; vt_worker(NULL, 0);
+	assert(vt.ready_timeout && !vt.id_valid && fifo_reads == 100 && fb_reads == 2 && sysinfo_reads == 0);
+	assert(vt.transfers == 204 && scans == 0 && now_ns < 22000000000ull);
+	passed("all-zero FB after ready timeout remains bounded diagnostic failure");
+	prepare_avdd_handoff(); corrupt_rx_count = true; vt_worker(NULL, 0);
+	assert(vt.faulted && aborts == 1 && !vt.ready_timeout && fb_reads == 0 && scans == 0 && vt.transfers == 2);
+	passed("ready transfer error aborts once without follow-on ID probe");
+	prepare_avdd_handoff(); model_id[0] = model_id[1] = 0; vt_worker(NULL, 0);
+	assert(!vt.id_valid && vt.sysinfo_valid && scans == 0 && fb_reads == 2);
+	passed("AVDD and ready cannot bypass nonempty chip-ID requirement");
+	prepare_avdd_handoff(); invalid_sysinfo = true; vt_worker(NULL, 0);
+	assert(vt.id_valid && !vt.sysinfo_valid && scans == 0 && sysinfo_reads == 1);
+	passed("AVDD ready and chip-ID cannot bypass valid sysinfo requirement");
+	static const int invalid_args[][3] = {{1,0,1}, {2,0,1}, {3,0,1}, {3,1,2}};
+	for (unsigned i = 0; i < sizeof(invalid_args) / sizeof(invalid_args[0]); ++i) {
+		reset_model(1, false); boot_venus = boot_enabled = 1;
+		boot_stage = invalid_args[i][0]; boot_reset = invalid_args[i][1]; boot_avdd = invalid_args[i][2];
+		venus_touch_init(); assert(thread_starts == 0 && writes == 0);
+	}
+	passed("AVDD rejects stage1 stage2 reset-not-selected and nonboolean opt-ins");
+	reset_model(1, false); boot_venus = boot_enabled = boot_reset = boot_avdd = 1; boot_stage = 3;
+	venus_touch_init(); assert(thread_starts == 1 && vt.avdd == 1 && vt.reset == 1 && vt.stage == 3 && writes == 0);
+	passed("explicit stage3 reset and AVDD args schedule exactly one worker without immediate writes");
 	fprintf(stderr, "%u transport contract tests passed\n", tests);
 	return 0;
 }
