@@ -10,6 +10,16 @@
   `0173` binds buffers and submissions to that ACK's ownership epoch and
   rejects duplicate handles or nonzero queues. Host ASan/UBSan gate, IOVA and
   submission tests pass; no device renderer or firmware execution is claimed.
+
+- 2026-11-04 hardware check: with serial `7bede822`, `product=venus`, slot
+  `b`, `unlocked=yes`, and `is-userspace=no`, the prepared 0171 G1
+  `vendor_boot171-a55-g1.img` was sent through `fastboot boot` and both
+  transfer/bootloader commands returned `OKAY`. The phone remained in
+  Fastboot for the following minute (`slot-unbootable:b=no`, retry count 6),
+  with no ADB or Recovery readback. This does not test the G1 worker: the
+  payload is in the vendor ramdisk, while direct `fastboot boot` leaves the
+  flashed vendor ramdisk unchanged. A temporary `vendor_boot_b` write is
+  required for the next hardware trial and remains separately gated.
 - Baseline copied locally from `aTechGeekDev/ios-apollo` for its XNU patch
   series, shim and host tools.
 - The baseline targets Mi 10T/Mi 10T Pro (`apollo`, SM8250/Snapdragon 865).
