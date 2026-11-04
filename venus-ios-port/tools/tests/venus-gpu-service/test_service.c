@@ -77,11 +77,20 @@ int main(void)
     assert(v173_profile_build(&s, &venus_a660_expected, overlap, &rejected) == V173_RANGE);
     assert(v173_profile_build(&s, &venus_a660_expected, gmu_vma, NULL) == V173_ARGUMENT);
 
-    struct v173_buffer command = { 0x60004000u, 0x1000u, V173_BUFFER_UNCACHED_SHARED };
-    struct v173_buffer fence = { 0x60008000u, 0x1000u, V173_BUFFER_UNCACHED_SHARED };
+    struct v173_buffer command = {
+        .iova = 0x60004000u, .bytes = 0x1000u,
+        .flags = V173_BUFFER_UNCACHED_SHARED, .handle = 1u, .owner_epoch = 77u
+    };
+    struct v173_buffer fence = {
+        .iova = 0x60008000u, .bytes = 0x1000u,
+        .flags = V173_BUFFER_UNCACHED_SHARED, .handle = 2u, .owner_epoch = 77u
+    };
     assert(v173_buffer_validate(&p, &command, V173_BUFFER_COMMAND) == V173_OK);
     assert(v173_buffer_validate(&p, &fence, V173_BUFFER_FENCE) == V173_OK);
-    struct v173_submission sub = { command, fence, 16u, 1u };
+    struct v173_submission sub = {
+        .command = command, .fence = fence, .command_bytes = 16u,
+        .fence_value = 1u, .queue_id = 0u, .owner_epoch = 77u
+    };
     assert(v173_submission_validate(&p, &sub) == V173_OK);
 
     command.iova |= 4u; assert(v173_buffer_validate(&p, &command, V173_BUFFER_COMMAND) == V173_ALIGNMENT);
@@ -91,9 +100,23 @@ int main(void)
     assert(v173_buffer_validate(&p, &command, V173_BUFFER_COMMAND) == V173_POLICY);
     command.flags = V173_BUFFER_UNCACHED_SHARED; command.iova = fence.iova;
     sub.command = command; assert(v173_submission_validate(&p, &sub) == V173_OVERLAP);
-    sub.command = (struct v173_buffer){ 0x60004000u, 0x1000u, V173_BUFFER_UNCACHED_SHARED };
+    sub.command = (struct v173_buffer){
+        .iova = 0x60004000u, .bytes = 0x1000u,
+        .flags = V173_BUFFER_UNCACHED_SHARED, .handle = 1u, .owner_epoch = 77u
+    };
     sub.command_bytes = 2u; assert(v173_submission_validate(&p, &sub) == V173_POLICY);
     sub.command_bytes = 16u; sub.fence_value = 0;
+    assert(v173_submission_validate(&p, &sub) == V173_POLICY);
+
+    command.owner_epoch = 76u;
+    assert(v173_buffer_validate(&p, &command, V173_BUFFER_COMMAND) == V173_STALE);
+    command.owner_epoch = 77u; command.handle = 0u;
+    assert(v173_buffer_validate(&p, &command, V173_BUFFER_COMMAND) == V173_POLICY);
+    command.handle = 1u; sub.command = command; sub.owner_epoch = 76u;
+    assert(v173_submission_validate(&p, &sub) == V173_STALE);
+    sub.owner_epoch = 77u; sub.queue_id = 1u;
+    assert(v173_submission_validate(&p, &sub) == V173_POLICY);
+    sub.queue_id = 0u; sub.command.handle = sub.fence.handle;
     assert(v173_submission_validate(&p, &sub) == V173_POLICY);
 
     struct v173_snapshot other = good_snapshot(); other.run_nonce++;
@@ -104,7 +127,7 @@ int main(void)
     assert(v173_profile_build(&other, &venus_a660_expected, gmu_vma, &p2) == V173_OK);
     assert(p2.fingerprint != p.fingerprint);
 
-    printf("PASS Venus 0172 capability broker: gates=11 buffers=12 fingerprint=%016llx renderer=0\n",
+    printf("PASS Venus 0172/0173 capability broker: gates=11 buffers=16 ownership=epoch fingerprint=%016llx renderer=0\n",
         (unsigned long long)p.fingerprint);
     return 0;
 }

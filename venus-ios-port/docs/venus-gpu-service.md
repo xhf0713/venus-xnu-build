@@ -25,8 +25,11 @@ validation and a CP microprobe. The profile exposes A660 fields dynamically
 Mesa/Turnip disabled until a real command-buffer fence/readback proves the
 hardware path. Command and fence buffers must be 4 KiB aligned, lie in the
 current non-cached GMU VMA (`0x60000000..0x80000000`), and declare the shared
-uncached policy. Caller-supplied cache flushes, a shared global ring, or a
-buffer free before fence quiescence are not accepted by this contract.
+uncached policy. Each buffer handle and submission carries the same ownership
+epoch minted by the ACK; stale epochs, duplicate command/fence handles and
+nonzero queue IDs are rejected. Caller-supplied cache flushes, a shared global
+ring, or a buffer free before fence quiescence are not accepted by this
+contract.
 
 The profile also carries a replay fingerprint over the boot identity, A660
 geometry and VMA layout. That gives the later Mesa/Turnip bridge a stable
