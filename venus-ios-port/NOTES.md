@@ -2,6 +2,13 @@
 
 ## Current state
 
+- 2026-11-04: patch `0172-venus-gpu-capability-service.patch` adds a
+  capability-driven A660 broker. It consumes a copy of the same-boot 0169
+  ACK result, checks the A660 descriptor and four GMU VMA ranges, and exposes
+  only CPU fallback, buffer validation and a CP microprobe capability. The
+  worker reports a read-only capability fingerprint after its result. Host
+  ASan/UBSan gate, IOVA and submission tests pass; no device renderer or
+  firmware execution is claimed.
 - Baseline copied locally from `aTechGeekDev/ios-apollo` for its XNU patch
   series, shim and host tools.
 - The baseline targets Mi 10T/Mi 10T Pro (`apollo`, SM8250/Snapdragon 865).
