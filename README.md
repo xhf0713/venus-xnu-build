@@ -1,5 +1,14 @@
 # project-BadApple
 
+Current Venus research build: [0175 CI](https://github.com/xhf0713/venus-xnu-build/actions/runs/42544318157)
+passes at `ff43377509979b5323268ea138238cc4535a1c9f`. The bootstrap gates and
+independent image-verification workflow are described in
+[the Venus validation notes](docs/venus-bootstrap-host-validation.md).
+The local packager requires `KERNEL BOOT_TEMPLATE VENDOR_BOOT_TEMPLATE OUT_DIR`
+and emits two images; it does not operate a device. Candidate preparation is
+host evidence only; hardware execution and each partition write stay separate.
+
+
 **Apple's iOS 16 on the Xiaomi Mi 10T 5G / Mi 10T Pro 5G (`apollo`, Snapdragon 865).**
 
 Apple's open-source XNU kernel (xnu-8796), patched for the phone, boots the **unmodified iOS 16.7.16 (20H392) userland of the iPhone X**: launchd, the system daemons, backboardd, SpringBoard and the stock apps. No emulator, no Android underneath.

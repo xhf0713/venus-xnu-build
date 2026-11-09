@@ -22,6 +22,7 @@ python3 "$test_sources/test_fb_guard.py" "$test_dir/SweetFramebuffer.cpp"
 clang "${flags[@]}" -I"$repo_dir/shim" \
   "$test_sources/test_mmu.c" -o "$test_dir/test_mmu"
 "$test_dir/test_mmu"
+python3 "$test_sources/test_loader.py" "$repo_dir/shim/loader.c"
 if [ "$#" -eq 1 ]; then
   python3 "$test_sources/test_early_console.py" "$1"
 else

@@ -24,7 +24,9 @@
   framebuffer probe。每次构建重新生成 shim，避免复用陈旧 Image。
   它现在要求匹配的 boot/vendor_boot 两份模板，将 payload 放入 vendor ramdisk，
   同时生成保留原 boot ramdisk 的 shim 镜像；不再生成只把 payload 放入
-  boot ramdisk 的无效组合。脚本只产出本地文件。
+  boot ramdisk 的无效组合。它显式启用 handoff-only，跳过诊断停留模式；
+  可选 ROOT_IMAGE 使用 `rd=md0`，无 ROOT_IMAGE 时使用现有 UFS 根卷。
+  vendor cpio 超过 shim 的 64 MiB 解压上限会被拒绝。脚本只产出本地文件。
 - shim 的 framebuffer 地址统一来自 `console.h` 的 Venus splash 定义。
   MMU 仅将可见的 18,432,000 字节（1,125 个 16 KiB 页）设为 Normal-NC，
   图像页面设为 Normal-WB，其余低 8 GiB 页面保留 Device 属性；不再将
@@ -35,6 +37,12 @@
 映射根据真实 `genassym` 偏移核对 Boot_Video 的六个字段。C 控制台默认关闭，
 只接受精确 Apollo 布局，Venus/未知布局及其 final alias、relocate 均保持关闭。
 显式 disable 后不能通过后续配置重新开启。它没有新增 Venus 面板驱动。
+
+后续打包审查还修复了当前 shim 源码中的一个无条件返回：原 segment 错误
+返回位于检查分支外，导致有效 payload 也不能交接。现在先校验完整段表与
+每一段向上取整到 8 字节后的源/目的边界，全部通过后才执行 copy/zero，
+避免后续坏段造成部分写入或 BSS 长度下溢。34 个实际 segment-loop
+ASan/UBSan 场景通过；不包含特权切换或真实物理内存执行。
 
 ## 验证及证据边界
 
@@ -63,13 +71,19 @@ USB 测试只执行真实函数的硬件访问前 prologue；DPU 测试使用内
 `sweet_ufs.c` 三个实际 BSD translation unit 已生成 ARM64 对象。
 对象反汇编确认 USB 提前返回、metadata 外调范围及 UFS 初始化调用顺序。
 
-真实 C++ framebuffer TU 因缺少 `iig` 生成的 8796 DriverKit 头而未完成。
-另一次借用 SDK 27 生成头的兼容检查成功，但它不等于精确 8796 构建。
-完整内核链接也尚未完成，本轮没有发布或部署新内核。
+本机的精确 C++ framebuffer TU 因缺少 `iig` 生成的 8796 DriverKit 头未完成。
+另一次借用 SDK 27 生成头的兼容检查成功，单独标为混合版本检查。
+0175 的四个实际 C TU、真实 genassym 偏移输出和对应 start.s 汇编则均已通过。
 
-shim AArch64 构建成功：Image 208,896 字节，C ABS64 重定位和未解析符号
+完整内核已由 [CI 42544318157](https://github.com/xhf0713/venus-xnu-build/actions/runs/42544318157)
+编译和链接成功，精确代码提交为 `ff43377509979b5323268ea138238cc4535a1c9f`。
+Linux validation、全部 Venus host contracts、macOS 构建、175 source contracts
+及全部补丁/Wi-Fi 检查均成功。后续 shim 打包修复不改变这份内核的补丁集合。
+
+最初的 MMU 诊断 shim AArch64 构建成功：Image 208,896 字节，C ABS64 重定位和未解析符号
 均为 0；主机渲染图为 1440×3200。Image SHA-256：
 `d76c640f94837c9236890ace8f6aab0499fd85e72051c1cdba22bcdac1bab5a0`。
+它不是最终 handoff 候选；后续模式和 loader 修复后的镜像需使用候选独立回执。
 
 本机证据保存在忽略目录：
 
@@ -79,13 +93,38 @@ shim AArch64 构建成功：Image 208,896 字节，C ABS64 重定位和未解析
 
 ## 设备状态与下一步
 
+175 首轮 UI/bootstrap 候选已生成并通过严格独立核验，使用上述精确 CI 内核。
+原 3,191,568 字节 ADT 逐字节保留，继续采用双 A55、10 Hz 与此前触控配置；
+六项 GMU 观测/启动门控显式置 0，参数共 596 字节。该候选用于重新确认
+内核交接、UI 和持久日志，不提供 GPU 加速或性能验收。
+
+候选文件位于忽略目录 `backup/bootstrap174-20261108/candidate175/`：
+
+| 文件 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| `vendor-boot175-ui.img` | 24,834,048 | `e9c030c214c9fb2b7ba4b80e57c3bfadfd5062804941f746d7433274b963a478` |
+| `shim-boot175.img` | 201,326,592 | `c15e807df9ab502c114e9bddcffff176803b3d6c830929592c46efab2580457d` |
+| `shim/Image` | 208,896 | `d598b1530b90a23bdde8c495c1b002d65290443412fbcb6a25c9fdda20df4b90` |
+
+独立核验没有导入生成器，已确认：原 boot ramdisk 和 vendor DTB 保留、
+gzip/newc/内嵌 payload 一致、9 个内核段逐字节匹配、174/175 可执行符号存在、
+596 字节参数未截断、ADT 与 boot_args 空间均在指定 RAM 内。
+实际 shim ELF 的前四个调用依次为清屏、字符串、换行与 `loader_boot`，
+不存在交接前的诊断停留。候选 13 个文件、246,438,281 字节已源/目标逐项
+哈希备份，manifest SHA-256 为
+`27ec63bb999cc8d74fa759b12abcb9ff4f63e0cb6558a70609510a6fbcc79836`。
+
+同版本官方回退文件为 `recovery-templates/vendor_boot.img`，100,663,296 字节，
+SHA-256 `a8a46e52885cf90348b57305e4a27e6a54d1c02b39c66b1af532bbfee9c4b97f`；
+与候选使用相同的原始 DTB。它及 boot 模板均通过官方 API 的大小/哈希校验。
+
 2026-11-08 19:02 America/Chicago 的只读查询确认：`product=venus`、B 槽、
 bootloader 已解锁、非 userspace fastboot、B 槽未标为 unbootable，剩余重试次数 4。
 ADB 无在线设备。以上只说明 bootloader 状态，不能证明 Android 或 iOS 正在运行。
 本轮未执行 boot、reboot、flash、set_active 或分区写入。
 
-早期 XNU 旧屏幕路径已由 0175 禁止在 Venus 上启用。部署前仍须完成精确
-工具链下的完整内核构建和镜像独立解包。构建分支为
+早期 XNU 旧屏幕路径已由 0175 禁止在 Venus 上启用。完整内核 CI、候选独立
+核验及回退文件检查均已通过，尚未进行设备运行验收。构建分支为
 `xhf0713/venus-xnu-build:codex/venus-bootstrap175-20261108`。
 GPU 的新 FW_INIT/HFI ACK、A78/X1/八核及持续负载表现仍需要实际设备回读。
 项目 `AGENTS.md` 要求每个具体分区写入另获明确授权；旧试验授权不能重放。

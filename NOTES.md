@@ -1,5 +1,36 @@
 # project-BadApple (iOS 16 on the Xiaomi Mi 10T 5G, apollo) - working notes
 
+## Venus 0175 full CI and sealed bootstrap candidate — 2026-11-08
+
+Full CI42544318157 succeeded at exact kernel commit
+ff43377509979b5323268ea138238cc4535a1c9f: build/link, Linux host contracts,
+175 source contracts and every-patch/Wi-Fi checks all pass. Downloaded raw
+artifact ZIP SHA256 values match the API digests and all ZIP member CRCs pass.
+Actual kernel18289840B, SHAa0cfa92c43174dd4bd68d6e0a474aeeb1e63e2388d1b72278862b1c8379872b7,
+UUID827f4964-aa62-3e2d-a8e5-3ac8875e0c8b. Actual linked machine-code checks
+confirm the new USB/DPU/early-console gates and unique UFS bootstrap call.
+
+The subsequent shim/tool-only fixes in this commit do not change any XNU
+patch. Fix the existing unconditional segment-error return, validate all
+rounded copy/BSS ranges before any write, and explicitly build handoff-only
+instead of the diagnostic hold path.34 actual loader-loop host scenarios pass.
+The packager now requires complete matching boot/vendor templates and carries
+the payload in the vendor ramdisk; it refuses raw cpio beyond64MiB.
+
+A local candidate uses that exact CI kernel, the byte-identical original
+3191568B ADT,2A55/10Hz/prior touch and596B command with sixGMU gates0.
+Vendor image24834048B SHAe9c030c214c9fb2b7ba4b80e57c3bfadfd5062804941f746d7433274b963a478.
+Strict independent verification passes: kernel segments/symbols/UUID,
+boot ramdisk/vendor DTB preservation, gzip/newc/payload/ADT equality,
+command length and RAM placement. Candidate source and backup13file hashes
+match. Official matching20261028Lineage templates are retained locally with
+API SHA verification; raw images/ADT/logs are intentionally outside git.
+
+No device operation occurred. The candidate is awaiting fresh authorization
+for the specific vendor_boot_b operation; it has no new iOS/GPU/performance
+runtime acceptance. See docs/venus-bootstrap-host-validation.md for receipts.
+
+
 ## Latest Venus checkpoint — 2026-11-08 (host verified; full CI pending)
 
 0172/0173 add the same-boot A660 capability/buffer ownership contract; no
