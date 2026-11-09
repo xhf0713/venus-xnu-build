@@ -66,7 +66,7 @@ def apply_chained_fixups(buf, m):
     data_off, _ = m['fixups']
     _, starts_off, _, _, imports_count, _, _ = struct.unpack_from('<7I', buf, data_off)
     assert imports_count == 0, 'kernel has binds; only rebases are supported'
-    image_base = m['segs'][0]['vmaddr']		# __TEXT, holds the mach header
+    image_base = next(s for s in m['segs'] if s['name'] == '__TEXT')['vmaddr']
     seg_count, = struct.unpack_from('<I', buf, data_off + starts_off)
     nfix = 0
     for i in range(seg_count):
@@ -144,9 +144,18 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
-    segs = [s for s in m['segs'] if s['vmsize']]
-    text = m['segs'][0]
-    assert text['name'] == '__TEXT' and text['fileoff'] == 0
+    # __PAGEZERO reserves the unmapped low VA range.  It has no file bytes
+    # and must never be copied or zeroed by the bare-metal loader; treating it
+    # as a loadable segment would turn a valid negative VA-to-PA slide into a
+    # write to an invalid address.
+    # __LINKEDIT contains symbol/fixup metadata consumed by the host loader;
+    # XNU's runtime image does not execute from it.  Omitting it keeps the
+    # temporary Android ramdisk below the Mi 11 ABL size limit.
+    segs = [s for s in m['segs']
+            if s['vmsize'] and s['name'] not in ('__PAGEZERO', '__LINKEDIT')]
+    assert segs, 'Mach-O has no loadable segments'
+    text = next((s for s in m['segs'] if s['name'] == '__TEXT'), None)
+    assert text is not None and text['fileoff'] == 0
     # virt_base: 32MB (16K-granule L2 block) below the mach header, so start.s's
     # block mapping that starts at the header's block begins exactly at phys_base.
     virt_base = text['vmaddr'] & ~(0x2000000 - 1)

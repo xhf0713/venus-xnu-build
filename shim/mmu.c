@@ -9,35 +9,20 @@
  *   - default: Device-nGnRnE, execute-never (same as MMU off)
  *   - the 32MB block(s) holding the image get an L3 table: image pages are
  *     Normal write-back, the rest of the block stays Device
- *   - the splash framebuffer block is Normal non-cacheable (write-combining)
+ *   - only visible splash framebuffer pages are Normal non-cacheable
  */
 #include <stdint.h>
 #include "mmu.h"
+#include "mmu_tables.h"
 
-#define PG_SHIFT	14
-#define PG_SIZE		(1UL << PG_SHIFT)		/* 16K */
-#define BLK_SHIFT	25
-#define BLK_SIZE	(1UL << BLK_SHIFT)		/* 32MB level-2 block */
-#define NENT		2048
+#define PG_SIZE		MMU_PG_SIZE
+#define BLK_SHIFT	MMU_BLK_SHIFT
+#define NENT		MMU_NENT
 
 #define ATTR_DEV	0	/* MAIR attr0 = 0x00 Device-nGnRnE */
 #define ATTR_WB		1	/* MAIR attr1 = 0xff Normal WB RW-alloc */
 #define ATTR_NC		2	/* MAIR attr2 = 0x44 Normal non-cacheable */
 #define MAIR_VAL	0x44ff00UL
-
-#define D_BLOCK		1UL
-#define D_TABLE		3UL
-#define D_PAGE		3UL
-#define D_ATTR(i)	((uint64_t)(i) << 2)
-#define D_SH_OUTER	(2UL << 8)
-#define D_SH_INNER	(3UL << 8)
-#define D_AF		(1UL << 10)
-#define D_PXN		(1UL << 53)
-#define D_UXN		(1UL << 54)
-
-#define DEV_FLAGS	(D_ATTR(ATTR_DEV) | D_AF | D_PXN | D_UXN)
-#define WB_FLAGS	(D_ATTR(ATTR_WB) | D_SH_INNER | D_AF | D_UXN)
-#define NC_FLAGS	(D_ATTR(ATTR_NC) | D_SH_OUTER | D_AF | D_PXN | D_UXN)
 
 /* TCR: T0SZ=28, IRGN0/ORGN0=WBWA, SH0=inner, TG0=16K, EPD1, TG1=16K, IPS=36 bit */
 #define TCR_VAL		(28UL | (1UL << 8) | (1UL << 10) | (3UL << 12) | (2UL << 14) | \
@@ -54,8 +39,8 @@
 
 extern char _head[], _end[];
 
-/* 1 L2 + up to 2 L3 tables, plus slack to align to 16K at runtime */
-static uint64_t pt_pool[4 * NENT] __attribute__((aligned(4096)));
+/* L2 + up to 2 image L3 tables + 1 framebuffer L3, plus alignment slack. */
+static uint64_t pt_pool[5 * NENT] __attribute__((aligned(4096)));
 
 static void dcache_inval_range(uintptr_t start, uintptr_t end)
 {
@@ -66,43 +51,28 @@ static void dcache_inval_range(uintptr_t start, uintptr_t end)
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
-static void zero_table(uint64_t *t)
-{
-	for (int i = 0; i < NENT; i++)
-		t[i] = 0;
-}
-
 int mmu_enable(struct mmu_info *info)
 {
 	uintptr_t img_lo = (uintptr_t)_head & ~(PG_SIZE - 1);
 	uintptr_t img_hi = ((uintptr_t)_end + PG_SIZE - 1) & ~(PG_SIZE - 1);
 	uintptr_t pool = ((uintptr_t)pt_pool + PG_SIZE - 1) & ~(PG_SIZE - 1);
-	uint64_t *l2 = (uint64_t *)pool;
-	int n_l3 = 0;
+	unsigned pool_pages = ((uintptr_t)pt_pool + sizeof(pt_pool) - pool) / PG_SIZE;
+	unsigned n_l3 = 0;
+	struct mmu_table_spec spec = {
+		.image_start = img_lo, .image_end = img_hi,
+		.fb_start = FB_PHYS,
+		.fb_end = FB_PHYS + (uint64_t)FB_STRIDE * FB_H,
+	};
 
 	info->img_lo = img_lo;
 	info->img_hi = img_hi;
 	info->ttbr = pool;
-	if (((img_hi - 1) >> BLK_SHIFT) - (img_lo >> BLK_SHIFT) > 1)
+	if (img_hi <= img_lo || ((img_hi - 1) >> BLK_SHIFT) - (img_lo >> BLK_SHIFT) > 1)
 		return -1;	/* only room for two L3 tables */
 
-	/* L2: Device everywhere RAM or MMIO can be (first 8GB), rest unmapped */
-	zero_table(l2);
-	for (uint64_t i = 0; i < (8UL << 30) >> BLK_SHIFT; i++)
-		l2[i] = (i << BLK_SHIFT) | DEV_FLAGS | D_BLOCK;
-	l2[FB_PHYS >> BLK_SHIFT] = (FB_PHYS & ~(BLK_SIZE - 1)) | NC_FLAGS | D_BLOCK;
-
-	/* L3 for each block that holds part of the image */
-	for (uint64_t blk = img_lo >> BLK_SHIFT; blk <= (img_hi - 1) >> BLK_SHIFT; blk++) {
-		uint64_t *l3 = (uint64_t *)(pool + (1 + n_l3++) * PG_SIZE);
-		uint64_t base = blk << BLK_SHIFT;
-		for (int i = 0; i < NENT; i++) {
-			uint64_t pa = base + ((uint64_t)i << PG_SHIFT);
-			int ours = pa >= img_lo && pa < img_hi;
-			l3[i] = pa | (ours ? WB_FLAGS : DEV_FLAGS) | D_PAGE;
-		}
-		l2[blk] = (uintptr_t)l3 | D_TABLE;
-	}
+	int result = mmu_tables_build((uint64_t *)pool, pool_pages, pool, &spec, &n_l3);
+	if (result != MMU_TABLE_OK)
+		return result;
 	info->n_l3 = n_l3;
 
 	/* Image lines may be stale in the cache from ABL; we wrote memory directly. */

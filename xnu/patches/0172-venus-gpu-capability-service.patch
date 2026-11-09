@@ -1,0 +1,357 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -127,6 +127,7 @@
+ bsd/dev/venus_gpu/venus_gmu_native_source.c	standard
+ bsd/dev/venus_gpu/venus_gmu_platform.c	standard
+ bsd/dev/venus_gpu/venus_gmu_provider.c	standard
+ bsd/dev/venus_gpu/venus_gmu_worker.c	standard
++bsd/dev/venus_gpu/venus_gpu_service.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies_xnu.c	standard
+ bsd/dev/venus_gpu/venus_gmu_readonly.c	standard
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gpu_service.h
+@@ -0,0 +1,105 @@
++#ifndef VENUS_GPU_SERVICE_H
++#define VENUS_GPU_SERVICE_H
++
++#include "venus_gpu_descriptor.h"
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* 0172 is a capability contract, not a renderer or an MMIO driver.  It
++ * translates one authenticated 0169 observation into a small ABI-neutral
++ * device profile that Mesa/Turnip and the CPU fallback can share later. */
++#define V173_ABI_VERSION 1u
++#define V173_EXPECTED_STAGE 11u       /* V169_ACK_OBSERVED */
++#define V173_EXPECTED_POWER_STATE 12u /* V161_READY */
++#define V173_EXPECTED_P2_STATE 13u    /* VG2_P2_DONE */
++#define V173_EXPECTED_ACK 0x30010008u
++#define V173_GMU_VMA_COUNT 4u
++#define V173_MAX_COMMAND_BYTES 0x10000u
++#define V173_MAX_FENCE_BYTES 0x1000u
++
++enum v173_result {
++    V173_OK = 0,
++    V173_ARGUMENT,
++    V173_INCOMPLETE,
++    V173_MISMATCH,
++    V173_STALE,
++    V173_MISSING,
++    V173_RANGE,
++    V173_OVERLAP,
++    V173_ALIGNMENT,
++    V173_POLICY
++};
++
++enum v173_feature {
++    V173_FEATURE_CPU_FALLBACK = 1u << 0,
++    V173_FEATURE_CP_MICROPROBE = 1u << 1,
++    V173_FEATURE_BUFFER_VALIDATION = 1u << 2,
++    V173_FEATURE_MESA_BRIDGE = 1u << 3,
++    V173_FEATURE_TURNIP = 1u << 4
++};
++
++enum v173_buffer_kind {
++    V173_BUFFER_COMMAND = 0,
++    V173_BUFFER_FENCE = 1
++};
++
++enum v173_buffer_flags {
++    V173_BUFFER_UNCACHED_SHARED = 1u << 0
++};
++
++/* A small, copyable view of v169_result.  The kernel adapter fills this from
++ * the real platform object; host tests can construct it without XNU headers. */
++struct v173_snapshot {
++    uint32_t stage, power_state, p2_state;
++    uint64_t sampled_at_us, ownership_epoch, run_nonce, post_sampled_at_us;
++    uint32_t dt_source_chipid, confirmed_reset, ack_version;
++    bool mappings_retained, firmware_init_observed, fresh_version_ack;
++};
++
++struct v173_buffer {
++    uint32_t iova, bytes, flags;
++};
++
++struct v173_submission {
++    struct v173_buffer command, fence;
++    uint32_t command_bytes, fence_value;
++};
++
++struct v173_profile {
++    uint32_t abi_version;
++    uint32_t gpu_id, chip_id, gmem_size, ubwc_mode, highest_bank_bit, pas_id;
++    uint32_t gmu_stream_id, gmu_stream_mask;
++    uint32_t framebuffer_width, framebuffer_height, framebuffer_fourcc;
++    uint32_t feature_mask;
++    uint64_t ownership_epoch, run_nonce, sampled_at_us, fingerprint;
++    struct venus_range gmu_vma[V173_GMU_VMA_COUNT];
++    struct venus_range windows[VENUS_WINDOW_COUNT];
++    struct venus_range zap_reserved, cmd_db_reserved;
++    bool ack_authenticated, mmio_allowed, cp_microprobe_allowed, renderer_allowed;
++};
++
++/* Build a profile from the actual one-boot ACK and the A660 descriptor. The
++ * descriptor is evidence/configuration, never a readiness assertion. The
++ * caller supplies the current GMU VMA rather than this layer guessing it. */
++enum v173_result v173_profile_build(const struct v173_snapshot *,
++    const struct venus_gpu_descriptor *,
++    const struct venus_range gmu_vma[V173_GMU_VMA_COUNT],
++    struct v173_profile *out);
++
++/* Validate the first shared-memory microprobe buffers. Only the non-cached
++ * A660 GMU VMA is accepted until a later runtime cache observation exists. */
++enum v173_result v173_buffer_validate(const struct v173_profile *,
++    const struct v173_buffer *, enum v173_buffer_kind);
++enum v173_result v173_submission_validate(const struct v173_profile *,
++    const struct v173_submission *);
++
++const char *v173_result_name(enum v173_result);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gpu_service.c
+@@ -0,0 +1,198 @@
++#include "venus_gpu_service.h"
++#include <string.h>
++
++static void clear_bytes(void *p, size_t n)
++{
++    memset(p, 0, n);
++}
++
++static bool span_valid(struct venus_range r)
++{
++    return venus_range_valid(r);
++}
++
++static bool all_vmas_valid(const struct venus_range vma[V173_GMU_VMA_COUNT])
++{
++    for (size_t i = 0; i < V173_GMU_VMA_COUNT; ++i) {
++        if (!span_valid(vma[i])) return false;
++        for (size_t j = 0; j < i; ++j)
++            if (venus_ranges_overlap(vma[i], vma[j])) return false;
++    }
++    return true;
++}
++
++static bool descriptor_valid(const struct venus_gpu_descriptor *d)
++{
++    if (!d || !d->dt_declared || !d->source_declared || !d->expected_chipid ||
++        !d->expected_gpu_id || !d->expected_gmem_size || !d->expected_width ||
++        !d->expected_height || !d->expected_bgra_fourcc || !d->clock_count ||
++        !d->clocks || !d->cx_rail || !d->mx_rail || !d->gfx_rail) return false;
++    for (size_t i = 0; i < VENUS_WINDOW_COUNT; ++i)
++        if (!span_valid(d->windows[i])) return false;
++    /* Qualcomm exposes overlapping subwindows (for example GMU and GPUCC).
++     * Overlap is therefore a descriptor fact, not a reason to reject A660. */
++    if (!span_valid(d->zap_reserved) || !span_valid(d->cmd_db_reserved) ||
++        venus_ranges_overlap(d->zap_reserved, d->cmd_db_reserved)) return false;
++    bool gmu_stream = false;
++    for (size_t i = 0; i < 4; ++i) {
++        if (!d->streams[i].name) continue;
++        if (!strcmp(d->streams[i].name, "gmu")) {
++            if (gmu_stream || d->streams[i].id != 5u || d->streams[i].mask != 0x400u)
++                return false;
++            gmu_stream = true;
++        }
++    }
++    return gmu_stream;
++}
++
++static bool snapshot_ready(const struct v173_snapshot *s)
++{
++    if (!s || s->stage != V173_EXPECTED_STAGE ||
++        s->power_state != V173_EXPECTED_POWER_STATE ||
++        s->p2_state != V173_EXPECTED_P2_STATE || !s->sampled_at_us ||
++        !s->post_sampled_at_us || s->post_sampled_at_us > s->sampled_at_us ||
++        !s->ownership_epoch || s->ownership_epoch != s->run_nonce ||
++        !s->dt_source_chipid || s->confirmed_reset != 0u ||
++        !s->mappings_retained || !s->firmware_init_observed ||
++        !s->fresh_version_ack) return false;
++    return s->ack_version == V173_EXPECTED_ACK;
++}
++
++static uint64_t mix_u64(uint64_t h, uint64_t value)
++{
++    /* FNV-1a over each byte makes the fingerprint stable across arm64 and
++     * host tests without adding a crypto dependency to this contract layer. */
++    for (unsigned i = 0; i < 8; ++i) {
++        h ^= (value >> (8u * i)) & 0xffu;
++        h *= UINT64_C(1099511628211);
++    }
++    return h;
++}
++
++static uint64_t profile_fingerprint(const struct v173_profile *p)
++{
++    uint64_t h = UINT64_C(1469598103934665603);
++    const uint64_t values[] = {
++        p->abi_version, p->gpu_id, p->chip_id, p->gmem_size, p->ubwc_mode,
++        p->highest_bank_bit, p->pas_id, p->gmu_stream_id, p->gmu_stream_mask,
++        p->framebuffer_width, p->framebuffer_height, p->framebuffer_fourcc,
++        p->ownership_epoch, p->run_nonce, p->sampled_at_us, p->feature_mask
++    };
++    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); ++i)
++        h = mix_u64(h, values[i]);
++    for (size_t i = 0; i < V173_GMU_VMA_COUNT; ++i) {
++        h = mix_u64(h, p->gmu_vma[i].base);
++        h = mix_u64(h, p->gmu_vma[i].size);
++    }
++    for (size_t i = 0; i < VENUS_WINDOW_COUNT; ++i) {
++        h = mix_u64(h, p->windows[i].base);
++        h = mix_u64(h, p->windows[i].size);
++    }
++    return h;
++}
++
++enum v173_result v173_profile_build(const struct v173_snapshot *s,
++    const struct venus_gpu_descriptor *d,
++    const struct venus_range gmu_vma[V173_GMU_VMA_COUNT],
++    struct v173_profile *out)
++{
++    if (!out) return V173_ARGUMENT;
++    clear_bytes(out, sizeof(*out));
++    if (!s || !d || !gmu_vma) return V173_ARGUMENT;
++    if (!snapshot_ready(s)) {
++        if (!s->ownership_epoch || s->ownership_epoch != s->run_nonce ||
++            s->ack_version != V173_EXPECTED_ACK)
++            return V173_STALE;
++        return V173_INCOMPLETE;
++    }
++    if (!descriptor_valid(d)) return V173_POLICY;
++    if (d->expected_chipid != s->dt_source_chipid) return V173_MISMATCH;
++    if (!all_vmas_valid(gmu_vma)) return V173_RANGE;
++
++    out->abi_version = V173_ABI_VERSION;
++    out->gpu_id = d->expected_gpu_id;
++    out->chip_id = d->expected_chipid;
++    out->gmem_size = d->expected_gmem_size;
++    out->ubwc_mode = d->ubwc_mode;
++    out->highest_bank_bit = d->highest_bank_bit;
++    out->pas_id = d->pas_id;
++    out->framebuffer_width = d->expected_width;
++    out->framebuffer_height = d->expected_height;
++    out->framebuffer_fourcc = d->expected_bgra_fourcc;
++    out->ownership_epoch = s->ownership_epoch;
++    out->run_nonce = s->run_nonce;
++    out->sampled_at_us = s->sampled_at_us;
++    out->feature_mask = V173_FEATURE_CPU_FALLBACK |
++        V173_FEATURE_CP_MICROPROBE | V173_FEATURE_BUFFER_VALIDATION;
++    for (size_t i = 0; i < 4; ++i) {
++        if (!strcmp(d->streams[i].name ? d->streams[i].name : "", "gmu")) {
++            out->gmu_stream_id = d->streams[i].id;
++            out->gmu_stream_mask = d->streams[i].mask;
++            break;
++        }
++    }
++    for (size_t i = 0; i < V173_GMU_VMA_COUNT; ++i) out->gmu_vma[i] = gmu_vma[i];
++    for (size_t i = 0; i < VENUS_WINDOW_COUNT; ++i) out->windows[i] = d->windows[i];
++    out->zap_reserved = d->zap_reserved;
++    out->cmd_db_reserved = d->cmd_db_reserved;
++    out->ack_authenticated = true;
++    out->mmio_allowed = true;
++    out->cp_microprobe_allowed = true;
++    /* Mesa/Turnip are deliberately not claimed by G1. They become bits only
++     * after a real CP fence/readback and a separate cache/import proof. */
++    out->renderer_allowed = false;
++    out->fingerprint = profile_fingerprint(out);
++    return V173_OK;
++}
++
++static bool buffer_basic(const struct v173_profile *p, const struct v173_buffer *b)
++{
++    return p && b && p->ack_authenticated && p->mmio_allowed && b->bytes &&
++        !(b->iova & 0xfffu) && !(b->bytes & 0xfffu) &&
++        b->iova <= UINT32_MAX - b->bytes &&
++        (b->flags & ~V173_BUFFER_UNCACHED_SHARED) == 0u &&
++        (b->flags & V173_BUFFER_UNCACHED_SHARED) != 0u;
++}
++
++enum v173_result v173_buffer_validate(const struct v173_profile *p,
++    const struct v173_buffer *b, enum v173_buffer_kind kind)
++{
++    if (!p || !b || kind > V173_BUFFER_FENCE) return V173_ARGUMENT;
++    if (!buffer_basic(p, b)) {
++        if ((b->iova | b->bytes) & 0xfffu) return V173_ALIGNMENT;
++        return V173_POLICY;
++    }
++    uint32_t limit = kind == V173_BUFFER_COMMAND ? V173_MAX_COMMAND_BYTES : V173_MAX_FENCE_BYTES;
++    if (b->bytes > limit) return V173_RANGE;
++    /* Index 3 is the current A660 non-cached GMU VMA (0x60000000..0x80000000).
++     * No caller-supplied cache maintenance assumption is accepted here. */
++    if (!venus_range_contains(p->gmu_vma[3], b->iova, b->bytes)) return V173_RANGE;
++    return V173_OK;
++}
++
++enum v173_result v173_submission_validate(const struct v173_profile *p,
++    const struct v173_submission *submission)
++{
++    if (!p || !submission) return V173_ARGUMENT;
++    enum v173_result r = v173_buffer_validate(p, &submission->command, V173_BUFFER_COMMAND);
++    if (r != V173_OK) return r;
++    r = v173_buffer_validate(p, &submission->fence, V173_BUFFER_FENCE);
++    if (r != V173_OK) return r;
++    if (!submission->command_bytes || (submission->command_bytes & 3u) ||
++        submission->command_bytes > submission->command.bytes || !submission->fence_value)
++        return V173_POLICY;
++    if (venus_ranges_overlap((struct venus_range){ submission->command.iova, submission->command.bytes },
++        (struct venus_range){ submission->fence.iova, submission->fence.bytes })) return V173_OVERLAP;
++    if (!(p->feature_mask & V173_FEATURE_CP_MICROPROBE) || !p->cp_microprobe_allowed)
++        return V173_POLICY;
++    return V173_OK;
++}
++
++const char *v173_result_name(enum v173_result r)
++{
++    static const char *const names[] = {
++        "ok", "argument", "incomplete", "mismatch", "stale", "missing",
++        "range", "overlap", "alignment", "policy"
++    };
++    return (unsigned)r < sizeof(names) / sizeof(names[0]) ? names[r] : "unknown";
++}
+--- a/bsd/dev/venus_gpu/venus_gmu_worker.c
++++ b/bsd/dev/venus_gpu/venus_gmu_worker.c
+@@ -4,6 +4,9 @@
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(V171_HOST_TEST)
+ #include "venus_gmu_platform.h"
++#ifndef V171_HOST_TEST
++#include "venus_gpu_service.h"
++#endif
+ #ifdef V171_HOST_TEST
+ #include "v171_test_shim.h"
+ #else
+@@ -114,4 +117,24 @@
+     if(r->post_sampled_at_us)printf("VENUS GMU171: confirmed-reset=%u post-source-us=%llu\n",
+         r->confirmed_reset,r->post_sampled_at_us);
+     if(r->fresh_version_ack)printf("VENUS GMU171: ack-version=0x%08x\n",r->ack_version);
++#ifndef V171_HOST_TEST
++    /* Build an ABI-neutral capability snapshot only after the worker has
++     * observed the real result. This is read-only: it publishes no IOService,
++     * maps no register and cannot turn a failed ACK into renderer readiness. */
++    struct v173_snapshot capability_snapshot = {
++        (uint32_t)r->stage, (uint32_t)r->power_state, (uint32_t)r->p2_state,
++        r->sampled_at_us, r->ownership_epoch, r->run_nonce, r->post_sampled_at_us,
++        r->dt_source_chipid, r->confirmed_reset, r->ack_version,
++        r->mappings_retained, r->firmware_init_observed, r->fresh_version_ack
++    };
++    struct v173_profile profile;
++    enum v173_result capability = v173_profile_build(&capability_snapshot,
++        &venus_a660_expected, venus_a660_gmu_vma, &profile);
++    printf("VENUS GMU171: capability=%s gpu=%u chip=0x%08x features=0x%08x fingerprint=%016llx renderer=%u\n",
++        v173_result_name(capability), capability == V173_OK ? profile.gpu_id : 0u,
++        capability == V173_OK ? profile.chip_id : 0u,
++        capability == V173_OK ? profile.feature_mask : 0u,
++        (unsigned long long)(capability == V173_OK ? profile.fingerprint : 0u),
++        capability == V173_OK && profile.renderer_allowed);
++#endif
+ }

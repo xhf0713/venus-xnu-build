@@ -1,5 +1,35 @@
 # project-BadApple (iOS 16 on the Xiaomi Mi 10T 5G, apollo) - working notes
 
+## Latest Venus checkpoint — 2026-11-08 (host verified; full CI pending)
+
+0172/0173 add the same-boot A660 capability/buffer ownership contract; no
+renderer is enabled. 0174 adds UFS-ready boot-console metadata diagnostics
+and unconditionally blocks Venus from legacy Apollo USB/DPU probes. The
+0171 GMU worker and its seven gates are unchanged. 0175 removes the direct
+stage0 framebuffer write and allows legacy early mappings/console only for
+the exact six-field Apollo Boot_Video layout; Venus and unknown layouts stay
+closed, including explicit disable before first configure.
+
+Host ASan/UBSan tests pass: metadata228, USB gates1728, DPU gates25,
+MMU23+3 null checks, early console40 isolated C scenarios and30 assembly
+metadata/call-order scenarios. GPU capability tests and the repaired full
+touch/RPMh runner pass. The shim maps only the1125 visible Venus FB pages
+Normal-NC and rebuilds for each payload. The packaging helper now emits a
+vendor-ramdisk payload plus matching shim boot; fastboot boot alone does
+not supply a changed vendor ramdisk on this Venus ABL.
+
+All174 earlier project patches replay against fresh xnu-8796.141.3;
+three actual BSD C objects and the175 real C/genassym/assembly checks have
+passed locally. Exact framebuffer C++/full kernel linking is not established
+by the local CLT environment; the SDK27 hybrid check is separately labeled.
+This branch, codex/venus-bootstrap175-20261108, is the full-CI candidate.
+See docs/venus-bootstrap-host-validation.md for validation boundaries.
+
+No device boot/reboot/flash/set_active or partition write in this work.
+The last read-only check shows Venus in bootloader fastboot, B slot. No
+new iOS, GPU execution, eight-core or performance acceptance is claimed.
+
+
 ### Venus 0154 software CPU observer (host verified; CI pending)
 
 Default off: venustop=1 observes XNU software-accounted runtime for up to eight

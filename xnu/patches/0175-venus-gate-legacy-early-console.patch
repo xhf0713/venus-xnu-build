@@ -1,0 +1,191 @@
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -513,24 +513,6 @@
+ 	mov		x20, x0
+ 	mov		x21, #0
+ 
+-#if defined(SWEET)
+-	/* Stage 0: white 64x32 band, no stack or page tables needed. */
+-	MOV64	x0, (0x9c000000 + 2368 * 4320)
+-	mov		w1, #-1
+-	mov		x2, #32
+-	mov		x4, #4320
+-Lsweet_mark_row:
+-	mov		x3, #64
+-	mov		x5, x0
+-Lsweet_mark_pixel:
+-	str		w1, [x5], #4
+-	subs	x3, x3, #1
+-	b.ne	Lsweet_mark_pixel
+-	add		x0, x0, x4
+-	subs	x2, x2, #1
+-	b.ne	Lsweet_mark_row
+-	dsb		sy
+-#endif
+ 
+ 	// Set low reset vector before attempting any loads
+ 	adrp	x0, EXT(LowExceptionVectorBase)@page
+@@ -679,6 +661,28 @@
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
+ 
+ #if defined(SWEET)
++	/* The legacy console is valid only for the exact Apollo boot layout.
++	 * Check Boot_Video before publishing any legacy framebuffer mapping. */
++	ldr		x10, [x20, BA_VIDEO_BASEADDR]
++	MOV64	x11, 0x9c000000
++	cmp		x10, x11
++	b.ne	Lsweet_skip_legacy_fb
++	ldr		x10, [x20, BA_VIDEO_DISPLAY]
++	cmp		x10, #1
++	b.ne	Lsweet_skip_legacy_fb
++	ldr		x10, [x20, BA_VIDEO_ROWBYTES]
++	mov		x11, #4320
++	cmp		x10, x11
++	b.ne	Lsweet_skip_legacy_fb
++	ldr		x10, [x20, BA_VIDEO_WIDTH]
++	cmp		x10, #1080
++	b.ne	Lsweet_skip_legacy_fb
++	ldr		x10, [x20, BA_VIDEO_HEIGHT]
++	cmp		x10, #2400
++	b.ne	Lsweet_skip_legacy_fb
++	ldr		x10, [x20, BA_VIDEO_DEPTH]
++	cmp		x10, #32
++	b.ne	Lsweet_skip_legacy_fb
+ 	/*
+ 	 * Splash framebuffer: one 32MB Normal-NC block in the EXISTING V=P
+ 	 * L2 table. Both framebuffer and RAM use L1 index 0; another call to
+@@ -693,6 +697,7 @@
+ 	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
+ 	add		x13, x25, #(2 * PGBYTES)
+ 	str		x11, [x13, x12, lsl #TTE_SHIFT]
++Lsweet_skip_legacy_fb:
+ #endif
+ 
+ 	/* Ensure TTEs are visible */
+--- a/osfmk/arm64/genassym.c
++++ b/osfmk/arm64/genassym.c
+@@ -299,6 +299,12 @@
+ 	DECLARE("BA_MEM_SIZE", offsetof(struct boot_args, memSize));
+ 	DECLARE("BA_TOP_OF_KERNEL_DATA", offsetof(struct boot_args, topOfKernelData));
+ 	DECLARE("BA_BOOT_FLAGS", offsetof(struct boot_args, bootFlags));
++	DECLARE("BA_VIDEO_BASEADDR", offsetof(struct boot_args, Video) + offsetof(Boot_Video, v_baseAddr));
++	DECLARE("BA_VIDEO_DISPLAY", offsetof(struct boot_args, Video) + offsetof(Boot_Video, v_display));
++	DECLARE("BA_VIDEO_ROWBYTES", offsetof(struct boot_args, Video) + offsetof(Boot_Video, v_rowBytes));
++	DECLARE("BA_VIDEO_WIDTH", offsetof(struct boot_args, Video) + offsetof(Boot_Video, v_width));
++	DECLARE("BA_VIDEO_HEIGHT", offsetof(struct boot_args, Video) + offsetof(Boot_Video, v_height));
++	DECLARE("BA_VIDEO_DEPTH", offsetof(struct boot_args, Video) + offsetof(Boot_Video, v_depth));
+ 
+ 	DECLARE("SR_RESTORE_TCR_EL1", offsetof(struct sysreg_restore, tcr_el1));
+ 
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -347,6 +347,8 @@
+ 	DTEntry chosen = NULL;
+ 	unsigned int dt_entry_size = 0;
+ 
++	/* Boot_Video is available before PE_init_platform and any early mark. */
++	sweet_early_configure(&args->Video);
+ 	sweet_early_mark(1, "arm_init entered (MMU on)");
+ 
+ 	arm_setup_pre_sign();
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1836,6 +1836,9 @@
+ static void
+ sweet_early_map_final(void)
+ {
++	if (!sweet_early_enabled()) {
++		return;
++	}
+ 	const vm_map_address_t va = SWEET_EARLY_FB_VA;
+ 	assert(va + ARM_TT_L2_SIZE <= gVirtBase);
+ 	tt_entry_t l1 = cpu_tte[(va & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT];
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -10,6 +10,7 @@
+ #if defined(SWEET)
+ #include <stdint.h>
+ #include <kern/misc_protos.h>
++#include <pexpert/boot.h>
+ 
+ static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x9c000000;
+ #define EARLY_FB early_fb
+@@ -26,7 +27,37 @@
+ 
+ /* Initialized data must remain writable until disable, including panics. */
+ static unsigned int early_row, early_col;
+-static unsigned int early_started, early_disabled, early_panicking;
++/* Panics before arm_init's configuration must never touch unknown memory. */
++static unsigned int early_started, early_panicking, early_configured;
++static unsigned int early_disabled = 1;
++
++static int
++sweet_early_layout_matches(const struct Boot_Video *video)
++{
++	return video != 0 && video->v_baseAddr == 0x9c000000UL &&
++	    video->v_display == 1UL && video->v_rowBytes == 4320UL &&
++	    video->v_width == 1080UL && video->v_height == 2400UL &&
++	    video->v_depth == 32UL;
++}
++
++void
++sweet_early_configure(const struct Boot_Video *video)
++{
++	int matches = sweet_early_layout_matches(video);
++	/* Repeated configuration can close the gate, never reopen a closed one. */
++	if (!early_configured) {
++		early_configured = 1;
++		early_disabled = !matches;
++	} else if (!matches) {
++		early_disabled = 1;
++	}
++}
++
++int
++sweet_early_enabled(void)
++{
++	return early_disabled == 0;
++}
+ 
+ static void
+ sweet_early_clear_row(void)
+@@ -128,6 +159,9 @@
+ void
+ sweet_early_relocate(uint64_t base)
+ {
++	if (early_disabled) {
++		return;
++	}
+ 	sweet_early_mark(8, "leaving bootstrap TTBR0");
+ 	early_fb = (volatile uint32_t *)(uintptr_t)base;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+@@ -137,6 +171,7 @@
+ void
+ sweet_early_disable(void)
+ {
++	early_configured = 1;
+ 	early_disabled = 1;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -6,13 +6,19 @@
+ #include <stdarg.h>
+ #include <stdint.h>
+ 
++struct Boot_Video;
++
+ #if defined(SWEET)
++void sweet_early_configure(const struct Boot_Video *video);
++int sweet_early_enabled(void);
+ void sweet_early_mark(unsigned int stage, const char *label);
+ void sweet_early_putc(char c);
+ void sweet_early_panic(const char *fmt, va_list *args);
+ void sweet_early_relocate(uint64_t base);
+ void sweet_early_disable(void);
+ #else
++static inline void sweet_early_configure(const struct Boot_Video *video) { (void)video; }
++static inline int sweet_early_enabled(void) { return 0; }
+ static inline void sweet_early_mark(unsigned int stage, const char *label)
+ {
+ 	(void)stage;

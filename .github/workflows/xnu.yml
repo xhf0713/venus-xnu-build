@@ -49,6 +49,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 tools/validate-repo.py
+      - name: Venus host contracts (no device access)
+        run: |
+          bash tools/test-venus-gpu-service.sh
+          bash tools/test-venus-touch.sh
+          bash tools/test-venus-bootstrap.sh
 
   build:
     # validate is advisory only: GNU patch on the Ubuntu validate runner is
@@ -150,6 +155,9 @@ jobs:
         run: |
           grep -c -E ' error:' build.log || true
           grep -n -B4 -A8 -E ' error:' build.log | head -600 || true
+
+      - name: Venus early-console source contracts (no device access)
+        run: python3 tools/tests/venus-bootstrap/test_early_console.py dxb/xnu
 
       # Green alone is not enough: build.sh skips a patch git apply refuses (a warning only), and a
       # kernel linked without the Wi-Fi driver object runs sweet_lx.c's stand-ins. Both fail here.

@@ -1,7 +1,9 @@
 #pragma once
 #include <stdint.h>
+#include "console.h"
 
-#define FB_PHYS	0x9c000000
+/* Keep diagnostics and the MMU on the same live Venus splash allocation. */
+#define FB_PHYS	FB_BASE
 
 struct mmu_info {
 	uint64_t img_lo, img_hi, ttbr;

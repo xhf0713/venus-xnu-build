@@ -1,0 +1,48 @@
+--- a/bsd/dev/venus_gpu/venus_gpu_service.h
++++ b/bsd/dev/venus_gpu/venus_gpu_service.h
+@@ -62,12 +62,14 @@
+ };
+ 
+ struct v173_buffer {
+-    uint32_t iova, bytes, flags;
++    uint32_t iova, bytes, flags, handle;
++    uint64_t owner_epoch;
+ };
+ 
+ struct v173_submission {
+     struct v173_buffer command, fence;
+-    uint32_t command_bytes, fence_value;
++    uint32_t command_bytes, fence_value, queue_id;
++    uint64_t owner_epoch;
+ };
+ 
+ struct v173_profile {
+--- a/bsd/dev/venus_gpu/venus_gpu_service.c
++++ b/bsd/dev/venus_gpu/venus_gpu_service.c
+@@ -148,6 +148,7 @@
+ static bool buffer_basic(const struct v173_profile *p, const struct v173_buffer *b)
+ {
+     return p && b && p->ack_authenticated && p->mmio_allowed && b->bytes &&
++        b->handle && b->owner_epoch == p->ownership_epoch &&
+         !(b->iova & 0xfffu) && !(b->bytes & 0xfffu) &&
+         b->iova <= UINT32_MAX - b->bytes &&
+         (b->flags & ~V173_BUFFER_UNCACHED_SHARED) == 0u &&
+@@ -158,6 +159,7 @@
+     const struct v173_buffer *b, enum v173_buffer_kind kind)
+ {
+     if (!p || !b || kind > V173_BUFFER_FENCE) return V173_ARGUMENT;
++    if (!b->owner_epoch || b->owner_epoch != p->ownership_epoch) return V173_STALE;
+     if (!buffer_basic(p, b)) {
+         if ((b->iova | b->bytes) & 0xfffu) return V173_ALIGNMENT;
+         return V173_POLICY;
+@@ -174,6 +176,10 @@
+     const struct v173_submission *submission)
+ {
+     if (!p || !submission) return V173_ARGUMENT;
++    if (!submission->owner_epoch || submission->owner_epoch != p->ownership_epoch)
++        return V173_STALE;
++    if (submission->queue_id != 0u || submission->command.handle == submission->fence.handle)
++        return V173_POLICY;
+     enum v173_result r = v173_buffer_validate(p, &submission->command, V173_BUFFER_COMMAND);
+     if (r != V173_OK) return r;
+     r = v173_buffer_validate(p, &submission->fence, V173_BUFFER_FENCE);
