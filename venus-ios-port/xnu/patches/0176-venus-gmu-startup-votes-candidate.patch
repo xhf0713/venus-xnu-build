@@ -11,7 +11,7 @@
 @@ -0,0 +1,41 @@
 +#ifndef VENUS_GMU_STARTUP_VOTES_H
 +#define VENUS_GMU_STARTUP_VOTES_H
-+#include "venus_gmu_votes.h"
++#include <dev/venus_gpu_votes/venus_gmu_votes.h>
 +#ifdef __cplusplus
 +extern "C" {
 +#endif

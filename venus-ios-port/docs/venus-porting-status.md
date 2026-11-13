@@ -139,3 +139,9 @@ and pass the same independent image verification. Their statistics are
 bounded to the existing 300-second FBST window.
 The exact A/B order and readback requirements are recorded in
 `backup/bootstrap174-20261108/performance-next/FB-AB-README.md`.
+
+CI run [43364358708](https://github.com/xhf0713/venus-xnu-build/actions/runs/43364358708)
+passed repository validation and reached kernel link with 0176 included. The
+workflow then failed in the existing ath11k `ctfconvert` pass while resolving
+`srng_key`; artifact upload also hit the repository storage quota. The new G1
+source itself compiled successfully in that run.
