@@ -2,6 +2,39 @@
 
 ## Current state
 
+- 2026-11-12 America/Chicago: after the restored UI image entered the system
+  and opened Settings, the user reports that interaction is still noticeably
+  laggy. This is consistent with the known configuration: two A55 CPUs,
+  CPU-framebuffer output at nominal 10 Hz, CPU frequency control disabled, and
+  all GMU/GPU gates disabled. No new performance claim is made from this report.
+
+- 2026-11-12 America/Chicago: authorized A78 four-step sequence completed for
+  serial `7bede822`. Phase 1 wrote the official 2026-10-28 Recovery
+  `vendor_boot_b` once and captured a root, B-slot, userdata-unmounted baseline;
+  the full vendor partition SHA was
+  `a8a46e52885cf90348b57305e4a27e6a54d1c02b39c66b1af532bbfee9c4b97f`, and the
+  two userdata-tail reads matched at
+  `5b6b14c78d1488c6f7ce9f4153bb58afb3928d73bdf4addcf259e1d4918959d0`.
+  Phase 2 wrote the sealed A78 pair once (SHA
+  `eaf5190c2ce3ae856b713ad588be56aaab7c3536e15a591dceafba7c243ed6e3`) and
+  booted its sealed shim once (SHA
+  `c15e807df9ab502c114e9bddcffff176803b3d6c830929592c46efab2580457d`). The
+  user reported an interactive desktop. Fresh Recovery readback matched the
+  exact 604-byte A78 command, recorded physical CPU1 `MPIDR=0x400`, 2/2 CPU
+  initialization, advancing timers, and four completed xcall rounds with
+  remote ACK/brackets. No kernel panic/trap marker, runtime kernel UUID,
+  GPU/GMU marker or performance speedup was accepted; the ring contains
+  userland `CRASH` records and remains a diagnostic snapshot. Phase 3 restored
+  the official Recovery image for readback, then phase 4 restored the known
+  double-A55 UI vendor image once (SHA
+  `e9c030c214c9fb2b7ba4b80e57c3bfadfd5062804941f746d7433274b963a478`) and
+  booted its shim once; both actions returned `OKAY`. At
+  2026-11-13T02:12:53Z the user confirmed that the system entered normally and
+  the desktop Settings app opened. This is UI acceptance for the restored known
+  double-A55 image; it does not add GPU or performance evidence. Full receipts
+  and captures are under
+  `backup/bootstrap174-20261108/trial-a78-20261112-approval2/`.
+
 - 2026-11-12 America/Chicago (2026-11-13T01:18:55Z): a fresh read-only
   Fastboot query found serial `7bede822`, `product=venus`, slot `b`,
   `unlocked=yes`, `is-userspace=no`, `slot-unbootable:b=no`, and the expected
@@ -2170,3 +2203,11 @@ including the seal/76154033B with independent source/destination readback;
 The source/input pins and19 current Python syntax checks pass. No native-current,
 deployment, runtime directory or owner acceptance exists. Device actions remain
 pending the user's physical return; the original158 A78 readback takes priority.
+
+- 2026-11-12/13 America/Chicago: prepared host-only framebuffer A/B candidates from the restored UI image. The 30 Hz candidate changes only `sweetfb_hz=10` to `30` (same 596-byte command, same kernel/ADT/root/touch/shim, `sweetgpu=0`, `sweetcpufreq=0`); independent structural verification passed with vendor_boot SHA `08b83a8a00bc09443c3c095d183cca352390e56487aef33e2ca38780cf6e3c9f`, payload SHA `9cf9ec1fb589ad4aa8cc6b58b4c887ef34cd7c6c56f0987c3c3fdcd2fc94c732`, and no device operations. The previously prepared 60 Hz candidate remains host-verified with vendor_boot SHA `4d91a8144a006610372be4d0bd6ca9349fcd8571267d79fa5f9be2f93d54e32b`. These candidates still use CPU framebuffer only; fresh boot, persistent-log attribution, bounded framebuffer stats and user A/B are required before any performance claim. Device boot remains pending a candidate-specific authorization.
+
+- 2026-11-12 America/Chicago: host audit identified the next two bounded performance paths. The existing A660 G1 backend already has firmware upload/readback, native pre-reset/PDC-RSC, HFI init, queue and FW version ACK, but does not yet enqueue the seven stock-derived startup vote packets; a default-off, one-shot packet/ACK extension is the next GPU host milestone. Separately, the live Venus DT exposes exact EPSS domains at `0x18591000`, `0x18592000`, and `0x18593000`; a future default-off domain0-only cpufreq experiment needs exact DT/range checks, bounded request/readback, and no retry/boost. Neither path has run on the phone.
+
+- 2026-11-12 America/Chicago: added host-only patch `0176-venus-gmu-startup-votes-candidate.patch`. It adds no caller and keeps hardware access disabled; the state machine only consumes the existing seven packet templates, allocates fresh HFI sequence numbers, rings a supplied queue adapter, checks queue-1 ACKs, tolerates bounded stale ACKs, and permanently stops after unknown transport outcomes. `tools/test-venus-gmu-startup-votes.sh` passes with address/undefined sanitizers. Full patch, Python and shell validation passes through 0176; no device operation or runtime GPU result exists.
+
+- 2026-11-12 America/Chicago: prepared paired framebuffer candidates with the same bounded `sweetfb_stats=1` instrumentation: `performance-next/fb-rate-10-stats` and `performance-next/fb-rate-30-stats`. Both preserve the same kernel/ADT/root/touch/shim and all GPU/CPUfreq gates; only the rate and the shared stats setting differ from the restored UI command. Independent verification passes, with no device operation. Vendor_boot SHA-256 values are `a88a2ede3cda0ad5db18325e4c935bf7acc8de541c9a48dee8d2bb467751413e` (10 Hz) and `95519234e723045c648fb01211f9097858ff6e09c4c08b9372957d931bef4c17` (30 Hz).

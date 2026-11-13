@@ -1,5 +1,19 @@
 # `venus` porting status
 
+## Latest checkpoint (2026-11-12 America/Chicago)
+
+The authorized A78-pair sequence completed on the same `venus` B slot. A fresh
+Recovery capture verified the exact 604-byte `cpumask=0x11` command, physical
+CPU1 `MPIDR=0x400`, 2/2 initialization with SGI and advancing timers, and four
+completed xcall rounds with ACK/bracket evidence. The user reported an
+interactive desktop during the A78 run. The capture did not provide a runtime
+kernel UUID or GPU/GMU execution evidence, and no performance improvement is
+claimed; userland crash records remain in the diagnostic ring. The known
+double-A55 UI image was restored afterward and its shim boot returned `OKAY`.
+At 2026-11-13T02:12:53Z the user confirmed that the system entered normally
+and the desktop Settings app opened. This accepts the restored UI image only;
+GPU execution and performance remain unverified.
+
 ## Latest checkpoint (2026-11-08)
 
 Full kernel CI through 0175 passed in run
@@ -99,3 +113,29 @@ it cannot satisfy the X1/all8 prerequisite. A separate175 G1 candidate still
 requires fresh FW_INIT and a new HFI version ACK. It enables no renderer or
 UI acceleration. The earlier root reconstruction/runbook is
 [venus-root-plan.md](venus-root-plan.md).
+
+## Host-only performance candidates (2026-11-12)
+
+Two single-variable candidates were prepared from the restored, accepted UI image. The 30 Hz candidate changes only `sweetfb_hz=10` to `30`; the 60 Hz candidate changes only `sweetfb_hz=10` to `60`. Both keep the same kernel, ADT, root files, touch path, shim, two-A55 mask, `sweetgpu=0`, and `sweetcpufreq=0`. Independent structural verification passed for both, and neither performed a device operation. Because each additional frame copies about 18.4 MB through the CPU framebuffer, 30 Hz is the first A/B candidate; 60 Hz is a higher-load fallback. A device result still requires fresh boot attribution, persistent-log readback, bounded `sweetfb_stats=1` evidence, and user point/scroll/back comparison against the restored 10 Hz image.
+
+## Remaining host-side performance work
+
+The current A660 path now has a validated G1 foundation (firmware upload/readback, native pre-reset/PDC-RSC handoff, HFI init, queue and FW version ACK), but it still sends only the FW version query. The next default-off host change is to enqueue the existing stock-derived startup vote packets in order (performance, bandwidth, ACD, feature, core firmware start, default frequency and default bandwidth), with a fresh queue sequence, one bounded ACK per packet, and permanent failure on an unknown transport result. GX/CP/SQE/ZAP, a fenced 2D command, userland Turnip/Metal and scanout remain separate gates.
+
+The Recovery DT also exposes Venus EPSS hardware at `0x18591000`, `0x18592000` and `0x18593000` under the exact `qcom,cpufreq-hw-epss` compatible. A future `venuscpufreq=1` experiment can safely start with domain 0 only, exact DT/range checks, bounded request/readback and no retry or automatic boost. No such write path has been enabled or run on the phone.
+
+The new host-only patch `0176-venus-gmu-startup-votes-candidate.patch` adds a
+default-off, one-shot state machine for the seven existing startup vote packet
+templates. It consumes a fresh HFI sequence for every packet, rings the queue,
+accepts only a matching queue-1 ACK, tolerates bounded stale ACKs, and stops on
+an unknown enqueue/doorbell/dequeue result without retrying. It has no caller,
+MMIO path or device result yet. The sanitizer-backed test is
+`tools/test-venus-gmu-startup-votes.sh`.
+
+For the next measurement, paired 10 Hz and 30 Hz candidates with the same
+`sweetfb_stats=1` setting are also prepared. They replace the unused
+`sweetnull=-` boot argument, keep the kernel and all hardware gates identical,
+and pass the same independent image verification. Their statistics are
+bounded to the existing 300-second FBST window.
+The exact A/B order and readback requirements are recorded in
+`backup/bootstrap174-20261108/performance-next/FB-AB-README.md`.

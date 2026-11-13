@@ -1,0 +1,137 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -127,4 +127,5 @@
+ bsd/dev/venus_gpu/venus_gmu_platform.c	standard
+ bsd/dev/venus_gpu/venus_gmu_provider.c	standard
+ bsd/dev/venus_gpu/venus_gmu_worker.c	standard
++bsd/dev/venus_gpu/venus_gmu_startup_votes.c	standard
+ bsd/dev/venus_gpu/venus_gpu_service.c	standard
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_startup_votes.h
+@@ -0,0 +1,41 @@
++#ifndef VENUS_GMU_STARTUP_VOTES_H
++#define VENUS_GMU_STARTUP_VOTES_H
++#include "venus_gmu_votes.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define VG1_VOTE_MAX_STALE_ACKS 16u
++#define VG1_VOTE_TIMEOUT_US 1000000u
++enum vg1_vote_state { VG1_VOTE_OFF, VG1_VOTE_SEND, VG1_VOTE_WAIT_ACK,
++    VG1_VOTE_DONE, VG1_VOTE_FAILED };
++enum vg1_vote_result { VG1_OK, VG1_AGAIN, VG1_ARGUMENT, VG1_STATE,
++    VG1_TIMEOUT, VG1_IO, VG1_POLICY, VG1_FORMAT, VG1_REMOTE_ERROR,
++    VG1_STALE, VG1_LIMIT };
++struct vg1_vote_io {
++    void *context;
++    enum vg2_result (*enqueue)(void *, const uint32_t *, size_t);
++    enum vg2_result (*doorbell)(void *);
++    enum vg2_result (*dequeue)(void *, uint32_t, uint32_t *, size_t, size_t *);
++    bool (*faults_unchanged)(void *);
++    bool (*monotonic_us)(void *, uint64_t *);
++};
++struct vg1_vote_session {
++    uint32_t lifecycle;
++    enum vg1_vote_state state;
++    enum vg1_vote_result failure;
++    const struct vgv_plan *plan;
++    struct vg1_vote_io io;
++    struct vg2_hfi_sequence sequence;
++    uint64_t deadline_us, last_us;
++    uint32_t packet_index, stale_acks, sent_packets, acked_packets;
++    uint32_t pending_header, pending_words;
++};
++enum vg1_vote_result vg1_vote_bind(struct vg1_vote_session *, bool enabled,
++    const struct vgv_plan *, const struct vg1_vote_io *, uint32_t first_sequence,
++    uint32_t timeout_us);
++enum vg1_vote_result vg1_vote_step(struct vg1_vote_session *);
++const char *vg1_vote_result_name(enum vg1_vote_result);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gmu_startup_votes.c
+@@ -0,0 +1,82 @@
++#include "venus_gmu_startup_votes.h"
++enum { VG1_LIFE_CONSUMED = 0x56474232u };
++static enum vg1_vote_result fail(struct vg1_vote_session *s, enum vg1_vote_result r)
++{ s->failure = r; s->state = VG1_VOTE_FAILED; return r; }
++static bool now(struct vg1_vote_session *s)
++{
++    uint64_t t;
++    if (!s->io.monotonic_us(s->io.context, &t) || t < s->last_us) return false;
++    s->last_us = t; return t < s->deadline_us;
++}
++static bool ack_shape(const uint32_t *p, size_t n)
++{
++    if (!p || n != 4u) return false;
++    uint32_t h = p[0];
++    return (h & 0xffu) == 1u && ((h >> 8) & 0xffu) == n &&
++        ((h >> 16) & 0xfu) == VG2_HFI_ACK_TYPE && p[3] != 0u;
++}
++enum vg1_vote_result vg1_vote_bind(struct vg1_vote_session *s, bool enabled,
++    const struct vgv_plan *plan, const struct vg1_vote_io *io,
++    uint32_t first_sequence, uint32_t timeout_us)
++{
++    if (!s) return VG1_ARGUMENT;
++    if (s->lifecycle != 0u) return VG1_STATE;
++    s->lifecycle = VG1_LIFE_CONSUMED; s->state = VG1_VOTE_OFF;
++    if (!enabled) return VG1_OK;
++    if (!plan || plan->packet_count != VGV_PACKET_COUNT || !io ||
++        !io->enqueue || !io->doorbell || !io->dequeue ||
++        !io->faults_unchanged || !io->monotonic_us ||
++        !first_sequence || first_sequence > 4095u ||
++        !timeout_us || timeout_us > VG1_VOTE_TIMEOUT_US)
++        return fail(s, VG1_ARGUMENT);
++    uint64_t t;
++    if (!io->monotonic_us(io->context, &t) || t > UINT64_MAX - timeout_us)
++        return fail(s, VG1_STATE);
++    s->plan = plan; s->io = *io; s->sequence.next = first_sequence;
++    s->last_us = t; s->deadline_us = t + timeout_us; s->state = VG1_VOTE_SEND;
++    return VG1_OK;
++}
++enum vg1_vote_result vg1_vote_step(struct vg1_vote_session *s)
++{
++    if (!s) return VG1_ARGUMENT;
++    if (s->state == VG1_VOTE_OFF || s->state == VG1_VOTE_DONE) return VG1_OK;
++    if (s->state == VG1_VOTE_FAILED) return s->failure;
++    if (s->lifecycle != VG1_LIFE_CONSUMED) return VG1_STATE;
++    if (!now(s)) return fail(s, VG1_TIMEOUT);
++    if (!s->io.faults_unchanged(s->io.context)) return fail(s, VG1_POLICY);
++    if (s->state == VG1_VOTE_SEND) {
++        if (s->packet_index >= VGV_PACKET_COUNT) { s->state = VG1_VOTE_DONE; return VG1_OK; }
++        uint32_t packet[VGV_PACKET_WORDS]; size_t words = 0; uint32_t header = 0;
++        enum vgv_result vr = venus_gmu_votes_packet(s->plan, s->packet_index,
++            &s->sequence, packet, &words, &header);
++        if (vr != VGV_OK) return fail(s, VG1_FORMAT);
++        /* The helper consumes sequence before enqueue. Any transport failure
++         * is unknown and terminal; never retry or reuse that sequence. */
++        enum vg2_result r = s->io.enqueue(s->io.context, packet, words);
++        if (r != VG2_OK) return fail(s, VG1_IO);
++        r = s->io.doorbell(s->io.context);
++        if (r != VG2_OK) return fail(s, VG1_IO);
++        s->pending_header = header; s->pending_words = (uint32_t)words;
++        ++s->sent_packets; s->stale_acks = 0; s->state = VG1_VOTE_WAIT_ACK;
++        return VG1_AGAIN;
++    }
++    uint32_t packet[VG2_HFI_MAX_WORDS]; size_t words = 0;
++    enum vg2_result r = s->io.dequeue(s->io.context, 1u, packet,
++        VG2_HFI_MAX_WORDS, &words);
++    if (r == VG2_EMPTY) return VG1_AGAIN;
++    if (r != VG2_OK) return fail(s, VG1_IO);
++    if (!ack_shape(packet, words)) return fail(s, VG1_FORMAT);
++    if (packet[1] != s->pending_header) {
++        if (++s->stale_acks <= VG1_VOTE_MAX_STALE_ACKS) return VG1_AGAIN;
++        return fail(s, VG1_STALE);
++    }
++    if (packet[2] != 0u) return fail(s, VG1_REMOTE_ERROR);
++    ++s->acked_packets; ++s->packet_index; s->state = VG1_VOTE_SEND;
++    return VG1_AGAIN;
++}
++const char *vg1_vote_result_name(enum vg1_vote_result r)
++{
++    static const char *const names[] = {"ok","again","argument","state",
++        "timeout","io","policy","format","remote-error","stale","limit"};
++    return (unsigned)r < sizeof(names)/sizeof(names[0]) ? names[r] : "unknown";
++}
