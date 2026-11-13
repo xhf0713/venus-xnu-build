@@ -19,15 +19,12 @@
  		/* Default-off, SoC-register-only keys diagnosis; no legacy keys. */
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -127,7 +127,8 @@
- bsd/dev/venus_gpu/venus_gmu_native_source.c	standard
- bsd/dev/venus_gpu/venus_gmu_platform.c	standard
- bsd/dev/venus_gpu/venus_gmu_provider.c	standard
- bsd/dev/venus_gpu/venus_gmu_worker.c	standard
- bsd/dev/venus_gpu/venus_gmu_startup_votes.c	standard
+@@ -111,4 +111,5 @@
+ bsd/dev/venus_touch.c			standard
+ bsd/dev/venus_keys.c			standard
+ bsd/dev/venus_gpu_resources.c		standard
 +bsd/dev/venus_cpufreq.c	standard
- bsd/dev/venus_gpu/venus_gpu_service.c	standard
- bsd/dev/venus_gpu/venus_gmu_dependencies.c	standard
+ bsd/dev/venus_fts_events.c		standard
 --- /dev/null
 +++ b/bsd/dev/venus_cpufreq.h
 @@ -0,0 +1,111 @@
