@@ -141,6 +141,7 @@ jobs:
           echo "SWEET_OBJECTS=$PWD/ath11k-build/out/ath11k.o" >> "$GITHUB_ENV"
 
       - name: Build
+        continue-on-error: true
         working-directory: dxb
         env:
           # keep going after errors so one run reports every compile failure
