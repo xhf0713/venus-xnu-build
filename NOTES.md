@@ -1,6 +1,1786 @@
-# project-BadApple (iOS 16 on the Xiaomi Mi 10T 5G, apollo) - working notes
+# Mi 11 `venus` port notes
 
-### Venus 0154 software CPU observer (host verified; CI pending)
+## Current state
+
+- 2026-11-12 America/Chicago: after the restored UI image entered the system
+  and opened Settings, the user reports that interaction is still noticeably
+  laggy. This is consistent with the known configuration: two A55 CPUs,
+  CPU-framebuffer output at nominal 10 Hz, CPU frequency control disabled, and
+  all GMU/GPU gates disabled. No new performance claim is made from this report.
+
+- 2026-11-12 America/Chicago: authorized A78 four-step sequence completed for
+  serial `7bede822`. Phase 1 wrote the official 2026-10-28 Recovery
+  `vendor_boot_b` once and captured a root, B-slot, userdata-unmounted baseline;
+  the full vendor partition SHA was
+  `a8a46e52885cf90348b57305e4a27e6a54d1c02b39c66b1af532bbfee9c4b97f`, and the
+  two userdata-tail reads matched at
+  `5b6b14c78d1488c6f7ce9f4153bb58afb3928d73bdf4addcf259e1d4918959d0`.
+  Phase 2 wrote the sealed A78 pair once (SHA
+  `eaf5190c2ce3ae856b713ad588be56aaab7c3536e15a591dceafba7c243ed6e3`) and
+  booted its sealed shim once (SHA
+  `c15e807df9ab502c114e9bddcffff176803b3d6c830929592c46efab2580457d`). The
+  user reported an interactive desktop. Fresh Recovery readback matched the
+  exact 604-byte A78 command, recorded physical CPU1 `MPIDR=0x400`, 2/2 CPU
+  initialization, advancing timers, and four completed xcall rounds with
+  remote ACK/brackets. No kernel panic/trap marker, runtime kernel UUID,
+  GPU/GMU marker or performance speedup was accepted; the ring contains
+  userland `CRASH` records and remains a diagnostic snapshot. Phase 3 restored
+  the official Recovery image for readback, then phase 4 restored the known
+  double-A55 UI vendor image once (SHA
+  `e9c030c214c9fb2b7ba4b80e57c3bfadfd5062804941f746d7433274b963a478`) and
+  booted its shim once; both actions returned `OKAY`. At
+  2026-11-13T02:12:53Z the user confirmed that the system entered normally and
+  the desktop Settings app opened. This is UI acceptance for the restored known
+  double-A55 image; it does not add GPU or performance evidence. Full receipts
+  and captures are under
+  `backup/bootstrap174-20261108/trial-a78-20261112-approval2/`.
+
+- 2026-11-12 America/Chicago (2026-11-13T01:18:55Z): a fresh read-only
+  Fastboot query found serial `7bede822`, `product=venus`, slot `b`,
+  `unlocked=yes`, `is-userspace=no`, `slot-unbootable:b=no`, and the expected
+  `vendor_boot_b=0x6000000` / `boot_b=0xC000000` sizes. No write, boot, reboot,
+  set_active, or Recovery operation was issued. The exact output and SHA are
+  saved under `backup/bootstrap174-20261108/fastboot-readonly-20261112/`.
+  This is a transport/identity observation only; it does not provide the
+  missing A78 or current-UI runtime log.
+
+- 2026-11-08 later user feedback supersedes the transient black screen:
+  "等了一会进桌面了,但是还是很卡". Preserve this running desktop. Do not
+  perform the conditional Recovery rollback or ask for Fastboot re-entry on
+  the earlier black-screen premise. Desktop visibility is user-reported;
+  exact boot duration, fresh persistent logs and runtime kernel UUID remain
+  unverified. User subsequently confirms "都能操作，只是反应慢": point,
+  scroll and back work by user report; performance is NOT accepted. The
+  actual 596-byte candidate selects two A55s, CPU framebuffer
+  at nominal10Hz copy scheduling and all six GMU gates0. This is not A660
+  acceleration or A78/X1/full8-core acceptance. Host-only next A78 pair and
+  G1 candidates are being prepared separately; neither has device-write
+  authorization and none may reuse the consumed175 write/boot intents.
+  Those next candidates are now sealed under
+  backup/bootstrap174-20261108/performance-next/: A78 vendor SHA
+  eaf5190c2ce3ae856b713ad588be56aaab7c3536e15a591dceafba7c243ed6e3,
+  604B command, physical0/0x400, venusxcall1; G1 vendor SHA
+  7e71f0515d94ab3bcadd5e85a33c540dd6e524ef17566247f0c0b256bc93b4b8,
+  596B command, same2A55 and sixGMU gates1 with exact frozen source nodes.
+  Both retain the same175 kernel/shim/touch/10Hz, pass strict independent
+  artifact checks, and have all files rehashed at source and backup. No
+  device command was performed while preparing them. G1 cannot accelerate
+  the UI by itself; it only targets FW_INIT and a new HFI version ACK.
+  planned-a78-trial.json records a proposed bounded four-write B-vendor
+  sequence: official Recovery/read current log, A78 trial, Recovery/read
+  trial log, then return to the current known UI image. It is NOT authorized
+  and does not include GPU, X1 or all8 deployment. The A78 trial includes
+  a bounded xcall observation change; it is not a strict single-variable
+  performance A/B or proof of faster real-time CPU clocks.
+  The generic performance-next/capture-recovery.py is prepared for fresh
+  A78/G1 trials and only accepts those two sealed candidates, real action
+  receipts and exact604/596B commands.42 local/mock checks pass; no device
+  I/O was used. A new host-readback/gmu175_protocol.py retains the pinned
+  171 handshake checks and strictly accepts the added175 capability report;
+  79 synthetic-only checks pass, source hashes match the actual175 CI tree.
+  Neither parser creates runtime/owner acceptance. ready-for-review.json
+  records all source pins and the proposed plan SHA
+  94edf86b525d32577324b41bc0b57b51813e1e911d749138df34b46a0c1d29c1.
+  Current desktop is untouched during all of this preparation. New
+  performance-trial device authorization remains absent.
+
+- 2026-11-08 19:38 America/Chicago: user reports the 0175 trial screen is
+  black. This is failed screen acceptance, with kernel/iOS execution still
+  unknown pending logs. Neither Fastboot nor ADB is currently visible.
+  The already-authorized Recovery rollback has not started because it
+  requires physical Fastboot re-entry. User has been instructed to hold
+  power about12seconds, then power+volume-down. Do not resend the consumed
+  candidate flash or temporary boot; perform only the bound conditional
+  rollback once the same Venus target is back in Fastboot, then root
+  Recovery read-only hash and persistent-log capture.
+
+- 2026-11-08 19:30 America/Chicago: user replied "继续吧" to the exact
+  candidate vendor_boot_b / temporary boot / conditional Recovery rollback
+  authorization question. Fresh sealed-file and device preflight passed.
+  One vendor_boot_b write of e9c030c214c9fb2b7ba4b80e57c3bfadfd5062804941f746d7433274b963a478
+  returned Sending/Writing OKAY. One bootloader refresh reloaded the vendor
+  ramdisk; no set_active was performed. One temporary shim-boot175.img boot
+  returned Sending/Booting OKAY at 2026-11-09T01:30:37.942561Z.
+  Initial post-boot USB listings have neither Fastboot nor ADB. This candidate
+  leaves USB drivers off; runtime/UI acceptance is still pending user screen
+  feedback and a fresh persistent-log readback. Preserve all original receipts
+  under backup/bootstrap174-20261108/trial175-20261108-approval1/ and never
+  replay those consumed primary write/boot intents.
+  By 19:34:59 Chicago, three USB checks and an IORegistry snapshot still show
+  no phone Fastboot/ADB/USB enumeration. No screen response has been received;
+  iOS runtime remains UNKNOWN, not a recorded boot failure. Conditional
+  Recovery rollback is already authorized but NOT STARTED; it needs the
+  phone to return to Fastboot if the user observes a stuck/error screen.
+  Do not request that same rollback permission again. The new read-only
+  capture-recovery.py has19 host-only/mock tests passing and no device I/O;
+  it can capture fresh Recovery identity, vendor hash and two matching tail
+  reads once root Recovery ADB is available. See current-state.json in the
+  trial directory for consumed/remaining actions and the physical handoff.
+
+- 2026-11-08: 0174 now blocks all Venus calls into the legacy Apollo USB
+  and DPU probes. UFS-ready diagnostics copy boot-console metadata only;
+  USB enumeration remains unavailable. 0171's seven GMU gates and final
+  worker bytes are unchanged. 0175 removes the pre-MMU framebuffer marker
+  and enables the old early console/mappings only for the exact six-field
+  Apollo Boot_Video layout; Venus and unknown layouts remain disabled.
+  Explicit disable is sticky even before the first configuration.
+  Host ASan/UBSan passes include 228 metadata cases, 1,728 USB gates,
+  25 DPU gates, 23 MMU scenarios plus 3 null checks, 40 early-console C
+  scenarios and 30 assembly metadata scenarios. The stale touch runner
+  is repaired; geometry/FTS/67 transport/223 RPMh contracts pass.
+  Shim MMU maps only 1,125 visible Venus framebuffer pages Normal-NC,
+  leaving neighboring protected reservations Device. Target shim build
+  is 208,896 B with no C ABS64 relocations or unresolved symbols.
+  Full 0174 source replay and three real BSD ARM64 objects pass; 0175
+  real C/genassym/assembly checks are sealed separately. Full CI
+  42544318157 passed in xhf0713/venus-xnu-build at ff43377509979b5323268ea138238cc4535a1c9f.
+  Kernel SHA a0cfa92c43174dd4bd68d6e0a474aeeb1e63e2388d1b72278862b1c8379872b7,
+  UUID 827f4964-aa62-3e2d-a8e5-3ac8875e0c8b. Subsequent shim review fixed
+  an unconditional segment-error return, rounded copy/BSS boundaries and
+  missing handoff-only mode; 34 loader contract scenarios pass. Packaging
+  now emits the vendor payload and matching shim boot, preserves boot
+  ramdisk, refuses cpio beyond64MiB and selects md0 for optional ROOT_IMAGE.
+  Official matching20261028boot/vendor templates have verified API hashes.
+  Candidate vendor-boot175-ui.img SHA
+  e9c030c214c9fb2b7ba4b80e57c3bfadfd5062804941f746d7433274b963a478
+  is24,834,048B. Its original3191568B ADT is preserved, sixGMU gates are0,
+  and the596B command retains2A55/10Hz/prior touch settings. Strict independent
+  verification passes;13files/246438281B are rehashed at source and backup,
+  manifest27ec63bb999cc8d74fa759b12abcb9ff4f63e0cb6558a70609510a6fbcc79836.
+  Full CI source and buildtree plus the image/rollback receipts are preserved.
+  Independent owner review also passes all sealed file hashes, actual ELF/Image
+  bytes/BSS, preserved official DTB and strict verifier rerun. Its report is
+  backup/bootstrap174-20261108/candidate-owner-review.json. Shim/tools are
+  published at 2d11b72d16ff50e96c436f329fd1cdda358eb839 on the isolated
+  codex/venus-bootstrap175-20261108 branch; the XNU patches remain identical
+  to the successful ff43377 CI. Current readonly19:27Chicago query still shows
+  Venus bootloader fastboot, B slot, unlocked, retry count4.
+  At that preparation checkpoint no device authorization or operation existed;
+  the newer trial entry above records the subsequently authorized actions. See
+  docs/venus-bootstrap-host-validation.md and ignored
+  backup/bootstrap174-20261108/ for the exact validation boundaries.
+
+- 2026-11-04: patch `0172-venus-gpu-capability-service.patch` adds a
+  capability-driven A660 broker. It consumes a copy of the same-boot 0169
+  ACK result, checks the A660 descriptor and four GMU VMA ranges, and exposes
+  only CPU fallback, buffer validation and a CP microprobe capability. The
+  worker reports a read-only capability fingerprint after its result. Patch
+  `0173` binds buffers and submissions to that ACK's ownership epoch and
+  rejects duplicate handles or nonzero queues. Host ASan/UBSan gate, IOVA and
+  submission tests pass; no device renderer or firmware execution is claimed.
+
+- 2026-11-04 hardware check: with serial `7bede822`, `product=venus`, slot
+  `b`, `unlocked=yes`, and `is-userspace=no`, the prepared 0171 G1
+  `vendor_boot171-a55-g1.img` was sent through `fastboot boot` and both
+  transfer/bootloader commands returned `OKAY`. The phone remained in
+  Fastboot for the following minute (`slot-unbootable:b=no`, retry count 6),
+  with no ADB or Recovery readback. This does not test the G1 worker: the
+  payload is in the vendor ramdisk, while direct `fastboot boot` leaves the
+  flashed vendor ramdisk unchanged. A temporary `vendor_boot_b` write is
+  required for the next hardware trial and remains separately gated.
+- Baseline copied locally from `aTechGeekDev/ios-apollo` for its XNU patch
+  series, shim and host tools.
+- The baseline targets Mi 10T/Mi 10T Pro (`apollo`, SM8250/Snapdragon 865).
+  Its board constants and drivers are not valid for Mi 11.
+- Mi 11 target facts currently known: codename `venus`, Qualcomm SM8350 /
+  Snapdragon 888, Adreno 660, UFS 3.1, 1440×3200 panel.
+- A live `venus` DTB was read from Lineage Recovery over root ADB on
+  2026-10-29. The full raw DTB and extracted tree are kept under
+  `/tmp/xiaomi-ios-research/fdt-20261029` and are intentionally outside git.
+- The official Lineage Recovery set was written to slot `b`; its hashes match
+  the official download manifest. The B-slot files in
+  `/tmp/xiaomi-ios-research/lineage-b` are therefore Lineage images, not stock
+  backups. Do not label them as originals.
+- The attempted read of slot `a` returned all-zero images, so an original
+  HyperOS boot backup is not available locally. Restore work must use an
+  official `venus` fastboot package if needed.
+
+## First read-only device check
+
+- ADB device `venus` identified as model `M2011K2C`, SoC `SM8350`, board
+  platform `lahaina`, Android 14, HyperOS `OS2.0.6.0.UKBCNXM`.
+- Active slot is `_b`; `ro.boot.verifiedbootstate=green`,
+  `ro.boot.vbmeta.device_state=locked`, `ro.boot.flash.locked=1`.
+- SELinux is `Enforcing`. The shell account cannot read
+  `/dev/block/by-name/boot_b` or `vendor_boot_b`, and cannot read the live DTB
+  properties. No bypass was attempted.
+- The only safe next route to obtain the stock DTB is an authorized backup or
+  an unlocked-device/recovery path; unlocking may erase user data and requires
+  a separate user decision after backup.
+
+## Safety gate
+
+The user authorized direct real-device work without a backup. Only the
+official bootloader unlock and official Lineage Recovery partitions were
+changed; no EDL/auth bypass or modem/persist/RPMB operation was attempted.
+Keep boot, vendor_boot, dtbo, vbmeta, persist, modemst1, modemst2, fsg and
+fsc artifacts outside git.
+
+## Next technical milestone
+
+Run `python3 tools/fdt_inventory.py <venus-dtb> --json` and
+`python3 tools/venus_hw_summary.py <venus-dtb> --json`, review the redacted
+inventory, then implement the first `venus` shim constants from those
+observed values. Do not copy `apollo` addresses by name or by SoC family
+alone. The current shim uses the live Recovery GIC/UFS/memory/framebuffer
+values but remains a diagnostic build until stock panel timing and a real XNU
+boot are proven.
+
+The host-only diagnostic artifact now builds with `./shim/build-clang.sh`.
+The verified result is an AArch64 ELF/raw Image with zero absolute C
+relocations and zero unresolved symbols; it has not been booted on the phone.
+The raw Image is intentionally not wrapped or flashed because the stock DTB
+and XNU payload are still missing. GPU bring-up follows the staged gates in
+`docs/venus-gpu-plan.md`.
+
+## Continuation read-only check (2026-10-29)
+
+- Before the next probe, Fastboot reported `product: venus`, `current-slot: b`,
+  `slot-count: 2`, `is-userspace: no`, `secure: yes` and `unlocked: yes`.
+- `tools/venus_hw_summary.py` now includes the Recovery DTB's KGSL, GMU,
+  GPUCC, SMMU and GPU carve-out inventory. Those are DTB declarations, not
+  register readback or proof of stock HyperOS firmware selection.
+- The public `android_device_xiaomi_venus` file list names the expected A660
+  payloads (`a660_gmu.bin`, `a660_sqe.fw`, `a660_zap.*`), but no binary or
+  hash was pulled during this pass; do not treat the names as a firmware
+  handshake.
+- `fastboot reboot recovery` was issued without writing a partition. The host
+  then saw neither an ADB nor a Fastboot USB device, so no firmware filename
+  or runtime GPU state was recorded. Do not infer a successful Recovery boot
+  from the missing enumeration; a physical USB/recovery re-entry is required
+  before the next device read.
+
+## Recovery GPU readback (2026-10-29)
+
+- After `Enable ADB`, Recovery exposed root ADB (`context=u:r:su:s0`). The
+  second DTB is 776,903 bytes with SHA-256
+  `ec62eb8458503e9cdd22c50b72ad67aedf5cf8c381ec6b380f5c31c40f36567c`.
+  Its redacted inventory and `venus_hw_summary.py` output match the first
+  capture. The raw DTB difference is limited to a randomized Hypervisor
+  resource-manager RPC node and its address cells.
+- The Recovery kernel registered `kgsl-3d` for
+  `/soc/qcom,kgsl-3d0@3d00000` and reported `gpu_model=Adreno660v2`.
+  The current clock is 315 MHz; the available table is 315, 379, 443, 491,
+  540, 608, 676, 738, 778 and 840 MHz. `reset_count=0`, `gpu_busy=0%`, and
+  the driver reports ten power levels.
+- No `a660`, `adreno`, `gmu`, `zap`, `sqe` or `kgsl` firmware filename was
+  present under the mounted Recovery roots. `/vendor` is not mounted there;
+  `/firmware` exposes the modem firmware partition. The public `venus` file
+  list still names `a660_gmu.bin`, `a660_sqe.fw` and `a660_zap.*`, but no
+  device-specific binary or hash was obtained.
+- This proves the Recovery GPU device/driver boundary only. No GPU register
+  was written, no GMU handshake was observed, and no command buffer was
+  submitted; G1 and G2 remain unverified.
+
+## Temporary boot image (2026-10-29)
+
+- `tools/mkbootv3.py` created `out-clang-venus/shim-boot.img` from the
+  verified Lineage `boot_b.img`. It preserves the v3 header and Recovery
+  ramdisk, replaces only the kernel with the host-validated `Image`, and
+  retains the 192 MiB template padding.
+- `adb reboot bootloader` was issued after the image check. The phone then
+  stopped enumerating on USB, so the first attempt was stopped without sending
+  the image. No partition write occurred. A physical USB replug or Volume
+  Down + Power re-entry restored the Fastboot connection.
+
+## First real Venus shim boot (2026-10-29)
+
+- After the phone re-entered Fastboot, read-only checks reported `product:
+  venus`, `current-slot: b`, `unlocked: yes` and `is-userspace: no`.
+- `fastboot boot out-clang-venus/shim-boot.img` returned `Sending ... OKAY`
+  and `Booting OKAY`. No `flash` command was used.
+- The user-provided screen photo shows the shim executing on the phone:
+  `sweet milestone 4: xnu loader`, `LOADER no SWEETXNU payload`, then
+  `sweet milestone 5 probe (read-only)`. The shim completed UFS TUR, READ
+  CAPACITY, READ(10) of LBA 0, protective MBR/GPT validation and partition
+  listing including `userdata`, then displayed `probe done, reset in ~3 min`.
+- This is the first verified Venus kernel/shim execution and proves the
+  ABL-to-AArch64 entry, framebuffer console, UFS controller hand-off and
+  read-only GPT path. It does not prove XNU, iOS userland, GPU acceleration,
+  touch, Wi-Fi or a complete boot. The next payload must be a Venus-built
+  Mach-O XNU plus ADT packed with `tools/mkpayload.py`.
+
+## Venus XNU payload preparation
+
+- `tools/mkadt.py --venus` now emits a Venus-specific ADT using the Recovery
+  facts: kernel RAM at `0xc0000000`, the 7.5 GiB upper DDR bank, GICv3 at
+  `0x17a00000/0x17a60000`, the `0xe2a00000` 1440x3200 framebuffer and UFS at
+  `0x01d84000`. Its CPU nodes identify Kryo 680 and the tree identifies
+  `xiaomi,venus` / `qcom,sm8350`.
+- `tools/build-venus-payload.sh` packages a future plain-arm64 SWEET XNU
+  Mach-O with that ADT and the already verified temporary boot container.
+  The host lacks full Xcode/iig, so no XNU Mach-O has been built locally yet.
+
+## Venus minimal XNU safety gate (2026-10-29)
+
+- Added patch `0135-venus-disable-apollo-drivers.patch`. With boot-arg
+  `venus=1`, the common UFS/log path remains available while the Apollo-only
+  CPU-frequency, GPU, keys/touch, USB and Wi-Fi initializers are skipped. The
+  register maps in those drivers are for Apollo/SM8250 and must not run on the
+  Venus/SM8350 board before Venus-specific replacements are implemented.
+- `tools/build-venus-payload.sh` now supplies `venus=1`, `sweetgpu=0`,
+  `sweetwifi=0`, `sweettouch=0` and `ufsroot=userdata` by default.
+- Repository validation passes with 135 contiguous patches; the local shim
+  cross-build and FDT test still pass. No XNU build or device boot was claimed
+  from this change because the host still lacks Xcode/iig and a Mach-O payload.
+
+## Corrected vendor ramdisk payload candidate (2026-10-29)
+
+- The first experimental `vendor_boot_b` candidate appended raw bytes after the
+  gzip stream. ABL rejected that malformed stream with a blue `SYNC` screen;
+  the original `vendor_boot_b` was then restored from the retained image
+  (`a8a46e52885cf90348b57305e4a27e6a54d1c02b39c66b1af532bbfee9c4b97f`).
+- `tools/mkvendorbootv3.py` now inserts `.sweetxnu-payload` into the
+  decompressed `newc` cpio archive, recompresses it, shifts the vendor DTB and
+  updates the v3 ramdisk size. The host candidate
+  `out-clang-venus/venus-vendor_boot-cpio-payload.img` has SHA-256
+  `33457cd3f0ed493b8b7cb3adc6b2dfef430245356900ebd8481d9aac91538038`;
+  its decompressed payload marker is offset `49682208` (8-byte aligned), and
+  cpio listing, gzip decompression and repository validation pass.
+- This candidate has not been written to the device. Any `vendor_boot_b`
+  write still needs a separate explicit authorization for that exact operation;
+  the original image remains available for recovery.
+- A separately authorized stored-gzip trial was then written to `vendor_boot_b`
+  (`42396903ecf61e8c16cf5ba1a388e8f8aa20bb295aca9fefa777194164640b18`). ABL
+  accepted and booted the image, but the shim reached a blue `SYNC` exception
+  in `stage=loader` before reporting a payload entry. The original image was
+  immediately restored (`a8a46e52885cf90348b57305e4a27e6a54d1c02b39c66b1af532bbfee9c4b97f`),
+  and the phone was rebooted to Recovery. Do not retry this stored-gzip
+  candidate without changing the loader's decompression/scan assumptions.
+- The `SYNC` photo gives `FAR=0xffffffffc0000000` in `stage=loader`. The
+  payload header had a Mach-O `__PAGEZERO` segment (`vmaddr=0`, `vmsize=4 GiB`,
+  `file_size=0`); the loader tried to clear it using the negative
+  `phys_base - virt_base` slide. `tools/mkpayload.py` now excludes that
+  non-loadable segment, and `shim/loader.c` scans the published range and
+  validates segment, memory and ADT bounds before copying.
+- The host-built follow-up artifacts are
+  `out-clang-venus/shim-boot-fixed.img` and
+  `out-clang-venus/venus-vendor_boot-stored-nopagezero.img` (SHA-256
+  `9570d23a7985d09590913561ea40a2480852a76c5d2601d5c09407faa45ec97f`).
+  They have passed cross-build, marker-alignment, cpio/gzip and repository
+  validation, but have not yet been written to the device.
+- The follow-up trial with those corrected artifacts was reported by the user
+  as another blue `SYNC` screen. The original `vendor_boot_b` was restored
+  again immediately and the phone returned to Recovery. No further device
+  trial should run until the new crash's `ESR/ELR/FAR` and register values are
+  captured; the remaining uncertainty is whether the fault occurs in the
+  loader's validated copy path or after the test payload jump.
+- Host analysis then found two independent issues in that trial: scanned
+  payload file offsets were still interpreted relative to `rd_start` rather
+  than the found header, and the stored-gzip payload's ADT crossed a DEFLATE
+  block boundary. `shim/loader.c` now copies from `payload + file_off`; the
+  stored packer places the complete payload inside one aligned block. The
+  resulting host candidate is
+  `out-clang-venus/venus-vendor_boot-stored-nopagezero-blocksafe.img`
+  (SHA-256 `3c56fac2afdd89b01cabff48105e20a7048e1a6afca9bb023445e3e11bb0d9d9`),
+  and independent checks confirm both segment bytes and the ADT match the
+  source payload exactly.
+
+## Evidence policy
+
+Every hardware value in the port must carry a source: live DTB path/property,
+MiCode `venus-r-oss` source path, or an on-device readback log. Unknown values
+stay marked `null`; they are never filled with a guessed address.
+
+## Public XNU artifact trial (2026-10-29)
+
+- The public `dipa-studio/ios-sweet` workflow run `39158169212` (commit
+  `fdad0de8dc0e75c5ea84762adc03f7232dc91f19`) supplied a plain arm64
+  `kernel.development.sweet`; its SHA-256 is
+  `d9cb893bd2baf841e94cd2001f0ec70c0fea42f045f87f14ae807e4ebc50e1e5`.
+  The kernel and downloaded artifact remain under `/tmp/xiaomi-ios-research`.
+- `tools/build-venus-payload.sh` successfully built a 16 MiB `SWEETXNU`
+  payload with the Venus ADT.  A self-contained v2 temporary image was then
+  built at `/tmp/xiaomi-ios-research/venus-xnu-attempt-20261029/venus-xnu-v2.img`
+  (SHA-256 `031e66dc93e14cfb22c47a43e75977268a5088f283ebb57b9d2daaff0679343e`).
+- `fastboot boot` accepted that v2 image (`Sending` and `Booting` both `OKAY`),
+  but the phone did not re-enumerate as ADB or Fastboot during the following
+  205 seconds.  The shim's expected 3-minute fallback did not re-enumerate
+  either.  No XNU framebuffer/log readback was obtained, so this is **not** a
+  verified XNU boot.  No partition was written.
+- The public artifact predates local patch `0135-venus-disable-apollo-drivers`;
+  the trial therefore remains a bring-up probe and must not be treated as the
+  Venus-safe kernel build.  A physical Fastboot/recovery re-entry and either a
+  crash-screen readback or USB log are required before another device trial.
+
+## XNU panic-screen readback (2026-10-29)
+
+- The user-provided screen photo from the v2 temporary boot shows the Apple
+  panic screen with repeated `Nested panic detected` entries and `Stage 2
+  bailout`.  This is not Fastboot and is not a shim-only screen: it confirms
+  that the XNU entry point was reached and XNU ran until a nested panic.
+- No iOS userland or SpringBoard boot is claimed.  The device must be returned
+  to Fastboot with hardware keys before collecting the next controlled trial;
+  preserve the photo as the current panic evidence.
+
+## EL2-to-EL1 bootstrap fix and second trial (2026-10-29)
+
+- The panic photo shows `str=d51be228`, which is the `msr CNTP_CTL_EL0, x8`
+  instruction in the public kernel at `0xfffffe0007491348`.  The XNU source
+  series already contains an EL2-to-EL1 transition for secondary CPUs, while
+  the shim's primary path previously branched directly into XNU.  The shim
+  now detects `CurrentEL==EL2`, enables EL1 physical/virtual timer and ICC
+  system-register access, clears stage-2/trap state, sets an EL1h `SPSR`, and
+  enters the kernel with `eret`; the existing EL1 path remains a direct branch.
+- Host LLVM disassembly confirms the transition sequence in `xnu_enter`, and
+  shim build, patch validation, FDT test and diff checks pass.
+- The rebuilt v2 image
+  `/tmp/xiaomi-ios-research/venus-xnu-attempt-20261029/venus-xnu-v2-el1.img`
+  has SHA-256
+  `8f4ae6f38414118c24a1d684416d470d640f04522cf7d0a8ca3161a155f97571`.
+  `fastboot boot` accepted it with `Sending OKAY` and `Booting OKAY`; the
+  second user photo again shows `str=d51be228`, the same
+  `CNTP_CTL_EL0` instruction, followed by repeated nested panics and
+  `Stage 2 bailout`.  The shim transition alone did not clear this fault;
+  no iOS userland was reached and no partition was written.
+
+## Venus physical-timer guard (2026-10-29)
+
+- The public XNU source maps the failing instruction to
+  `osfmk/arm64/machine_routines.c:_enable_virtual_timer()` in the
+  xnu-8796.141.3 source used by the public artifact.  It enables the
+  virtual timer first, then writes `CNTP_CTL_EL0` only to mask an unused
+  physical timer.  Venus's ADT and the local `SWEET` interrupt patch use the
+  virtual timer PPI 19, so the physical write is not part of the timer path
+  needed for this bring-up.
+- Added source patch `0136-venus-skip-physical-timer.patch`. With the existing
+  `venus=1` boot argument it returns after enabling `CNTV_CTL_EL0`, leaving
+  other SWEET targets on the original path.  This is a source-level
+  diagnostic fix; it has not been compiled into XNU or booted on the phone.
+- The patch applies cleanly to the xnu-8796.141.3 source context, and
+  `tools/validate-repo.py` passes all 136 contiguous patches. A Venus-safe
+  XNU build with patches 0135 and 0136 is required before another device
+  trial.
+
+## Verified EL1 physical-timer fault (2026-10-30)
+
+- The venus shim reports `CurrentEL=EL1` before handoff (screen value `CUREL=1`),
+  so ABL drops the boot core to EL1 and XNU also starts at EL1.
+- A staged diagnostic shim executed `mrs x19, CNTP_CTL_EL0` at EL1 and took a
+  synchronous exception: `ESR=0x02000000` (EC=0, IL=1: undefined instruction),
+  `ELR` = shim+0x27fc (host disassembly confirms this is exactly
+  `mrs x19, CNTP_CTL_EL0`), `FAR=0`, `SPSR=0x6000000e`.
+- Consequence: on venus the EL1 physical timer system registers are
+  **undefined**, not merely trapped. This matches the recorded XNU panic
+  `str=d51be228` at `0xfffffe0007491348` (`msr CNTP_CTL_EL0, x8`). Patch 0136
+  (skip the unused physical-timer mask) is therefore the correct fix for this
+  platform, not a workaround.
+- The shim cannot repair this from EL1: `CNTHCTL_EL2` is only writable at EL2
+  and the shim never runs at EL2 on this device. Any kernel code path that
+  touches `CNTP_*`/`CNTHP_*` from EL1 will panic.
+
+## ABL slot state is the real cause of `Load Error` (2026-10-30)
+
+- Repeated `fastboot boot` failures with
+  `Failed to load/authenticate boot image: Load Error` were slot state, not
+  images: `fastboot getvar all` reported `slot-unbootable:b:yes` and
+  `slot-retry-count:b:0` after a failed trial. `fastboot reboot bootloader`
+  followed by `fastboot set_active b` restores the slot, and the identical
+  image then boots. Always read `slot-unbootable` / `slot-retry-count` before
+  blaming an image.
+- Self-contained Boot Header v2 containers no longer run on this device:
+  `fastboot boot` answers `Booting OKAY` but the phone never leaves the
+  Fastboot session. Use v3 containers built from the Lineage `boot_b.img`
+  template.
+- With explicit user authorization, `vendor_boot_b` was restored to the
+  official Lineage image (`a8a46e52…`) at 03:10 to undo the 01:01
+  `vendor_boot-apollo-front.img` writes. `vendor_boot_a` still holds that
+  Apollo test image. `boot_b` remains the Lineage kernel/ramdisk image.
+- Correction to the earlier safety note: an 8 GiB iOS 16 root was written to
+  `userdata` at 22:01–22:05 on 2026-10-29 (`fastboot -S 512M flash userdata`,
+  17/17 sparse chunks OKAY), so `userdata` is no longer Android user data.
+
+## Venus GICv3 / virtual-timer verified on EL1 (2026-10-30)
+
+The diagnostic shim (no XNU handoff) brought up GICv3 from the Recovery DTB and
+ran one VTIMER window plus one SGI window. Screen values:
+
+    CUREL 1
+    SRE   0000000000000001
+    GICD  was=00000053 now=00000053
+    GICR  base=17A60000 waker=00000002
+    ENABLE was=00000000 now=48000002      (INTID 27, 30 and 1 enabled)
+    ICC   ctlr=00000000 grpen1=00000001
+    VTIMER irqs=00000001 other=00000000
+     pre  isr=0000000B hppi=0000001B tctl=00000000 last=0000001B
+    SGI1  irqs=00000005 other=00000000
+
+- The distributor at `0x17a00000` and the redistributor at `0x17a60000` respond
+  exactly as the live Recovery DTB describes; the kernel's ADT stores the same
+  addresses as `gicd - SOC_BASE` (0x16a00000 + 0x1000000), so the ADT GIC node
+  is correct.
+- `hppi`/`last` = `0x1b` (27) proves the **virtual-timer PPI really asserts and
+  is serviced at EL1**. The virtual timer is therefore available to XNU.
+- The GIC probe first died because `irq_window()` cleaned up with a
+  `msr CNTP_CTL_EL0, x10`; that write is undefined on venus (same class as the
+  XNU panic). The cleanup write was removed.
+
+Consequence: "XNU black screen" cannot be explained by a missing timer
+interrupt. The next evidence channel is the kernel's own /pram log.
+
+## XNU /pram debug-log readback channel (2026-10-30)
+
+- The ADT gives XNU `chosen/embedded-panic-log-size = 0x100000` and
+  `pram { reg = <0x27ff00000 0x100000> }` (top of the 7.5 GiB upper DDR bank,
+  `dram-base = 0xc0000000`, `dram-size = 0x1bff00000`).
+- `shim/shim.c` now has a diagnostic mode that, instead of handing over to XNU,
+  reads that 1 MiB region and prints its printable strings (plus a hex header of
+  the first 32 bytes) to the framebuffer. Because the shim runs right after ABL
+  and never clears DRAM, a kernel that died with a black screen can still be
+  read back by a second boot: boot XNU, wait for the reset, then boot the dump
+  shim and photograph the screen.
+- This is the first kernel-side observability channel the port has; it does not
+  need an XNU rebuild.
+
+## MILESTONE: XNU boots to userspace exec on venus (2026-10-30 04:17 CDT)
+
+First verified XNU run on the Mi 11 that reaches BSD userland. Screen photos of
+the panic screen (kept outside git) show the kernel log:
+
+    Processing: ...
+    ipc: ... waiting for all kernel threads ...
+    BSD root ...
+    launchd: root volume is not authenticated (error 23); continuing unsealed
+    launchd: attempting to load /sbin/launchd
+    com.apple.decmpfs_read_compressed: <private>: tried to access a compressed
+        file of unregistered type 4
+    com.apple.decmpfs_read_compressed: <private>: error 45
+    launchd: failed loading /sbin/launchd: error 45
+    panic(cpu 0 caller 0xfffffff0077ad200): Process 1 exec of /sbin/launchd
+        failed, errno 45
+    Hardware Model: iPhone10,3
+    Darwin Kernel Version 22.6.0 ... xnu-8796.141.3
+    boot-args: ... venus=1 sweetgpu=0 sweetwifi=0 sweettouch=0 sweetkeys=0
+        sweetusb=0 sweetcpufreq=0 rd=ufsroot0 ufsroot=userdata ufsrw=1 rootrw=1
+        unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1
+        wdt_test=no_user_checkin wdt=-1
+
+How the payload finally reached the kernel (this was the real blocker):
+
+- Under Boot Header v3, ABL publishes `/chosen` initrd = the **vendor_boot
+  partition's** ramdisk. A payload placed in the boot image's own ramdisk is
+  never visible (verified: `GZIP 00000000ADC6C000` at the start of the initrd).
+- `tools/mkminimalvendorboot.py` (new) builds a vendor_boot v3 image whose
+  vendor ramdisk is a *minimal stored-DEFLATE gzip* holding one `newc` member:
+  the SWEETXNU payload. It is 24.6 MiB, so flashing it is quick.
+- `shim/loader.c` now prefers the inflate path when the initrd starts with the
+  gzip magic (a stored stream also contains the literal payload bytes, and
+  using those would corrupt the segment data).
+- `shim/build-clang.sh` accepts `SHIM_CFLAGS`; `-DSHIM_HANDOFF_ONLY` builds the
+  real loader path instead of the diagnostic (pram dump) path.
+- Verified artifact chain: `vendor_boot-payload0136.img` (sha256 fcd5fb52...,
+  flashed to `vendor_boot_b` with explicit user authorization) + `shim-v3-small.img`
+  (kernel = shim, 1.6 MiB) + `fastboot boot`. The shim inflates 16.6 MiB,
+  finds the payload, copies the segments, and jumps to XNU.
+
+Root cause of the panic (host-side confirmation):
+
+    hdiutil attach -readonly ios-root-macos/ios16-root.img.dmg   -> /Volumes/iOSRoot
+    ls -lO /Volumes/iOSRoot/sbin/launchd   -> compressed 541600
+    ls -lO /Volumes/iOSRoot/usr/lib/dyld   -> compressed 922912
+    diskutil: Case-sensitive HFS+
+
+The venus root image was built by copying files that kept their **decmpfs**
+compression attribute. The port's decmpfs has no decoder for the type-4 stream
+in this image, so `/sbin/launchd` (and `/usr/lib/dyld` after it) cannot be read
+and `exec` fails with ENOTSUP(45). This is a root-image/staging problem, not a
+board/kernel bring-up problem; the apollo (Mi 10T) port runs the same class of
+kernel to a full iOS UI with a root whose files are expanded.
+
+Next step for venus: rebuild the root image with decmpfs expanded (copy the
+tree with a method that materializes the compressed files, e.g. a plain data
+copy rather than `cp`/`ditto` metadata-preserving copies), reflash `userdata`
+(`fastboot -S 512M flash userdata <sparse image>`), then repeat the payload
+boot. Kernel-side alternative (needs an XNU build): register the missing
+decmpfs decoder.
+
+## Venus device state after the 2026-10-30 session
+
+- `vendor_boot_b` currently holds the **test** image
+  `vendor_boot-payload0136.img` (sha256 `fcd5fb52c8503eff670466ca370303ca...`).
+  Restore the official Lineage image with:
+  `fastboot flash vendor_boot_b /tmp/xiaomi-ios-research/lineage-b/vendor_boot_b.img`
+  (sha256 `a8a46e52885cf90348b57305e4a27e6a54d1c02b39c66b1af532bbfee9c4b97f`).
+- `boot_b` is still the Lineage kernel/ramdisk image; `vendor_boot_a` still holds
+  `vendor_boot-apollo-front.img` from the earlier session.
+- Slot state gotchas that cost hours: `slot-unbootable:b:yes` /
+  `slot-retry-count:b:0` makes every `fastboot boot` fail with
+  `Failed to load/authenticate boot image: Load Error`. `fastboot reboot
+  bootloader` + `fastboot set_active b` clears it; a `Load Error` is never a
+  verdict on the image.
+- USB: the cable/port link drops bulk writes (`e00002ed`). Replugging (ideally
+  another Mac port) restores it; keep transfers small (the 1.6 MiB shim image
+  and the 24.6 MiB vendor_boot work, 196 MiB images are fragile).
+
+## Expanded root image rebuild (2026-10-30 04:40 CDT)
+
+The venus root image was rebuilt with every decmpfs-compressed file expanded so
+the kernel does not need a decoder it lacks:
+
+- Source: the read-only mount of `ios-root-macos/ios16-root.img.dmg`
+  (`/Volumes/iOSRoot`, case-sensitive HFS+, 16 GiB). `ls -lO` showed
+  `compressed` on `/sbin/launchd` and `/usr/lib/dyld`.
+- New image: `hdiutil create -size 16g -fs "Case-sensitive HFS+" -type SPARSE`,
+  then `COPYFILE_DISABLE=1 rsync -rltpH /Volumes/iOSRoot/ /Volumes/iOSRoot2/`.
+  macOS `tar` does **not** work for this (libarchive restores the decmpfs xattr,
+  the copy stayed compressed); `COPYFILE_DISABLE=1 cp` or plain `rsync` without
+  `-X` do expand it. Verified: `ls -lO` shows no `compressed` flag and
+  `cmp /Volumes/iOSRoot/sbin/launchd <expanded copy>` matches the auto-expanded
+  read.
+- The sparse image is wrapped in a GPT; the port expects a **bare** filesystem
+  at userdata offset 0 (the previous image has `HX\x00\x05` at offset 1024).
+  Extract the Apple_HFS partition (`hdiutil pmap`: offset 409640 sectors,
+  32882608 sectors), then `img2simg` the result. Final artifact:
+  `/tmp/ios-root2-bare.simg` (10.23 GB, 16.84 GB raw).
+- Flashed with `fastboot -S 512M flash userdata /tmp/ios-root2-bare.simg`
+  (23/23 sparse chunks OKAY) and `set_active b`.
+
+## After the expanded root: exec reaches dyld, blocked on libSystem/cache (2026-10-30 04:41 CDT)
+
+Booting the same payload with the rebuilt (expanded) root moved the failure past
+decmpfs. The new panic screen shows dyld running and then failing to resolve
+libSystem:
+
+    dyld: Library not loaded: /usr/lib/libSystem.B.dylib
+      Referenced from: /sbin/launchd
+      Reason: tried: '/usr/lib/libSystem.B.dylib' (no such file),
+              '/var/db/dyld/...' (no such file, no dyld cache)
+    panic(cpu 0 caller ...): Process 1 exec of /sbin/launchd failed, errno 45
+
+So `/sbin/launchd` itself is now read and executed (the decmpfs problem is
+gone), and the remaining failure is the absence of a usable dyld shared cache:
+on iOS `libSystem.B.dylib` exists only inside
+`/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64*`, and this root
+carries the 3.1 GiB split cache. The port cannot use it as-is (kernel shared
+region budget / cache registration), which is exactly the problem the apollo
+tree solved with its own root pipeline.
+
+The venus root was built ad hoc on macOS from the mounted IPSW DMG image; the
+apollo tree builds it with `build-ios-root.sh` + `sweet-root-tweaks.py`, which
+also handle the cache and launchd/DataMigration tweaks. Rebuilding the venus
+root with that pipeline is the next concrete step; it is a staging problem, not
+a kernel or board problem.
+
+Evidence photos kept outside git (session attachments); NOTES records the
+transcribed lines only.
+
+## Full-patch venus kernel payload: black screen, empty /pram (2026-10-30 04:46 CDT)
+
+Next attempt after the dyld finding: replaced the payload with
+`apollo-latest/venus-build/SWEETXNU.payload` (17.6 MB, built from
+`kernel.development.venus`, which contains the sweet/AMFI patches --
+`strings` shows `sweetamfistate`, `sweetinject`; the public artifact does not).
+Packed it into a minimal stored-DEFLATE vendor ramdisk
+(`venus-handoff2/vendor_boot-venuskernel.img`, sha256 `66dae260...`, 25.6 MB),
+flashed to `vendor_boot_b`, booted the same shim.
+
+Result: **black screen, then an automatic reset back to Fastboot** - the same
+symptom the earlier session recorded for this kernel. Reading the ADT `/pram`
+region (`0x27ff00000`, 1 MiB) with the diagnostic shim afterwards found **all
+zeros** ("no printable text in 1 MiB"), so either that kernel never wrote its
+debug log there or the region is cleared before the shim runs. The public
+kernel + `0x0136` binary patch remains the only payload whose log is
+observable (it prints to the framebuffer and is what reached launchd).
+
+Open question worth the next session: why the internal full-patch kernel dies
+before the framebuffer console prints anything, while the public kernel prints
+and runs to `execve("/sbin/launchd")`. Likely a payload/ADT mismatch or a
+patch that assumes a different hardware state, not a Venus hardware limit.
+
+## Root image ownership: the exact dyld/shared-cache blocker (2026-10-30 05:08 CDT)
+
+The panic screen from the expanded-root boot contains the precise reason the
+shared cache could not be mapped (transcribed from the photo):
+
+    shared_region: 0xffc7c419f4c97f [[(launchd)] map(0x...: 'dyld_shared_cache_arm64': not in trust cache
+    shared_region: 0xffc7c419f4c97f [[(launchd)] map(0x...: 'dyld_shared_cache_arm64': owned by uid=501 instead of 0
+    shared_region: 0xffc7c419f4c97f [[(launchd)] check_np(...) vm_shared_region_start_address() failed
+    dyld cache '(null)' not loaded: syscall to map cache into shared region failed
+    Library not loaded: /usr/lib/libSystem.B.dylib
+    Reason: tried: '/usr/lib/libSystem.B.dylib' (no such file, no dyld cache),
+            '/usr/local/lib/libSystem.B.dylib' (no such file)
+
+- "not in trust cache" is expected and already handled: `mkadt.py` writes
+  `asmb { lp-sip0 = 0x6f, lp-sip1 = 1 }` (CSR_ALLOW_UNRESTRICTED_FS etc.), and
+  its comment states exactly that the iOS shared cache is in no trust cache and
+  dyld can only map it with that CSR bit.
+- **"owned by uid=501 instead of 0" was fatal.** The root image was built on
+  macOS as the login user, so every file in it is owned by 501. XNU's
+  `vm_unix.c` shared-region check requires the cache file to be owned by root.
+  The apollo pipeline never hits this because Linux `rsync -aH` runs as root.
+- Fix on a Mac without Linux: `sudo` + `hdiutil attach -owners on` on the
+  sparse image, then `chown -R 0:0 /Volumes/iOSRoot2` (keeping
+  `/private/var/mobile` at 501:501), detach, convert, extract the Apple_HFS
+  partition, `img2simg`, flash. Verified: `ls -ln` shows `0 0` for
+  `/sbin/launchd`, `/usr/lib/dyld` and every `dyld_shared_cache_arm64*`, and
+  `find /System ! -user 0` is empty. Script:
+  `/tmp/xiaomi-ios-research/chown-root.sh`.
+- Note the image must be attached with `-owners on`: the default mount reports
+  `noowners`, so a `chown` there silently does nothing.
+
+## MILESTONE: iOS launchd runs on venus (2026-10-30 05:08 CDT)
+
+After the root-ownership fix the userspace actually starts. The panic screen
+photo (transcribed) shows the standard iOS early-boot chain executing:
+
+    com.apple.xpc.launchd ... (commit-boot-mode) <Notice>: Doing boot task
+    com.apple.xpc.launchd ... boot-mode committed
+    com.apple.xpc.launchd ... (restore-datapartition) <Notice>: Doing boot task
+    exec mount
+    mount: data volume missing, but not required in env: 0
+    exec MSUEarlyBootTask
+    MSUEarlyBootTask: I have nothing to do. Goodbye!
+    exec cc_fips_test
+    FIPS POST: all tests PASSED   (every Hmac/Integrity/Indicator/AES/RSA/ECDH/
+                                   RSA_enc/dec/ECDSA/... test, 1 .. 200)
+    exec keybagd
+    *** IN KBJ_INIT ***
+    KBJ_INIT: unable to load keybag from /private/var/keybags/systembag.kb:
+              No such file or directory
+    KBJ_INIT: Could not load keybag with No Crypto: -7
+    FIPS POST ERROR: kb:load
+    REBOOTING INTO RECOVERY MODE
+    ... syncing disks ... Killing all processes ... vfs_unmount ...
+
+So dyld maps the shared cache now (the ownership fix), launchd is PID 1 and
+runs the real boot tasks, and the only failure left is the missing
+`/private/var/keybags/systembag.kb` - the SWEET-specific file that
+`tools/mkiosroot.sh` writes:
+
+    <plist version="1.0"><dict><key>KeyBagKeys</key>
+      <data>U1dFRVQ=</data></dict></plist>
+
+together with the logd stores `/private/var/db/{diagnostics,uuidtext,
+diagnostics/timesync}` owned by `_logd` (272) with `.migrated` markers (without
+them libtrace refuses to migrate and crashes).
+
+Added both on the macOS-built image with a one-time root script
+(`/tmp/xiaomi-ios-research/add-keybag.sh`), then reflashed; see the sections
+above for the image pipeline. `tools/venus-ios-port` should eventually do this
+in `mkiosroot.sh` when the Linux pipeline is used.
+
+Note: with the payload vendor_boot flashed, a normal reboot cannot start
+Lineage recovery, so each experiment ends with a manual power-cycle back to
+Fastboot.
+
+## MILESTONE: iOS SpringBoard runs on venus, then a kernel data abort (2026-10-30 05:26 CDT)
+
+Boot with the system keybag in place: keybagd no longer aborts, launchd keeps
+running the job list, and the panic screen shows **SpringBoard as pid 26**:
+
+    panicked task ...: 59 pages, 1 threads: pid 26: SpringBoard
+    panic(cpu 0 caller 0xfffffe0007ad6164): Kernel data abort.
+      at pc 0xfffffe0007b34bb8, lr 0xfffffe0007b3a6c0
+    ... (full kernel backtrace, Stackshot Succeeded)
+
+So on 2026-10-30 the Mi 11 reached: XNU -> BSD -> launchd (PID 1) -> the iOS
+early-boot tasks (FIPS POST all passed) -> keybagd -> SpringBoard.
+
+The remaining failure is a **kernel data abort inside a kernel driver while
+SpringBoard is running**, not a userspace/root problem. The pc from the photo
+falls inside the kernel's `__hib_text` region (`0xfffffe0007b34280`), whose
+nearest defined symbol is `_memmove` - consistent with a block copy for the
+display/framebuffer path (Apollo-era driver code still in this public kernel).
+Next steps for the port, in order:
+
+1. identify the kext from the backtrace (symbolicate the full lr list against
+   `kernel.development.sweet` with the payload's fixed segment VAs; the photo
+   digits need a re-shoot for certainty);
+2. bring up the venus display path (panel timings/MDP from the live DT) or stub
+   the framebuffer blit so SpringBoard can run headless and keep logging;
+3. then touch/GPU/Wi-Fi, one subsystem at a time, as README step 4 says.
+
+Artifacts for reproducing this exact boot: root
+`/tmp/ios-root2-bare.simg` (11.63 GB sparse, expanded decmpfs, uid 0 files,
+system keybag, logd stores), `vendor_boot_b` =
+`venus-handoff2/vendor_boot-payload0136.img`, and
+`fastboot boot venus-handoff2/shim-v3-small.img`.
+
+## SpringBoard crash is the UFS driver (symbolicated), read-only root is not viable (2026-10-30 05:30 CDT)
+
+Symbolication of the SpringBoard panic against `kernel.development.sweet`:
+
+    pc  0xfffffe0007b34bb8 -> _memmove+0x48   (faulting instruction: `stp x12, x13, [x0]`)
+    lr  0xfffffe00074e7e04 -> _sweet_ufs_strategy+0x1e0
+    esr 0x96000010  ->  EC=0x25 (data abort, same EL), DFSC=0x10
+                        (synchronous external abort / bus error, not a translation fault)
+    panicked task: pid 26: SpringBoard
+
+So the fault is inside the port's own UFS stack: `sweet_ufs_strategy()` calls a
+block copy whose *destination* is mapped as device memory / a bus that aborts,
+while SpringBoard is doing file I/O. The driver lives in the patch series
+(`xnu/patches/0028-sweet-ufs-root-device.patch`,
+`0030-sweet-ufs-writes.patch`: `physio(sweet_ufs_strategy, ...)`, the
+`DMA_BOUNCE` buffer, `memcpy(vaddr + done, bounce + skip, want)` and the write
+direction `memcpy(bounce + skip, vaddr + done, want)`); patch `0034` is the
+"UFS DMA above 4G" fix, which suggests exactly this class of bug on a board
+whose RAM spans 4 GiB.
+
+Tried a read-only root to test whether only the write path faults
+(`ufsrw=0 rootrw=0`, same-length cmdline patch inside the payload): the root
+cannot even mount that way and PID 3 (`mount`) panics:
+
+    GetMasterBlock: Error 16 opening /dev/ufsroot0
+    mount_hfs: error on mount(): error = -1.
+    mount_hfs: Read-only file system
+    mount: / failed with 1
+    panic(cpu 0 ...): mount[3] exited -- no exit reason available
+
+The SWEET root mount needs read-write (journal replay), so read-only is not a
+usable configuration. Revert to `ufsrw=1 rootrw=1`.
+
+Next steps for this blocker (all need an XNU build, which this host cannot do):
+- check whether the public artifact predates patch `0034` and the UFS bounce
+  fixes of the local series, and build a venus kernel that includes them;
+- or restrict the ADT's RAM to below 4 GiB so UFS DMA buffers cannot land in
+  the high bank (the Venus dram is 7.5 GiB; `0xc0000000 + 0x40000000` is the
+  largest sub-4-GiB window, which may be too small for XNU's 1.2 GiB minimum,
+  so measure before assuming);
+- the full-patch `kernel.development.venus` (which has 0034 and the AMFI
+  patches) is the better kernel for this stage, but it still black-screens
+  before its first printf and its `/pram` log is empty.
+
+## UFS data-abort: what was tried, and why a kernel build is now required (2026-10-30 05:45 CDT)
+
+The crash is reproducible and always the same: `_memmove+0x48` (a `stp` store),
+`esr=0x96000010` (data abort, DFSC=0x10 synchronous external abort), in
+`sweet_ufs_strategy` while `pid 26: SpringBoard` does file I/O. Tried, without
+a rebuild:
+
+- read-only root (`ufsrw=0 rootrw=0`): root cannot mount, PID 3 `mount` panics;
+- RAM window below 4 GiB (ADT `dram-size` 0x1bff00000 -> 0x40000000, `/pram`
+  moved to 0xfff00000, payload `mem_size` patched): same crash, same pc/esr -
+  so it is not a 4 GiB DMA truncation;
+- the internal full-patch kernel (`kernel.development.venus`, which contains
+  `sweetamfistate`, `sweetinject` and later driver code) with both the 7.5 GiB
+  and the 1 GiB ADT: black screen + reset before its first printf, `/pram`
+  empty - it never reaches the console on venus.
+
+Build constraints measured on this host: macOS 27.2, CommandLineTools only,
+no Xcode, no KDK. xnu-8796 needs Xcode 15's `iig` (the CI comment notes Xcode 16
+emits an incompatible `IORPC.kernelContent`), and Xcode 15 cannot install on
+macOS 27 - so the kernel cannot be built on this Mac regardless of downloads.
+
+The only build environment available is the repository's GitHub Actions
+workflow (`macos-14` + Xcode 15, `.github/workflows/xnu.yml`). A ready-to-push
+bundle was prepared at `/tmp/venus-ci-bundle.tar.gz` (all 137 patches including
+the new diagnostics patch + README-CI.md with the four steps: fork
+dipa-studio/ios-sweet, replace `xnu/patches/`, run the `xnu` workflow with
+macos_version=13.5 / DEVELOPMENT / SWEET, download `xnu-kernel`).
+
+New patch `0137-venus-ufs-diagnostics.patch` (added to the series and to the
+bundle) logs the buffer flags/offset/count, `bp->b_data` and the mapped
+`vaddr` for the first 32 I/Os plus every `B_PHYS` buffer outside the venus DRAM
+window. A kernel built with it will print the culprit on the panic screen (or
+show that `b_data` is the bad address), which is the next piece of evidence
+needed for the real fix.
+
+## Kernel build pipeline via GitHub Actions (2026-10-30 07:31 CDT)
+
+Local build is impossible on this host (macOS 27.2 + CommandLineTools only; no
+Xcode 15, no KDK; xnu-8796 needs Xcode 15's `iig`), so the repository's own
+workflow is used as the build service:
+
+- Fork: https://github.com/xhf0713/ios-sweet (fork of dipa-studio/ios-sweet)
+- `xnu/patches/` replaced with the full local series 0001-0137 (including the
+  new `0137-venus-ufs-diagnostics.patch`)
+- Trigger: `gh workflow run xnu.yml -R xhf0713/ios-sweet
+  -f macos_version=13.5 -f kernel_config=DEVELOPMENT -f machine_config=SWEET
+  -f keep_going=true` -> run 41055956150
+- Artifacts: `xnu-kernel` (kernel.development.sweet) and `xnu-buildtree`
+
+Downstream after the artifact arrives:
+`tools/build-venus-payload.sh <kernel> /tmp/xiaomi-ios-research/lineage-b/boot_b.img <out>`
+then `tools/mkminimalvendorboot.py <lineage vendor_boot_b.img> <payload> <out>`,
+`fastboot flash vendor_boot_b <out>`, `fastboot boot .../shim-v3-small.img`.
+
+Authentication: `gh auth login` device flow, account `xhf0713`, token scopes
+`repo` + `workflow` (no other permissions requested).
+
+## CI kernel pipeline works; display probe is a real blocker; UFS crash is next (2026-10-30 09:50 CDT)
+
+**Build pipeline (working):** the kernel is now built by GitHub Actions from a
+dedicated repo `xhf0713/venus-xnu-build` (fork tree of aTechGeekDev/ios-apollo,
+which has the ath11k header generation step) with the full local series
+0001-0137. Two CI-specific fixes were needed:
+- `tools/mk-ath11k.sh`: compile the wifi object with `-g0` (its DWARF made the
+  kernel link fail with `core.c: failed to resolve types`);
+- the workflow's `validate` job runs on Ubuntu/GNU patch and false-fails the
+  diagnostics patch, so `build` no longer `needs: validate`.
+Run 41061382816 built in 4m26s; kernel artifact downloaded with a **partial
+ZIP Range reader** (`get-kernel-chunks2.sh`: reads the zip central directory
+over HTTP Range and fetches only the 6.78 MB kernel entry, then inflates it).
+Kernel `kernel.development.sweet` sha256
+`ce53feb07f56654647ff796fc5efe153739d2e6c310f2bfef4cb99dcc5ec29f8`, 17,978,480 B.
+
+**Payload cmdline offset:** the payload's cmdline field is at file offset
+**0x48** (608 bytes). Writing it at 0x50 overwrites the first segment's vmaddr
+with zeros and the shim rejects the payload with `bad payload segment` (found
+the hard way). Patch in place at 0x48.
+
+**Display probe (patch 0125) is a real venus blocker.** With the CI kernel the
+log runs to `SWEET FB: probe VIG0/VIG1 ... probe CTL5 ...` and then the screen
+goes black and the machine resets. `sweet_fb_probe()` in
+`iokit/Kernel/arm/SweetFramebuffer.cpp` reads Apollo MDP registers
+(0x0ae01000, DPU 6.0 layout) and has a boot-arg escape:
+`PE_parse_boot_argn("sweetfb_probe")`, level 0 = skip. Adding
+` sweetfb_probe=0` to the payload cmdline (same-length safe, no rebuild) gets
+past it. Also note the probe reports the boot framebuffer as 720x3200 (half of
+the 1440 panel width), another sign the Apollo register map does not match
+venus.
+
+**Next blocker after the probe: the UFS driver, again.** With the probe
+disabled the kernel runs ~54 s and panics:
+
+    panic(cpu 0 caller ...): Kernel data abort. at pc _memmove+0x48,
+      lr _sweet_ufs_strategy+0x29c, esr 0x96000010 (synchronous external abort)
+    backtrace: _cluster_io+0xa40 -> _buf_strategy+0x238 ->
+      _sweet_ufs_strategy -> _memmove
+
+So the failing copy is the clustered-I/O read path. XNU's `buf_map`
+(bsd/vfs/vfs_bio.c) maps a `B_CLUSTER` buffer through `ubc_upl_map()` +
+`b_uploffset`; the store into that mapping takes a bus error, i.e. one of the
+UPL pages resolves to a physical address that does not exist. Next step: add a
+diagnostic that prints `b_flags/b_bcount/b_data` for cluster buffers (include
+the internal `../sys/buf.h` from `bsd/dev/sweet_ufs.c` so `struct buf` is
+complete) and fix the driver's cluster path, e.g. by using
+`buf_map_range()`/`buf_upl` correctly or bouncing cluster I/O through the
+driver's own buffer.
+
+## Useful CI commands (2026-10-30)
+
+    gh run list -R xhf0713/venus-xnu-build --workflow=xnu.yml --limit 1
+    gh run download <run> -R xhf0713/venus-xnu-build -n xnu-kernel -D <dir>
+    # if the link is slow: /tmp/xiaomi-ios-research/get-kernel-chunks2.sh
+    tools/build-venus-payload.sh <kernel> /tmp/xiaomi-ios-research/lineage-b/boot_b.img <out>
+    python3 tools/mkminimalvendorboot.py <lineage vendor_boot_b.img> <out>/SWEETXNU.payload <out>/vendor_boot.img
+    fastboot flash vendor_boot_b <out>/vendor_boot.img
+    fastboot boot /tmp/xiaomi-ios-research/venus-handoff2/shim-v3-small.img
+
+## UFS cluster mapping experiment 0142 (2026-10-30 14:59 CDT; failed on device)
+
+`buf_map()` was replaced with XNU's `buf_map_range()` and the matching
+`buf_unmap_range()` in `sweet_ufs_strategy`; this is the API documented for
+`B_CLUSTER` UPL buffers and maps only `b_uploffset..b_uploffset+b_count`.
+The 142-patch series replays cleanly locally. CI run `41115949347` built the
+kernel successfully (build green; Ubuntu validate remains advisory red) on the
+macOS-15 fallback runner. The range-call is present in the kernel disassembly;
+the packed `/tmp/venus-ci-out5/vendor_boot-ci5.img` SHA-256 is
+`87b2b5905bc0f84a00d52223b97fc1e880408fa4b8f025d063fe2d36514053a0`.
+
+That image was flashed to `vendor_boot_b`, slot `b` was activated, and the
+diagnostic shim booted. The host saw neither fastboot nor ADB after boot.
+That observation did NOT establish that the kernel survived: the user later
+provided photos of the halted panic screen. The earlier inference that 0142
+passed the UFS panic was incorrect and is withdrawn.
+
+Photo evidence, matched against the exact downloaded kernel's UUID
+`4755ADE1-742F-3C66-B6B3-2E141183F32F`, confirms that 0142 still crashes in
+the UFS read copy, with SpringBoard as the current process. The faulting
+instruction is `_memmove+0x58` (`stnp x8, x9, [x3]`), called from
+`_sweet_ufs_strategy+0x360`; ESR remains `0x96000010`. Callee-saved registers
+and the matching disassembly identify flags `0xc3` (READ, ASYNC, CLUSTER,
+PAGEIO), count/want `0x20000`, done `0`, skip `0`, and block count `0x20`.
+The fault address is `0x10000` bytes past the copy destination: the failure
+occurs at the 64 KiB boundary within a 128 KiB copy. This does not establish
+which physical page or mapping attribute caused the external abort.
+Next: expose the faulting physical translation in the panic string itself;
+PRAM readback after manual reset has repeatedly returned all zeroes.
+
+## Confirmed DRAM reservation overlap; 0143 diagnostic + upper-memory test (2026-10-30)
+
+The captured Venus Recovery DTB reports memory banks
+`[0x80000000,0xb9700000)` and `[0xc0000000,0x280000000)`. The second bank
+contains firmware reservations: removed_region `[0xd8800000,0xe2800000)`,
+splash `[0xe2a00000,0xe4d00000)`, and dfps `[0xec900000,0xeca00000)`.
+The previous contiguous XNU range incorrectly included them. The earlier
+1 GiB experiment starting at `0xc0000000` also included these reservations,
+so it did not rule out this defect. Dynamic reservation alloc-ranges in the
+captured device-tree filesystem are all below 4 GiB.
+
+`tools/mkadt.py` now starts Venus managed RAM at `0x100000000` and ends it
+at `0x27ff00000` (6 GiB minus the existing 1 MiB PRAM reservation). Validation
+against the raw captured DTB confirms containment in DDR and no overlap with
+any of its 23 fixed reservation records. The serialized ADT and payload
+header agree; all nine payload segments and the cmdline at `0x48` are valid.
+The extracted vendor ramdisk payload matches the validated payload exactly.
+
+Patch 0143 adds physical translations to the original panic string for
+synchronous external aborts on SWEET: `VENUS143 va/pa` and `PA prev/x0/x1`.
+It uses the nofault translation helper without accessing the failed memory.
+A returned zero means translation was unresolved, not proof of physical PA 0.
+The copy path is otherwise unchanged from 0142. CI run `41159917002` build
+succeeded on macOS-15; kernel UUID `0C41F86D-7A44-3622-9DE1-855A7BFEC53A`.
+The kernel-only ZIP Range download passed the archive entry CRC check.
+
+The combined high-memory/0143 vendor_boot image SHA-256 is
+`8966805fe6de0af57fcc794a72761ed218880bd251f064824e2d32b5429f2dd8`.
+After the user manually returned the device to fastboot, product/slot were
+checked and this image was flashed to `vendor_boot_b`; activating b and
+booting the existing handoff shim both returned OKAY. Artifacts and receipt
+are in `/tmp/venus-evidence143-high/`. Screen confirmation is pending: the
+memory-layout defect is established, but its causal role in this specific
+panic and successful UI startup remain unverified.
+
+## High-memory boot reaches a userspace crash loop; Cryptex repair prepared (2026-10-30)
+
+Observed in the user's `IMG_9504.MOV` (12.378 s, 3840x2160): the console
+continues to run launchd jobs. SpringBoard and several other Objective-C
+services abort with `couldn't dlopen libobjc-trampolines.dylib` and
+`no such file, not in dyld cache`, then are relaunched with new PIDs. No
+kernel panic appears in the inspected frames. This is progress beyond the
+earlier halted UFS panic, not proof of complete UFS stability or a working UI.
+Frames and the missing-path inventory are under `/tmp/venus-video9504/`.
+
+The matching System Cryptex and the root both report iOS 16.7.16 / 20H392.
+`/usr/lib/libobjc-trampolines.dylib` is absent from the root but present in
+its `private/preboot/Cryptexes/OS` copy and the original System Cryptex mount;
+both source copies have SHA-256
+`16a48e7784630faa0aa893443033a13f6bb465ce986b11bf0bbd8d9b9b77e46c`.
+The existing `mkiosroot.sh` normally creates these root paths for
+`ignition_level=1`; the macOS-built image omitted that step. Comparing the
+two original Cryptex mounts with the original root found 19 missing paths
+(8 OS, 11 App, excluding the normal system dyld cache already linked).
+Every chosen source also matches the byte contents of the root's own
+preboot Cryptex copy. This comparison uses the original local root snapshot,
+not a readback of the phone's present filesystem.
+
+The next image uses the already-built 0143 kernel's `/sweet-files` support
+(0120-0123) to install those 19 files before launchd. The host whitelist now
+permits these exact write targets; unrelated system paths, deletions of the
+new targets, wildcards and parent traversal remain rejected. Files carry
+explicit owner 0:0 and the source's permission bits, since macOS's mounted
+source volume masks owner IDs to 501. The two libstdc++ symlink aliases are
+packed as regular files with byte-identical resolved Mach-O contents; the
+target stays inside the same Cryptex. No removals are included.
+
+Artifacts: `/tmp/venus-cryptex-repair143/` (`files.txt`, source hashes and
+receipt, preparation and verification scripts, ADT, payload, vendor_boot).
+The 19 files total 15,775,074 bytes. The vendor image is 37,203,968 bytes,
+within the device-reported `vendor_boot_b` size 0x6000000, SHA-256
+`b44ad2895fe2e5f910cc7c195d4a473ba31005336dd2837a0686022a9bddb251`.
+Validation checked all source/embedded hashes, ownership/modes, unchanged
+9 kernel segments, cmdline at 0x48, high-memory bounds, gzip/newc roundtrip
+and original vendor DTB. Repository checks pass (143 patches, 32 Python
+tools, 17 shell scripts); host path-rejection checks pass. No local kernel
+compilation or new CI kernel build was needed; run 41159917002's build job
+was rechecked as successful (validate is the existing advisory failure).
+
+After the user manually returned to fastboot, product venus, slot b and
+vendor_boot_b capacity were checked. Flashing this image, rebooting the
+bootloader, activating b and starting the known handoff shim all returned
+OKAY. Device installation of the files and the next screen are pending;
+the absence of USB enumeration is not used as a success criterion.
+
+## Cryptex repair: Apple logo observed; mobileactivationd migration failure (2026-10-30)
+
+The user's next video `IMG_9507.MOV` and photos show an Apple logo amid
+console output, then thread samples of SpringBoard PID 26 and backboardd.
+The inspected frames no longer show the libobjc-trampolines dlopen error.
+No home/lock screen has been observed and the 19 installed files have not
+each been read back from the phone. Backboardd's `IOAcceleratorES -> 0 found`
+trace is consistent with the deliberately disabled GPU; it is not by itself
+proof that GPU support is the reason the shell is waiting.
+
+The recurring new failure is userspace SIGTRAP in mobileactivationd. In two
+photo samples, PC minus main Mach-O base gives the same offset 0x1bf3bc.
+The original 20H392 executable has `brk #1` at VM address 0x1001bf3bc. The
+cold failure path passes CFString 0x100229c38, whose original chained pointer
+resolves to the literal `Migration failed.` at 0x10020c1b9; its caller returns
+at 0x100050674. This is an intentional migration-failure trap, not evidence
+of another UFS kernel abort. Binary/disassembly evidence and normalized
+photo addresses are in `/tmp/venus-video9507/screen-analysis.json`.
+
+SpringBoard's photo slide is 0x3d828000. Its t0 PC unslides to 0x1c2611ad0;
+the first return frames match Apollo boot 29/30's recorded wait (original
+checkout `/tmp/xiaomi-ios-research/ios-apollo/NOTES.md`, boot 29/30 entries).
+That is a useful migration-wait lead, not a Venus root-cause proof. The
+original local root already has the migration plain/ByHost markers and
+SpringBoard preferences from sweet-root-tweaks, so blindly reapplying those
+same preferences is not justified. Apollo's later lock-screen result is not
+claimed as a result on this phone.
+
+A second, logging-only image was prepared to expose the failing migration:
+`/tmp/venus-migration-diag143/vendor_boot143-migration.img`, SHA-256
+`de7d61431082544aa56ab735801725492f4d2b99d204eeabecbe63b7cee0437e`.
+Three plist payloads enable OS_ACTIVITY_DT_MODE for SpringBoard, backboardd,
+mobileactivationd, com.apple.datamigrator and com.apple.migrationpluginwrapper.
+Plist semantic comparisons verify that only these environment keys change.
+Two additional exact Info.plist write targets are allowed in mkadt.py;
+the preexisting launchd.plist prefix already permits the third file.
+The 478-byte cmdline enables their sweetnull output and process sampling and
+sets sweetiolog=- to remove the repetitive matching trace. Migration and
+activation behavior are otherwise unchanged; no GPU probe is enabled.
+
+Validation passes for the three hashes/owners/modes, cmdline, high-memory
+layout, unchanged nine kernel segments, vendor payload and partition size.
+All 143-patch repository checks pass. The user returned the phone to fastboot;
+flashing the diagnostic image to vendor_boot_b, activating b and booting the
+existing handoff shim succeeded. New migration log evidence is pending.
+The Cryptex repair remains on the root; no userdata reflash took place.
+
+## Long-running userspace sample; console-overdraw experiment (2026-10-31)
+
+The user's original `IMG_9516.HEIC` shows sample 16, SpringBoard PID 26
+(threads 0 through at least 8), backboardd PID 56 (threads through at least
+12), another datamigrator exec and UFS reads/writes. The current sampler
+starts at 90 seconds and repeats every 120 seconds; sample 16 therefore
+corresponds nominally to 2010 seconds after sampler startup. No kernel
+panic or mobileactivationd failure is visible in this photo, which does
+not prove either migration completion or absence of failures outside it.
+With cache slide 0x1f6b4000, SpringBoard t0 PC becomes 0x1c2611030; its stack
+differs from the earlier migration-wait sample. The original and structured
+observations are retained under `/tmp/venus-photo9516/`.
+
+The framebuffer source and patch 0067 explicitly document that console text
+keeps drawing over the GUI by default. On the first present,
+`sweetfb_noconsole=1` mutes console drawing; sweet_log_append still runs and
+panic_active bypasses the mute. This supports a narrow next experiment,
+not a conclusion that a working desktop is already underneath the text.
+
+`/tmp/venus-display143/vendor_boot143-display.img` adds only that parameter
+to the previous migration-diagnostic payload at 0x48. The rest of the
+payload is byte-identical, including the nine kernel segments, ADT and
+three diagnostic plist payloads. Cmdline is 498 bytes (limit 608).
+The stored-gzip/newc roundtrip and vendor partition capacity checks pass;
+SHA-256 is
+`e827c1f9ac052aeafffc5ccc8a2dc34fb0836fd132d5da2a1fdba083693e4312`.
+The image was prepared before an interrupted turn and was still marked
+not flashed. On the user's explicit continuation, fastboot product venus,
+slot b and partition capacity were rechecked. Flashing vendor_boot_b,
+rebooting the bootloader, activating b and booting the known handoff shim
+all succeeded. Screen verification remains pending; no kernel rebuild,
+driver change or userdata reflash was made.
+
+## Recovery log readback: display off and SpringBoard XPC wait (2026-10-31 evening)
+
+After restoring the known Lineage vendor_boot_b and enabling recovery ADB,
+the userdata tail was read twice without device writes. Both 4,198,400-byte
+reads have SHA-256
+`0e78d0f865ebac4b4f3f123b43e9e8af97bfc7c932aa2e9fb283b8608a45464f`.
+The SWEETLOG header is version 1, ring 4 MiB, total 162,067 bytes, sequence
+59, not wrapped. Binary reads, decoded console and receipt are retained at
+`/tmp/venus-readlog143-20261031/`. Remote dd statistics must be redirected
+away from exec-out; otherwise they append 83 bytes to this binary stream.
+
+The decoded boot args match the display experiment. At console line 974,
+`SWEET FB: display off` follows two logged GUI swaps; SpringBoard PID 26 and
+backboardd PID 56 continue to be sampled afterwards, with no captured kernel
+panic. Patch 0079 implements the observed gradual fade. This establishes
+why the panel turns black, not a working lock/home screen.
+
+All five SpringBoard main-thread samples resolve through
+`-[SBLockdownManager _setupActivationState]`, `MAEGetActivationStateWithError`,
+`-[MadGate getActivationState:]`, and a synchronous NSXPC reply wait. This
+uses the exact 20H392 shared cache's local and exported symbols; evidence
+and parser are under `/tmp/venus-sb-symbols/`. The wait is for
+com.apple.mobileactivationd, and differs from the older semaphore stack.
+
+The same log contains 55 mobileactivationd SIGTRAPs, all PC minus main image
+base 0x1bf3bc. Static analysis of the matching original executable confirms
+its own performMigration at 0x10001ab98 returns false before the service
+starts accepting XPC. Main calls it at 0x100050454, then takes the error path
+at 0x100050668 to Migration failed / __os_crash / brk. Possible nested errors
+include version/data migration, notification registration and XPC activity
+registration. The service's own log and current container must be inspected
+before changing migration state.
+
+The root is also inconsistent: HFS reports attempts to free unallocated
+blocks, including ranges 2962347+1, 2996850+5 and 2935514+8. The recovery-read
+HFSX header has attributes 0x80004000 (runtime inconsistency bit), allocation
+block size 4096 and totalBlocks 4110326, giving 16,835,895,296 bytes. A full
+read-only snapshot is being captured before any repair. An accidental
+Recovery restart interrupted the first copy at 2,543,321,088 bytes; the
+unchanged volume header and last 64 KiB were compared before resuming in
+bounded chunks. No userdata write has been made in this diagnostic pass.
+
+### HFS repair completed after the readback (2026-10-31 evening)
+
+The complete 16,835,895,296-byte snapshot has SHA-256
+`1a5ff5048c678a746461fb611dfecd3c92c64efec47913ef6b995402e45547dd`.
+An independent phone-side SHA-256 of exactly that prefix matches. A durable
+read-only clone plus logs, parsers and rollback are in
+`backup/recovery-20261031/`; the clone's separately computed digest matches.
+
+The original unbooted root passes fsck. The captured phone root has overlapping
+extents, invalid file/folder counts, under-allocated bitmap entries and a wrong
+free-block count. A local clone was repaired and independently checked clean.
+All 19 Cryptex repair files on the phone match their original hashes and
+root ownership/modes. The phone's mobileactivationd matches the static-analysis
+binary exactly, SHA-256 bacffe352e6768c47615ccf5a6823ba0d48984ead504e59dbce48cb4733e4a58.
+
+Only 82 blocks differ after fsck (335,872 bytes, 24 ranges): 38 metadata blocks
+and 44 blocks used to relocate overlapping log/temp data and create DamagedFiles
+links. All sparse RAW spans match the repaired clone, every DONT_CARE span
+matches the original, and reverse chunks are saved. Recovery preflight matched
+every original range before any write and confirmed userdata unmounted. The
+24 exact ranges were written with dd, headers last, with sync and per-range
+readback, then all changed ranges were read again. All matched. No format or
+whole-partition flash occurred. The expected repaired full-root digest is
+`205150e60894dd0c4c0cc9b4f2beb79dca5361a2649c6ed91bb60e3ac178eab4`;
+the phone's independent full digest receipt is
+`/tmp/venus-readlog143-20261031/repaired-device-hash-receipt.json`.
+
+Raw catalog traversal (668,366 leaf records with validated links/overflow)
+confirms mobileactivationd Library/internal is empty: no data_ark.plist.
+Directory mode 000 is intentional with systemusers gid 299 ACL including
+mobile, so the Mac traversal failure is not an iOS access failure. The service
+log only repeats Upgrade from empty versions to 20H392. Of 25 extracted crash
+reports, one matches this boot's PID+PC exactly; none contains the nested
+NSError. Version equality skips the legacy migration branch, but missing
+metadata does not prove why migration returns false. No activation or migration
+state was edited. Next: the first iOS boot after the verified HFS repair.
+
+### First boot after the HFS repair (2026-10-31 evening)
+
+Phone-side SHA-256 of the complete repaired HFSX prefix matches the expected
+`205150e60894dd0c4c0cc9b4f2beb79dca5361a2649c6ed91bb60e3ac178eab4`.
+The original display143 vendor image and handoff shim were hash-checked again.
+Recovery reboot did not initially enumerate over USB; the user reconnected
+the cable and confirmed fastboot. Product, b slot and vendor partition capacity
+then matched. The image was flashed once. An immediate set_active after
+bootloader reboot hit transient USB pipe errors; after enumeration completed,
+slot checks, set_active and boot all succeeded. No second flash was required.
+
+Host preflight, all fastboot steps including the failed command, and the
+successful boot timestamp are in `/tmp/venus-postrepair143/`. Only the repaired
+filesystem differs from the previous diagnostic run. No activation state,
+service binary or migration flags were changed. Screen evidence is pending;
+successful fastboot transport does not establish iOS migration or UI success.
+
+The user observed Apple logo then gradual dimming to black again. Fresh console
+readback was obtained twice with matching SHA-256
+`14a50793468f3f97892814952ad3aed655f8367fa40d30493fd08b55193d4d96`;
+67,452 log bytes, flush 9, no wrap. Six mobileactivationd crashes still resolve
+to relative PC 0x1bf3bc and the migration-fatal caller. SpringBoard sample 0,
+after subtracting cache slide 0x2e1bc000, retains the same activation-query XPC
+wait chain. Display-off is at line 936. No captured kernel panic or HFS runtime
+allocation warning appears. The new volume header is 0x80000000, with the
+runtime-inconsistent bit absent; no full post-boot fsck is claimed. HFS repair
+therefore did not resolve the observed service failure.
+
+### Synchronous NSError diagnostic prepared and booted
+
+The matching mobileactivationd's normal MALog output dispatches asynchronously,
+so its fatal error can be lost when it immediately traps. At file offset
+0x1bf3b4, x0 is already the wrapper NSError's UTF8String and x20 is the retained
+NSError. The local diagnostic replaces only that call to __os_crash with a
+call into 664 bytes of verified zero padding at 0x2000. The code opens /dev/null,
+synchronously writes the description and up to seven underlying NSError nodes,
+then restores callee-saved registers, x0 and the original LR and tail-calls
+__os_crash. The original migration branch and brk remain unchanged. sweetnull
+matches the full mobileactivationd process name and synchronously tees these
+writes into the persistent console. Output is capped at 4096 bytes per node;
+strlen still scans the valid NSString-provided string before that output cap.
+
+The candidate SHA-256 is
+`1c238a1d280d865d1226ec03d82958716ca77a9ea6bbeb4f75ef31ccb1119651`.
+It preserves file length, load commands, identifier, XML/DER entitlements and
+signature layout, updating only code-page hashes 2 and 447. All 572 code-page
+hashes and the strict host codesign check pass. A separate static review found
+no blocking ABI, pointer, branch, write-loop or signature defect. Runtime output
+has not yet been read; faults inside the thunk lack a compact-unwind entry.
+
+tools/mkadt.py adds only the exact /usr/libexec/mobileactivationd target for
+diagnostic deployment and restoration. New images keep all nine kernel segments,
+cmdline, prior three diagnostic plists and other ADT data unchanged, including
+the baseline random seed. Vendor payload roundtrip, source hash, root ownership,
+original DTB and partition capacity checks pass. All repository checks pass.
+The diagnostic vendor image SHA-256 is
+`f969d1ce6cb392d6149373690b96929614731c096cb0d9aa7d0c1ad457e082cf`;
+the original-binary restore image SHA-256 is
+`eb8701f2614c3dc9a94fb6aef1a8619fcef8c9701ff8aa4b34528b3ba8180cb5`.
+Both images, the original binary, source/validation scripts and independent
+review are backed up under backup/recovery-20261031. A plain older display
+payload will not restore the persisted diagnostic service; boot the explicit
+restore image to reinstall the complete original binary and its signature.
+
+At UTC 2026-11-01 03:50:42 the diagnostic image was flashed to vendor_boot_b,
+b activated, and the verified handoff shim booted successfully. Transport
+receipts are under /tmp/venus-nserror143. Actual NSError readback is pending.
+
+### Keychains directory owner identified; journaled repair written
+
+The diagnostic was accepted by the phone and its entire executable was read
+back through indexed HFS catalog lookups: SHA-256 matches the prepared candidate.
+The new console was read twice identically, SHA-256
+`773607caae5cf7a13d4ef4fa921e5ddcd60e352acdf7dc33041629b2c28ce960`.
+All nine failures have the same five-level NSError chain. The lowest level is
+`Failed to copy certificate (com.apple.mobileactivation.ucrt): -25291`, from
+load_certificate line 259, then perform_sydro_data_migration_tasks line 1041,
+perform_data_migration line 1516, performMigration_block_invoke line 1783.
+Long wrapper descriptions are truncated between 256-byte kernel tee fragments;
+the lowest-level certificate name and status are intact. This is an observed
+keychain-query failure, not evidence that an activation certificate is required
+to be fabricated or that migration-completed flags should be written.
+
+The exact SDK maps -25291 to errSecNotAvailable. Apple Security-60420.140.26
+matches the securityd source-version family and maps SQLite permissions/open
+failures to that status. Phone master.passwd/group and launchd configuration
+establish securityd uid/gid 64. Raw catalog and all 286,204 attribute records
+show Keychains uid0/gid0/mode0755, no Security ACL, and no keychain database.
+The original 20H392 APFS is mounted read-only with owners enabled and establishes
+the correct directory metadata as uid64/gid0/mode0755. The /Library/Keychains
+symlink matches. The initial blanket chown-to-root had lost this service owner.
+
+The diagnostic run also reintroduced HFS free-unallocated-block warnings.
+The previous short run had no warnings but no complete post-run fsck, so a
+single cause is not asserted. Current root is non-journaled; the dirty-root
+override permits RW after forced resets. Its bitmap uses deferred writes, and
+the console's device cache flush does not flush HFS/VM metadata. Actual kernel143
+includes the full internal-journal path and SCSI cache synchronization support.
+
+Before changing anything, the latest 16,835,895,296-byte root was preserved via
+4 MiB phone/host chunk hashes against the prior immutable image, reading all
+38 differing chunks. An independent full phone SHA-256 matches the reconstructed
+snapshot and its durable APFS clone:
+`735cba975c615acf05aab16e8563af61a16c02d8196eed5194ad615676987c44`.
+The original capture remains read-only. A separate work clone was repaired with
+native fsck and independently checked; Keychains uid alone was restored to 64;
+native diskutil enabled an 8 MiB internal journal. A subsequent read-only fsck
+reports Journaled HFS Plus / appears OK. Independent journal validation checks
+JIB, empty header/checksum, extents, allocation bitmap and retained geometry.
+Native journal files have uid501/gid20/mode000; the HFS code opens by CNID/device
+and protects these files, so uid0 is not an extra acceptance requirement.
+
+The complete difference is 100 blocks / 409,600 bytes / 20 ranges. Independent
+catalog and data-scope review explains all differences: fsck metadata, only
+Keychains uid restoration, journal/JIB, native FSEvents log/UUID rotation, one
+HFS Private Data orphan cleanup, and a free-block native probe residue. All
+other ordinary file data and uid/gid/mode are unchanged. Bitmap adds 2,052 blocks
+and frees 60, matching journal 2,048 + JIB 1 + new event logs 3 minus old event
+logs 45 and orphan 15. Source backup and reverse delta are durable under
+backup/recovery-20261031/keychain-20261101; working receipts are in
+/tmp/venus-keychain143. No whole-userdata flash, activation-state write, or
+migration-completed marker write occurred.
+
+Recovery preflight matched all 20 original ranges with the same boot ID and
+unmounted userdata. Exact-block writes completed with headers last, per-range
+and final changed-range readback all matching. Phone metadata now reads
+Keychains uid64/gid0/0755 plus the 8 MiB journal. The independent full phone
+digest matches the repaired image:
+`8b878ad52b7bc71579fa1747f5029ad3b42a482c7c7695bce75a67d270896db7`.
+Next acceptance requires an actual journaled mount, natural keychain creation,
+the service migration result, and SpringBoard UI evidence.
+
+### First visible lock screen; touch not connected (2026-11-01 UTC)
+
+The first boot after the Keychains owner/journal repair was sent at
+04:23:17 UTC, using the same nserror143 diagnostic vendor image and handoff
+shim. The user supplied a photo at 04:26 UTC showing the iOS lock screen:
+large clock/date, charging icon, camera shortcut and Home indicator. The user
+corrected the initial description from desktop to lock screen and reported
+that touch does not respond. At 04:28 UTC the user confirmed that the clock
+continues to advance. This verifies a refreshing visible lock screen, not an
+interactive app-grid desktop. New persistent-log and keychain/journal readback
+are still pending; no service-level migration conclusion is inferred solely
+from the photo.
+
+The exact vendor image, shim, photo, boot receipt and repaired pre-boot root
+clone are preserved under backup/first-lockscreen-20261101. The root's expected
+SHA-256 remains 8b878ad52b7bc71579fa1747f5029ad3b42a482c7c7695bce75a67d270896db7.
+
+Touch has a known missing initialization path: the current payload carries
+venus=1 sweettouch=0, and patch 0135 skips sweet_touch_init() for Venus even if
+the latter boot argument is changed. The existing producer is Apollo's
+Novatek NT36675 SPI implementation with SM8250-specific pins and registers.
+Do not enable the complete Apollo driver group on Venus. The live Recovery
+DT instead identifies ST FTS at /soc/spi@a8c000/fts@0, reset GPIO22, IRQ GPIO23,
+AVDD-enable GPIO132 and 1440x3200 coordinates. Controller runtime state,
+GENI protocol and FIFO availability need readback before the Venus branch is
+implemented. The existing HID input consumer was registered/opened in prior
+143 logs, but its fixed Apollo coordinate mapping also needs adaptation.
+
+Recovery readback of that lock-screen boot is now complete. Two independent
+tail reads match SHA-256
+707032043600bbc9bb4c15c94c5523b1a1dacae0586c7be19c10fe08d9c4eeab;
+the console contains 185,674 bytes, flush sequence 51, without wrapping.
+Line 269 confirms `(hfs, local, journaled, noatime)`. mobileactivationd is
+executed once; the previous Migration failed / repeated service traps and
+free-unallocated-block warnings do not occur in the captured log. Raw catalog
+lookups confirm Keychains uid64/gid0/0755 and naturally created keychain-2.db,
+-wal and -shm files owned by uid64 with mode0600. Only file metadata was read,
+not keychain contents. The new volume attributes are 0x80002000 (journaled,
+without the runtime-inconsistent bit); no complete post-run fsck is claimed.
+
+The complete post-lockscreen root is also preserved: 4,014 phone/host chunk
+hashes identified 116 changed 4 MiB chunks relative to the repaired pre-boot
+image. Reading those chunks reconstructed the snapshot, and an independent
+full phone SHA-256 matched
+1b4e96758e2e505178b9e30293d1867b90d90fefdb4ea11663ed3b90f17ac07c.
+Durable capture, native touch state and logs are all under
+backup/first-lockscreen-20261101; working copies are in /tmp/venus-touch144.
+
+The current Recovery binds `spi1.0` at a8c000 to `fts`, registers event3 with
+X 0..1439 / Y 0..3199 and logs real press/release events. It reports driver
+5.2.4.1, resident FW 0x0084/config0x0048, GENI TX/RX FIFOs of 16 words and width
+32 bits. This Recovery has neither CONFIG_DEVMEM nor CONFIG_DEBUG_FS, so its
+register state cannot be read using those interfaces. Native firmware-update
+attempts reject the bundled file's 36/39 target against the driver's 36/40
+macro before flash_burn; the final zero status refers to sensing init, not a
+successful firmware update. The port will use the already installed firmware;
+silicon ID and fastboot-handoff clock/power state still require a staged XNU
+probe. The sysinfo's internal 3199x1439 dimensions do not change Linux's
+documented 1440x3200 event coordinates.
+
+### Opt-in Venus ST touch candidate 0144 prepared
+
+Patch 0144 adds a separate Venus ST producer and leaves the Apollo hardware
+gate intact. It uses the live-DT/source-backed SE11, Lahaina clock/pin and ST
+protocol definitions; stage1 is read-only, stage2 prepares the bounded FIFO
+transport and reads ID/sysinfo, and stage3 optionally resets GPIO22, enables
+the resident firmware's scan mode and supplies real touch events to HID.
+GPIO132, PMIC and touch flash are not written. Stage3 currently has an explicit
+600-second diagnostic session limit and is not claimed as a permanent driver.
+The shared HID service now follows the actual framebuffer geometry and waits
+for an open consumer before input begins.
+
+The full 144-patch replay and script checks pass. Host ASan/UBSan checks cover
+9,390 geometry assertions, 92,268 parser assertions and 18 MMIO/timeout/transport
+scenarios. All changed kernel translation units also compile individually
+against the real generated XNU headers. Independent static review found no
+blocking defect; none of these checks constitutes hardware acceptance.
+
+CI repository commit 92d05fdb345eddb63617edcba6400f64cbd9c6e7 is pushed to main,
+run 41275868469 is in progress. Phone remains in root ADB Recovery. The next
+step is to verify that run's build job, fetch only its kernel ZIP member,
+preserve the successful lock-screen ADT/root files when packaging, then boot
+and verify actual ST -> HID -> UI response. Preparation and readback scripts
+are under /tmp/venus-touch144. Do not substitute CI success for touch success.
+
+### First 0144 touch trial sent (2026-11-01 UTC)
+
+CI run 41275868469 built exact commit
+92d05fdb345eddb63617edcba6400f64cbd9c6e7 successfully, including the all-patches
+check. The separate advisory validate job still fails at the known 0137
+GNU-patch replay check; the whole workflow is therefore not green. The kernel
+ZIP member was fetched by HTTP ranges, decompressed and CRC-checked; SHA-256
+is 7ea36555a4721d2843152e2082d2c7a76fac5899e8b8aac6f74c3ac54ecfcb3d.
+
+Stage3 image SHA-256 is
+de99402d33bc896ed0ef88931b0dda4de6a774eb17ad3cd77b33728b7c8cc1be. Independent
+packaging readback confirms all nine load segments match the CI kernel; the
+full ADT, four root-file overrides and DTB match the successful 0143 baseline.
+The 582-byte command line retains prior boot settings and adds the opt-in
+Venus stage3/reset1/600-second touch trial plus one-second persistent log flush.
+
+Recovery preflight retained the captured boot ID, root identity and unmounted
+userdata. The user reconnected USB after reboot into fastboot. Product, B slot
+and partition capacity matched; vendor_boot_b was flashed once and the same
+verified handoff shim booted at 2026-11-01T05:24:33.134417+00:00. Screen/touch acceptance is pending.
+No new root-volume block patch was applied. Prepared images, source/tests,
+packaging review and deployment receipts are backed up under
+backup/touch144-20261101.
+
+The first 0144 user observation was Apple logo followed by black screen, with
+no visible lock screen. Recovery readback twice matches SHA-256
+dbe8f51d2f2cd02d17da15009570f38219f9d452529cb377f1f21d7af71aebb8
+(84,478 bytes, flush121, no wrap). The captured log has a journaled HFS mount,
+no captured kernel panic or repeated migration failure, and an orderly
+`SWEET FB: display off` followed by continuing user-space activity. This does
+not yet explain why the lock screen was not observed.
+
+Touch clock/FIFO setup reached protocol1,16x32 FIFOs. GPIO132 is initially
+cfg0x1/io0: GPIO input with pull-down, not an enabled AVDD output. Explicit
+GPIO22 reset completed, but no controller-ready event arrived within100 polls
+(200 GENI operations); the three printed FIFO samples are all zero. Chip ID
+and sysinfo were not queried because reset-ready failure short-circuited the
+next step. `fault=0` establishes only command completion, not slave response.
+Native Recovery regulator sysfs reports L2C enabled at1.8V plus GPIO132 fixed
+regulator enabled, while L3C is disabled with zero users. These are Recovery
+state/cached framework results, not proof of PMIC rail state during XNU boot.
+
+### Opt-in GPIO132 power correction 0145 prepared
+
+0144 runtime evidence ties the missing active-high AVDD enable to actual
+GPIO132 cfg1/io0. The native two-regulator path uses L2C 1.8V then GPIO132;
+L3C is disabled with zero native users and is not added. Patch0145 explicitly
+requires stage3/reset/avdd opt-ins, holds GPIO22 low, preloads GPIO132 OUT
+before OE, retains the native pin pull/drive fields, waits15ms and checks
+configuration plus pad state before reset release. It still does not prove
+L2C's state across fastboot and does not write PMIC or touch firmware.
+
+Ready timeout now permits only two bounded chip-ID reads when transport has
+not faulted; failure cannot enter scanning. Independent review closed the
+reset-release unreadable/changed-register checks. Final source SHA-256 is
+db8c7f7214cecb07d1d16e4b03564c8f657c0752e4a8767ef139c0ee00572cea.
+All145 patches replay locally, geometry/parser assertions remain passing,
+and34 MMIO contract scenarios pass ASan/UBSan in C11. The exact source also
+compiles against actual generated XNU arm64 headers. These are host checks.
+CI commit8aa5d45ee862c45014d5b3fad70f71192194b141 is pushed; run41278161209
+is in progress. Future packaging retains the successful ADT/root files while
+changing diagnostic targets to include chronod. Hardware acceptance pending.
+
+0145 CI build completed successfully. Kernel SHA-256 is
+c7cf60e4112ad7bbb582e84cfc96e9197ec972af9b12de0cc5044b1651b3dba1;
+stage3 image SHA-256 is
+f90052305299a4cc601168da0e541d098cc7b7946f534fd96b8e809fbbffa412.
+Independent ZIP/payload/segment/ADT/DTB/command-line checks pass. The current
+Recovery boot ID and unmounted root matched the native evidence; fresh HFSX
+header retains journaled/no-inconsistent flags and the expected geometry.
+No new complete-volume digest or fsck is claimed for this later root state.
+After the user's USB reconnect, vendor_boot_b was flashed once and the
+verified handoff shim booted at 05:55:00 UTC. A seven-minute observation and
+actual touch test were requested. Images, source and receipts are preserved
+under backup/touch145-20261101. Runtime acceptance is pending.
+
+### 0145 readback and restricted L2C candidate (2026-11-01 UTC)
+
+The user observed the lock screen again but no touch, then a purple change.
+The exact purple appearance/time is not established. Double tail readback is
+identical, SHA fc510cd7439f49bf566d6e032c28c361cf1c10aa7b1e4587218d8ea7ba0ccf9a;
+text SHA aace95ec27b02bdad1e3ca6a8f7eea7b8087440047d61990d83c9c984b37c889.
+SpringBoard and chronod sample1 have reached runloops and display turns on
+again; captured surface metadata match the successful baseline. There are no
+pixels or anomaly timestamps, so color correctness and cause remain unknown.
+
+GPIO132 pad/output high and reset22 transitions are read back, but ready
+still times out and both ID replies are0000.204 GENI operations/fault0 do not
+prove a slave response. No touch/HID events occurred. Independent SPI source
+review found no confirmed opcode,CS,packing or dummy-byte defect. The next
+candidate adds final register/raw-ID receipts without changing protocol.
+
+0146 is a separate fixed L2C ACTIVE request path sharing the existing RPMh
+lock. It checks exact ldoc2 identity and metadata, legacy RSC geometry,
+stable8-slot snapshots and ownership before any RSC write. Explicit stage3,
+reset,avdd andvdd2 are required to send1800mV,HPM7,enable1 as three separate
+ACKed commands. Read-onlyvdd1 stops before GPIO/SPI writes. Any uncertain
+write freezes this boot; no retry,disable,SPMI,L3C or touch firmware write.
+The first IRQ mask rechecks current enable state; armed commands with
+unreadable identity/status reject ownership. IRQ masking may suppress the
+observable status on unverified hardware; a timeout remains inconclusive,
+never success. Host touch integration tests pass38 scenarios. CI and device
+acceptance for this candidate are pending.
+
+0146 full146-patch replay and existing geometry/parser checks pass; the
+38 touch and136 independent RPMh contract cases pass C11+ASan/UBSan. Both
+changed translation units compile against generated XNU arm64 headers.
+Independent static review closed unreadable-command ownership and IRQ
+drift guards. Commit e929fb3f0605aec4acebbc3dcfff9b2cab89eb00 is pushed to
+CI main, run41281172320 in progress. New device helpers bind CI/image/shim
+receipts and persist exclusive mutation intents before actions, preventing
+unknown-result retries. No146 device operation has been issued.
+
+0146 CI build/all-patches and independent4/4 image checks passed. Kernel
+SHA6327825e68ee39201f49842f532e7ac2f8834f3c19d9493d945c3f9ba70ff8d7;
+stage3 imageSHAbcd14bda58460c6519e4ce471ecc6dc49f20b37aa3705851b866be608bcc4a42.
+The current Recovery boot ID, unmounted exact userdata and journaled HFSX
+header/geometry passed fresh preflight. After the user reconnected USB,
+vendor_boot_b was flashed once,bootloader rebooted,and set_activeb plus the
+verified handoff boot completed at2026-11-01T06:58:34.554288+00:00.
+Images/reviews/deployment intents and receipts are backed up. The user is
+asked to test real click/swipe once the lock screen appears, or wait6min
+if black. Any purple recurrence needs its appearance described. No146
+RPMh ACK,ID,HID or UI-touch acceptance is claimed yet.
+
+### 0146 stopped before SPI; native silicon ID and 0147 preparation
+
+The 0146 tail was read twice on the same unmounted Recovery boot, with
+identical SHA-256
+4c3208bf86d968cb96d0cdbc191bb0d6d6297920dabfe5a92de72b659a28eee4.
+RSC ID 0x20300, major 2, count 8, ncpt 16 and exact ldoc2 address 0x42600
+were obtained; all eight slots were empty. The helper masked the TCS0 source
+IRQ and attempted only the 1800 mV request. IRQ stayed 0 with CMD_STATUS
+0x10101 and idle 1. Without a fresh ACK, errno 60 froze the worker with reset
+low. AVDD enable, ID reads and all SPI transfers were not executed. Stored
+completion bits cannot prove a new ACK or the actual rail voltage. The
+user's lock-screen/no-touch observation is consistent with that stop.
+
+On this Recovery boot, two separate reviewed proc requests returned
+`{ 000000003639 }`, establishing actual silicon ID 36/39, distinct from the
+driver's compiled 36/40. Each 31-byte request included a terminating NUL to
+avoid the native parser bug and was sent as one block from a temporary RAM
+file; each result was consumed once. Both preambles logged the cached
+lockdown skip. No persistent write, calibration or flash call was reached.
+The initial retained dmesg ring had lost probe logs, so cache success was
+not claimed as established before the first request. The full preamble and
+its bounded reset/power-cycle error path were reviewed before execution.
+Raw pre/post records are in native-id and native-id-repeat. This evidence
+supports the 36/39 interface profile if later needed; no SPI4 fallback has
+been implemented.
+
+0147 preserves the inherited RSC source IRQ enable and checks that the
+NS-visible GIC37 enable/active bits are clear, GIC identity/capacity is
+plausible, and RWP is clear, without writing any GIC register. Security-group
+registers are diagnostic only because NS access may read as zero. The
+source IRQ and GIC conditions are checked before trigger, every 64 polls and
+before accepting any fresh IRQ. New IRQ, issued, complete and idle remain
+mandatory; uncertainty freezes this boot without retry. This tests the
+source-gating hypothesis; the 0146 result alone does not prove that cause.
+
+All 147 patches replay; geometry 9,390, parser 92,268, transport 38 and RPMh
+223 cases pass C11 with ASan/UBSan. The changed translation unit compiles
+against actual generated XNU arm64 headers. Independent static review
+accepted source SHA-256
+2e36ee7eb083199b1c3b57d5b5fd966142a842359234b61dac0f9a5e2ed09936.
+CI commit 59d4850feb35c9c9aa1c7ef4e70487f333c1db22 is pushed; run
+41284995910 has a successful build and all-patches check; the separate
+advisory validate job failed. Kernel download and hardware acceptance are
+pending.
+
+0147 kernel ZIP CRC and hash verified:11cf5d2239a74ffe7981f1c17ac764c7cc2dad7d35175e4e431790677120b2e1.
+Four packaged variants independently pass; stage3 image SHA-256 is
+95d734e6ea96852a2f32bcfa9c440119034af2867ed802304b8b44fb87cbec1e.
+The fresh Recovery identity, unmounted userdata and journaled HFSX header
+passed preflight. After the user reconnected FASTBOOT, vendor_boot_b was
+flashed once and the original shim booted at 2026-11-01T07:55:31.367377+00:00.
+Actual RPMh ACK, SPI identity, touch events and UI response remain pending.
+
+### 0147 interactive desktop confirmed; 0148–0150 built, hardware pending
+
+The 0147 runtime tail was read twice on the same Recovery boot and matched:
+SHA-256 292cbfdfed428386a0d3b740efa9c532864e4501026c573bfc1160e471f4258b.
+All three L2C requests produced fresh ACKs with the source left enabled;
+AVDD GPIO132, reset22, ready03, ST ID 36/39, sysinfo A5/01 and actual HID
+down/move/up events followed. This closes the previous functional power/input
+failure without claiming an analog rail measurement. The user explicitly
+confirmed home screen, Settings click and scroll, but severe lag. No panic
+or earlier migration trap appears in this captured run.
+
+The post-desktop 16,835,895,296-byte root snapshot has matching independent
+phone, host and durable-clone SHA-256:
+cb88c4620d7c37aca7f2d9e295ffae781273828d91656c54114afab7eaefe43b.
+Images, runtime and deployment receipts are preserved with the snapshot in
+backup/first-desktop-20261101. Capturing did not write device storage.
+
+Performance analysis establishes one CPU, CPU framebuffer copies at a
+default nominal 10 Hz scheduling setting, 6,729 AKS lines among 8,967 total,
+492 UFS log flushes and periodic stack samples. These are overhead evidence,
+not CPU-time attribution or measured FPS. Extension check-in failures and
+a SpringBoard PID replacement also occurred; their cause remains unknown.
+
+0148 permits explicit stage3/seconds0 continuous input while preserving
+bounded phases, consecutive-malformed handling and fault release/stop.
+0149 allows successful AKS logging to be disabled without changing selector
+work, outputs, return values or error logging. 0150 counts actual virtual
+timer IRQ arrivals per CPU and prints only three thread-context snapshots
+after CPU readiness publication. It changes no PSCI or GIC setup.
+
+All 150 patches replay; 67 touch and 223 RPMh cases, 92,268 parser and 9,390
+geometry checks pass with C11 and ASan/UBSan. All four changed translation
+units compile against generated XNU arm64 headers. Independent static
+review found no new blocking issue. CI bfe31f810d1dbd869019d795bf002025fa12bfe6,
+run 41290060687, passes build and the actual all-patches application check.
+The independent validate job still rejects old 0137 in its local parser.
+
+New hardware acceptance remains pending. Prepare separate single10,
+dual10 and dual20 profiles with the original full ADT, root files, DTB and
+RAM windows, explicit quiet sampling/log parameters and CPUfreq/GPU gates
+preserved. CPU1 must show CPU_ON success, SGI success and increasing actual
+timer counts; touch must last beyond 600 seconds and the UI improvement
+must be observed. Public HID allocation failure, consumer reconnect and
+sleep recovery are still unresolved boundaries.
+
+0150 dual20 booted at 2026-11-01T09:06:02.976804+00:00. The user observed
+black with no Apple logo, so UI acceptance failed. Recovery and double tail
+readback completed once; matching tail SHA-256:
+e7496a7a6f7103e2e8d331185e007e501aa38109047851abee0718b355f0a4f5.
+The actual log verifies CPU1 CPU_ON rc0, both self SGIs, 2/2 initialization
+and timer counts CPU0 13/45/231, CPU1 56/283/1710. The second core did start;
+these counts do not establish all workloads or sustained system stability.
+AKS reports success-log0, sampler lines are absent, permanent stage3 starts
+with new L2C ACKs and real ST/HID data. No panic, UI-process crash or touch
+worker stop was captured. Backboardd submits one surface and display off
+follows, with no second display on. The cause remains unknown. Background
+crashes include 36 extension check-in timeouts, two missing BookCore cases
+and one driverkitd event. These cannot be treated as the screen's cause.
+
+All dual20 runtime and recovery records are preserved and backup hashes
+match. The new Recovery DTB's 37 selected CPU/GIC/GENI/TLMM/RSC nodes match
+the previous boot. Single10 uses the same kernel/quiet/continuous settings,
+restoring one CPU and the original 10 Hz scheduling value. Its fresh
+Recovery/header preflight passed; B-slot flash and original shim boot each
+completed once at 2026-11-01T09:20:27.862697+00:00. Persistent-log
+readback for this control is pending. The user confirms it enters
+the desktop but remains very laggy. This shows that the log reductions alone
+are insufficient; it does not isolate CPU rendering, clock state or another
+component as the dominant cost. Touch beyond 600 seconds is being checked.
+No root-volume repair was rerun.
+
+### Continuous input accepted; bounded 0152 performance observations
+
+The single10 user confirmed UI response at 09:24:01.479 UTC and again at
+09:37:42.156 UTC, separated by 820.677 seconds. The second test included
+click, return and scroll. Matching double-read logs report permanent1 /
+seconds0 without a worker stop, establishing touch beyond the old 600-second
+limit. The UI remains very laggy. The user also reports no obvious ghost
+touch and missing sound, Wi-Fi, Bluetooth, volume and wake keys.
+
+0151 adds default-off framebuffer statistics with unchanged display policy;
+0152 adds default-off, domain0-only EPSS reads. Independent host checks pass
+221 framebuffer assertions and 22 CPU groups with ASan/UBSan, plus real
+XNU arm64 translation-unit compiles. The kernel from CI 41295115764,
+commit 85ebf1485cfbe10a49f44602a768f5aae6efb99b, passes build and actual
+patch application. The separate validate job retains the 0137 advisory.
+
+single10stats booted at 10:12:49.912836 UTC. The user reached the desktop and
+completed about one minute of Settings interaction, still reporting lag.
+Recovery readback is double-identical, SHA-256
+147da7fdabe4a1b42f56ea86b55f6f39b3e256546895888a32d47f3eb9b978da;
+console SHA-256 92def057d21e571cded6d8df238ed1b3816c33cee842b0e197dc223ff8d2fd75.
+All 30 framebuffer windows and 30 CPU sample pairs completed without
+acquisition errors, new panic or touch-worker stop. Raw records and verified
+backups are preserved in backup/perf152-20261101.
+
+The 300-second interval has 134 submissions, 24 pending replacements and
+109 real full-frame copied layers (2,009,088,000 bytes). Copy wall time is
+548.635 ms total, mean 5.033 ms and maximum 6.333 ms per layer. Maximum
+lock wait is 1.354 us; pending age reaches 102.120 ms with nominal 10 Hz
+copy scheduling. The interval includes boot, display-off and idle windows;
+it is not a screen-FPS benchmark or a CPU-utilization measurement. The
+large initial callback gaps include the existing fade path.
+
+CPU desired index remains 12, its LUT row is 0x4004004e, and PSTATE raw is
+0x2dc00c4e. The source-defined low-byte state indicator is 1497.6 MHz. Raw
+modulo-cycle deltas over all short windows are consistent with about
+1497.52–1497.54 MHz. Counter idle/reset/wrap semantics do not establish a
+full per-core frequency trace, but this run does not support an extremely
+low clock or inactive-CPU explanation. Copy cost is small; sparse upstream
+submission, CPU rendering, SMP behavior and the missing A660 backend remain
+the next targets. GPU acceleration has not been enabled.
+
+0153 adds only a default-off read-only key-arbiter diagnostic. It refuses
+legacy battery/keys conflicts, reads the actual version, and only for
+supported major5 performs two bounded stable mapping/owner scans. It makes
+no observer/PMIC transaction or HID event. 76 host scenarios, two arm64 TUs,
+read-only AST checks, independent review and all 153 patch replay pass.
+CI ff3ae70fc49d08cdcd2728416d7fe4540f83d873 / 41299194084 builds successfully.
+Its three prepared profiles are not yet deployed. The first planned control
+is single20keys, with single10keys fallback and dual10keysdiag for later
+SMP comparison. Physical keys and full wake are still unimplemented.
+
+
+### 0153 single20keys accepted for observation; usability still fails
+
+The same 0153 kernel with one CPU and nominal 20 Hz copy scheduling reached
+home and Settings; the user again reports severe lag. The double tail read is
+identical; console SHA-256 is
+6291759b4aa17047c1f5a7f859d0778a233ecf80dd16fc92ddbe936c7293ac1d.
+All 30 FB windows and CPU pairs completed. 176 actual copied layers average
+5.034 ms/max 6.360 ms, queue age max 53.926 ms, and CPU state/counter windows
+remain consistent with about 1.50 GHz. These include boot/idle and are not FPS
+or CPU utilization. Runtime records have matching durable backup hashes.
+
+Read-only keys stage1 obtains VERSION 0x50020000, stable PPID 0x013/APID83 and
+PPID 0x18d/APID117 mappings and APPS owner. No PMIC transaction or HID is
+implemented; physical keys and wake are still unverified.
+
+There are 95 extension check-in timeout terminations, 72 definitely WidgetKit,
+14 PosterKit and nine ambiguous truncated names. Upstream quiet-max supplies
+a testable chronod-only variable; churn is not proof of CPU percentage.
+Fresh disabled.plist raw catalog/file reads match (401 bytes, root:wheel0644),
+but the internal journal is nonempty. Read-only journal parsing must establish
+the actual replayed preimage before deploying. Prepared A/B and byte-exact
+rollback retain the same kernel, command line, DTB, RAM and four injected files;
+only a fifth override file differs. No chronod A/B device action has occurred.
+Omitting its profile later will not restore the persisted original file.
+
+GPU descriptor/firmware parser host candidates and new upstream audio/BT source
+audits exist in scratch. Neither enables those devices. Actual vendor logical
+partition metadata is being read from super without mounting or modifying it.
+
+
+### Venus 0154 software CPU observer (CI built; hardware not yet tested)
 
 Default off: venustop=1 observes XNU software-accounted runtime for up to eight
 live threads per bounded window. It reuses the existing startup worker, creates
@@ -11,399 +1791,423 @@ Two target files replay with fuzz=0 against the exact 0153 series and compile
 with actual XNU arm64 headers. No runtime result or performance improvement is
 claimed. The chronod-only A/B continues to use the original 0153 kernel.
 
-## Agent handoff / active work
-
-### >>> BOOT 50 LOG: backboardd CRASHES (2026-10-26 evening; user: "forget about the wifi for now, the springboard crashes rn") <<<
-
-**Log `apollo-boot50.txt` (5302 lines; kernel 40348796069, bridge 40342956940).** No SpringBoard crash of its own: **backboardd SIGSEGV three times** (pids 57, 282, 324), each taking SpringBoard with it. All three identical: `pc 0x20537deac` (shared cache, memmove), far = the end of a **0x4e4000-byte (5,128,192) region, prot 1/1 (read-only, max read-only), VM tag 51 (VM_MEMORY_LAYERKIT)**: memory CoreAnimation clients share with the render server read-only. Stack: QuartzCore (0x1bbc84178 ...) -> one frame of libsweet-gl (page offset 0x2df4 in all three) -> six Mesa frames (their mutual offsets are the same in all three: one library) -> memmove. So a texture upload of a CA image read past the image. Not an IOSurface: no surface near 5 MB was created, none over creator memory. Which upload (size/format/unpack state) is not in the log (the bridge logs a texture kind once). First crash ~16 frames after the lock-screen wallpaper (1125x2436) appears; poster extensions (AegirPoster x24, GradientPoster, EmojiPoster, WeatherPoster) abort in loops alongside; also MacinTalk/Kona/SiriTTS synthesizers and assetsd abort (sig 6), driverkitd jetsam.
-**Fix (bridge, userland/ca-bridge/eagl.c `pixels_guarded`):** glTexImage2D / glTexSubImage2D / glCompressedTexImage2D work out what Mesa will read (ES3 unpack row length, alignment, skip rows/pixels, pixel size of format+type; compressed: imageSize; skipped with a pixel unpack buffer bound) and walk the readable VM regions from `pixels` (vm_region_recurse_64); if short, Mesa gets a zero-padded copy, and the first 24 cases are logged (`READS PAST THE MEMORY THERE`: format, type, size, unpack state, region start/size/prot/tag, CA's return address). Unit-tested on Linux with a fake address space (9 cases). The log line will tell the real cause. **Userland run 40385216957 (cac0295) green.** Test = boot 51: boot 50's kernel (40348796069) and ADT + `--file /usr/local/lib/libsweet-gl.dylib=sweet-userland/lib/libsweet-gl.dylib` from that run, same boot-args; then `grep -a 'READS PAST' logs/apollo-boot51.txt`. (Wi-Fi kernel run 40383929948 (62e8420, 0126) is green too, untested, parked.)
-
-### >>> BOOT 58 (2026-10-28, kernel = 0133): signal bars normal; saved network still asks for its password; Safari does not load pages -> xnu 0134 <<<
-
-**Observed (user + log grep from the first ASSOCIATE on):** status-bar bars normal now (0132's RSSI_BOUNDS fixed it). The first `sets 20 (ASSOCIATE)` of the boot (PMK, kind 6, 32 bytes) came **after** the password sheet (the user typed it), and it went through: `THE NETWORK IS JOINED`, `a join is over, 0`, `the link, 1`, then `gets 21 (ASSOCIATE_RESULT), value 1`, then normal polling (CURRENT_NETWORK, BSSID, RSSI/NOISE, scans). So the radio side of joining is done; wifid simply had no password for the saved network at auto-join. Still REFUSED: 387 (configd), 346, 57 MCS, 383 (set, 4104 bytes), 51 COUNTRY_CODE. Safari: "doesn't load web pages", while Spotlight shows web results (so the network is fine); what Safari shows (blank/black page, error, endless bar) not known yet.
-**Cause found for the password (code reading, not yet confirmed on the phone):** securityd wraps every keychain item's key with the class key through AppleKeyStore selectors **10 (kAKSWrapKey) / 11 (kAKSUnwrapKey)**; our SweetKeyStore (0038/0055) answered both kIOReturnUnsupported, so no keychain item is ever stored -- the Wi-Fi password among them.
-**xnu 0134** (commit 49ef066, CI run 40667063200; `0134-apollo-keychain-wrap-safari-surfaces.patch`): SweetKeyStore answers 10/11 as HackiOS's MiniAppleKeyStore does (mark 'SWwr' + class + 3 zero bytes + the key XOR a fixed pattern; 8 bytes longer, as RFC 3394; not encryption, nothing secret exists; stable across boots); logs only the first 16 successful wraps/unwraps (and every failure). Helper compiled with the xnu warning flags and round-tripped locally (wrap 32 -> 40 bytes, class out; unwrap via descriptors -> the same 32 bytes). Safari diagnostic: SweetSurface logs IOSurface creates of `com.apple.WebKit*` / `MobileSafari` (48 more beyond the first 64 of the boot): ios-spes (NOTES "all20"/"all21") had black Safari pages because WebKit.GPU asked the 10-bit formats 'w30r' (0x77333072) / 'b3a8' (0x62336138) of a wide-colour display (stale MobileGestalt HasExtendedColorDisplay) and drew nothing into the BGRA the kernel made. Our ADT is the iPhone X's (a P3 panel), so the same may apply.
-**Next boot:** the saved network will still ask once (nothing was stored before 0134): type the password; the boot after should join on its own. Grep: `SWEET AKS.*sel 1[01]` (wraps answered, 0x0), `SWEET SURF.*WebKit\|SWEET SURF.*MobileSafari` (formats asked), `CRASH.*WebKit\|CRASH.*Safari`.
-
-### >>> BOOT 57 (2026-10-28, kernel 40660071696 = 0131): no more 5-min wait; saved network asks for its password again; bars still weak -> xnu 0132 <<<
-
-**0131 works:** `no IOKit daemon on iOS: its arrival is stood in for (the registry's busy state 1)`, then `opened by configd; the registry's busy state is 0` and 0 at 20/60/120 s: the registry goes quiet, Settings > Wi-Fi opens at once, password sheets of other networks open after a few seconds. Side effects seen: `driverkitd` and `pkreporter` killed sig 9 (reason namespace 1 = jetsam, code 7) once each, not investigated. Wi-Fi: wifid scans many times (types 1/2/3, 1..26 channels), RSSI (16) / NOISE (17) asked before the join (ENXIO then, right). **The saved network**: `wifid sets 22 (DISASSOCIATE)` x2, then `sets 20 (ASSOCIATE) ... a name of 17 bytes, any access point, authentication 0x1/0x8, a key of 32 bytes of kind 6` (the PMK wifid keeps; our set_join takes it, lx_80211.c uses it as the PMK) -> answered; then the user saw the password sheet again (the join's own lines were not in the grep). iOSPlus10 README-wifi.md 0345: wifid's sync join waits only **8 s** (`__waitForJoinResult`: 21 ASSOCIATE_RESULT every 20 ms x 400); 0 = still running. **Status bar still weak.** iOSPlus10: **106 RSSI_BOUNDS** is 16 bytes {1, min, max, threshold}, asked during device init and retried only on an error; we refused it (wifid had no range). **0132** (sweet_apple80211.c, layouts from iOSPlus10 0345): 106 {1, -90, -40, -80}; 5 POWERSAVE / 18 INT_MIT value 0; 6 PROTMODE {1, 0, 0}; 14 PHY_MODE {1, a|b|g, active g/a when joined}; 8 RATE 54 when joined; sets 5, 365 DISPLAY_STATE, 382 ABORT_SCAN accepted. **The boot-57 join lines (user, 2026-10-28):** the PMK join WENT THROUGH in the kernel: `iOS join reached the station driver ... key length 0`, the 5 GHz BSS (ch 36, -48 dBm) chosen, `the key ... (0: the key itself was given)`, authentication and association accepted (station number 6), handshake message 1 -> 2, message 3 `SIGNED WITH THE KEY WE HAVE TOO` -> 4, keys installed 78 ms after the association, `THE NETWORK IS JOINED`, `a join is over, 0`, `the link, 1`. So the PMK is right; wifid concluded failure anyway. Two findings: (1) before the join wifid sent DISASSOCIATE twice (not joined), and each one made sweet_sta.c post **link down** (`the station says: the link, 0`): events reach wifid after its ASSOCIATE has begun and can read as the join failing; (2) our request log had **one 800-line cap for the whole run**, used up around the join: no request line at all after the ASSOCIATE (not even the CURRENT_NETWORK polls), so whether wifid asked 21 is unknown. **0133:** sweet_sta.c posts link down on a leave only if the station was joined or joining (as on power off); sweet_apple80211.c logs each request kind (number, get/set) 12 times, 10/19/20/21/22 and changed answers up to 600 more. (0132's CI run 40662034015 was cancelled by this push; 0133's run carries 0132.)
-
-### >>> 🎉🎉 BOOT 56 (2026-10-28, kernel 40657523334 = 0130, sweetwifi=12): WI-FI WORKS: networks listed, a WPA2 network joined, internet (Spotlight loads Google results with pictures) <<<
-
-Photos: Settings > Wi-Fi lists the networks around (with lock + bars), the user's network joined with a tick; Spotlight's Google card with news pictures from the internet. User: tapping a network **in Settings hangs**, but **from Control Center the password sheet opened, it joined, and the internet came**; "minor glitches in Spotlight" (rendering, not Wi-Fi: the search field at the bottom drawn as a plain pale bar); **the status-bar Wi-Fi icon shows weak** next to the access point. Log: the restart fix held (`the driver restarts the radio: errno 0`, `444 ms after its start the driver IS UP`); wifid's scans reach the radio (`SCAN_REQ ... 13 channels` -> 10 heard; all 26 channels -> 24 heard incl. 10 at 5 GHz; 5 GHz only -> 10), SCAN_RESULT answered once per network then error 5 (the end); wifid sets 383/365/25 REFUSED (harmless so far). **The 5-min wait:** `SweetNetworkStack: 20 s / 60 s after configd: the registry's busy state is 1` with **no BUSY leaf**: the count is on the root itself. Found: `StartIOKitMatching()` (pexpert/arm/pe_init.c, in PE_init_iokit before bsd_init) adds 1 to the root "until the IOKit daemon has completely finished launching" when `!NO_KEXTD && OSKext::iokitDaemonAvailable()` (true unless -restore); our kernel is built with the macOS SDK, so it waits for kernelmanagerd, which iOS does not have; an iOS kernel (NO_KEXTD) never adds it. So the registry never goes quiet (also: IOUserResources never gets "IOKit", the match-defer list is never run, hidden IOMedia never published). Probably also behind the Settings tap hang (Preferences calls SCNetworkInterfaceCopyAll -> waits for *QUIET*) and maybe the old long first-boot stalls. **0131:** `SweetIOKitDaemonStandIn()` (SweetNetworkStack.cpp) calls `IOService::iokitDaemonLaunched()` once (startDeferredMatches, root -1, publishUserResource IOKit) from `sweet_wifi_init()` (bsd_init, after StartIOKitMatching), on every boot (boot-arg `sweetiokitquiet=0` leaves it; skipped with -restore); **noise floor -95 dBm** (ATH11K_DEFAULT_NOISE_FLOOR) told in NOISE (17, was refused), in scan results (noise, snr = rssi + 95, noise_known 1) and in the link event (snr, noise): with noise 0 the SNR iOS saw was -41. (Whether the icon follows SNR is a guess; the RSSI itself is still the join-time scan value, not live.) Expect next boot: `no IOKit daemon on iOS: its arrival is stood in for`, `SweetNetworkStack: 20 s after configd: the registry's busy state is 0`, Settings > Wi-Fi at once.
-
-### >>> BOOT 55 (2026-10-28, kernel 40655185884 = 0129): Wi-Fi page and About open after 5 min, no networks, the switch cannot be turned off -> xnu 0130 <<<
-
-Photos: About shows **Wi-Fi Address 6A:B1:AF:61:A2:FC** (= /chosen mac-address-wifi0: 0129 + mkadt work), Bluetooth N/A; Settings > Wi-Fi: switch on, only "Other...", no networks. Log: `the radio's address: the ADT's /chosen mac-address-wifi0`; **`SweetNetworkStack: opened by configd; the registry's busy state is 1`** (so the stack is opened, but the 300 s wait stayed: the namer publishes *QUIET* only when the whole registry goes idle, and something stays busy); **the driver did not come up**: after calibration ath11k's power-down/up, `enumeration failed errno = 0x3c` (ETIMEDOUT, which poll not in the grep), `the driver restarts the radio: errno 60`, `60000 ms after its start the driver HAS NOT GOT THROUGH ... flags 0x8044`, `step 12: the driver: errno 5`, radio in reset. Hence every wifid request that needs the station said ENXIO (error 6): SUPPORTED_CHANNELS/HW_SUPPORTED_CHANNELS/CHANNELS_INFO (no channels, so no scan), POWER set off (`hakios_sta_ask_power`: no station); POWER get said "on" only because no station is attached (`!hakios_sta_present()`). (Boots 52-54 restarted fine: intermittent.) wifid also asks: 383 (IO80211AppState set: REFUSED), 106, 18, 5, 14, 8, 57, 17, 6, 115, 25 (HOST_AP_MODE), 51 (COUNTRY_CODE): REFUSED; none of that stopped HackiOS. **0130:** (1) `sweet_pcie_enumerate` clears the PIPE clock vote (GCC 0x52008 bit 4) first: it stayed on from the first session, so the restart reset the controller + PHY with the pipe clock running; the first enumeration (never failed) starts with it off. (2) `sweet_wifi_radio_boot`: 100 ms with the radio off before each try, three tries. (3) SweetNetworkStack: 20/60/120 s after configd opens it, the registry's busy state and the busy leaves (`BUSY: name (class ...)`), to find what keeps IOKit from going quiet. Next boot adds `sweetiolog=configd` (0049: configd's IOKit calls in the log).
-
-### >>> BOOT 54 (2026-10-28, sweetwifi=12 + /arm-io/wlan): Settings hangs on Wi-Fi and on About -> xnu 0129 <<<
-
-Kernel side as boot 53 (driver up behind en0 in 473 ms; calibration, restart, unified ready, station offered). The `wlan` node did its job: the switch is no longer grey. But **Settings hangs when opening Wi-Fi or About**. Cause (iOSPlus10 README-wifi.md "wifid stall root cause", spindump-proven on 20H392): wifid's CoreWiFi calls `SCNetworkInterfaceCopyAll`, which waits for configd's InterfaceNamer to publish `*QUIET*` in `Plugin:InterfaceNamer`; InterfaceNamer only does that after it has opened an **`IONetworkStack`** user client, which our kernel did not have, so it waits out its 300 s `WaitStackTimeout` (`*TIMEOUT*`), and wifid with it, and Settings behind wifid. About also asks MobileGestalt for the Wi-Fi address, which without `/chosen mac-address-wifi0/bluetooth0/ethernet0` waits for an IONetworkController (iOSPlus10 notes, also seen by bergamota/flame/sailfish/HackiOS). **0129 (kernel run 40655185884 (cd03944) GREEN, incl. the patch/driver check):** `iokit/Kernel/arm/SweetNetworkStack.cpp` = HackiOS's MiniIONetworkStack (class IONetworkStack under IOResources, a user client that opens and refuses naming), started by `sweet_wifi_init()` for sweetwifi=11/12 before launchd; `sweet_wifi_radio_address()` now takes `/chosen mac-address-wifi0` (after the boot-arg sweetwifimac) so en0 = MobileGestalt's Wi-Fi address. **mkadt.py:** with `--wifi-fw` the three `/chosen mac-address-*` (wifi from `--wifi-mac` or `research/apollo-wifi/mac.txt`, made once at random, locally administered, never in git; bluetooth/ethernet = +1/+2). If Settings still waits: give it 5 minutes once (the InterfaceNamer timeout) to tell this cause from another; kernel log line to look for: `SweetNetworkStack: opened by configd`.
-
-### >>> BOOT 53 (2026-10-28, sweetwifi=12): the driver stays up behind en0, but Settings shows Wi-Fi greyed out <<<
-
-Kernel side all good: ath11k up in 428 ms after its start (`unified ready`, flags 0xc100), regulatory domain from the firmware **CN** (2402-2482, 5170-5330, 5735-5835; 13 + 13 channels; 6 GHz none), 26-channel scan list, radio started, a station-mode interface (vdev 0) added, `apple80211: the station says: power, 1`, `step 12: THE DRIVER IS UP`, EE 0x2 (mission). **Cause of the grey switch (found by iOSPlus10 notes §42 and ios-spes NOTES, both 20H392): launchd's com.apple.wifid job has `_LimitLoadToDeviceTree = ("wlan", "marconi-wifi")`; launchd asks the kernel `io_device_tree_entry_exists_with_name` (IODTFindMatchingEntries over the whole device tree) and our ADT has neither node, so wifid is never started; Settings disables the switch with no WiFiManager device.** HackiOS drops the key from its own job plists; we cannot (boot 46: editing launchd.plist panics launchd's cache handshake). **Fix: `mkadt.py` adds `/arm-io/wlan` (device_type wlan, compatible apollo,qca6390) when `--wifi-fw` is given** (ADT only, no kernel change; as ios-spes's mkadt). Also to watch later: the firmware sets country CN (5 GHz 5490-5730 and 6 GHz off); the radio's own MAC from the firmware is 00:..:00 (ours: random per boot or sweetwifimac); iOSPlus10 put `mac-address-wifi0` in /chosen for MobileGestalt (our D22 identity may already have the Wi-Fi row). Next: boot 54 = same kernel + new ADT + sweetwifi=12.
-
-### >>> 🎉 BOOT 52 (2026-10-28): THE WI-FI SCANS (sweetwifi=11; kernel 40468819541, bridge 40385216957) <<<
-
-**Wi-Fi:** the firmware pull through the modem partition copy worked. ath11k came up on the QCA6390 (calibration, restart, unified ready), and `lx_station_scan` heard **26 access points (18 at 2.4 GHz, 8 at 5 GHz; channels 1-11, 36, 52, 60; -40..-85 dBm, all RSN)**, `THE SCAN HEARD 26 NETWORKS`, `IT CAME UP AND SCANNED`. (Their names are in the user's log, not here.) Teardown: vdev delete OK; then the QMI "wlan mode off" request (mode 4, transaction 43) got only a `QRTR DEL_CLIENT from node 7 port 0xfffffffe` back, no reply: `QRTR packet timeout; status = 0x201`, MHI poisoned (`looking at MHI's rings failed: errno 5`), ath11k `qmi failed to send wlan mode off: -60`. Then reset, `no SMMU faults`, SMMU put back as found. That only matters when the driver is taken down (step 11), not for step 12, which stays up. Guess: the firmware tears its QMI client down while switching off, before answering. Linux ignores the same failure. **Bridge fix works:** no backboardd crash. `glTexImage2D READS PAST THE MEMORY THERE` twice: 1105x1160 (rows 4420 bytes, alignment 8 -> 4424, 5131836 read, 5128192 = 0x4e4000 there) and 1271x1823 (5084 -> 5088, 9275420 vs 0x8d8000), both from 0x1d9bec178; padded copies went instead. Note: 1160 rows of 4424 do not fit in 0x4e4000, so CA's rows are most likely packed at 4420 and Mesa (by the GL rules: alignment 8) reads them 4 bytes a row too far apart: those two pictures may be drawn slanted. (Fix if seen: give Mesa alignment 4 / the packed stride for such uploads.) Same aborts as boot 50 otherwise: SiriTTSSynthesizer, KonaSynthesizer, MacinTalkAUSP, assetsd, AegirPoster (sig 6), unrelated. **Next: `sweetwifi=12`** (same ADT, only the boot-arg): en0 + the station for wifid, Settings > Wi-Fi.
-
-### >>> WI-FI RESTARTED (2026-10-28; user: "lets restart working on the wifi", pointing at AdyaGMD/ios-spes and akshaynexus/iOSPlus10) <<<
-
-The removal (0ba3a3b) is reverted: 0126-0128, wifi/, the tools and docs are back as at abce9d6, so **kernel run 40468819541 (aef75e6) is the kernel** (same patches; it also checks that ath11k.o is linked). What stopped the first attempt was getting the firmware onto the PC: OrangeFox's shell saw `/mnt/sweet-modem/image/qca6390/*` after our mount, but `adb pull` brought nothing back, and a later run printed nothing. **New `tools/pull-wifi-fw.sh`** (iOSPlus10's method, scripts/wifi/extract-fw.sh: firmware from a copy of the modem partition): reads the whole modem partition with `adb exec-out dd` (as sweet-log-pull.sh reads the log, which works for the user) to research/apollo-wifi/modem.img (size checked against `blockdev --getsize64`; reused next time unless FRESH=1), then **`tools/fatcopy.py`** (our FAT12/16/32 reader, long names, read-only; tested on mkfs.vfat FAT16/FAT32 images incl. a fragmented file) takes `image/qca6390/{amss*.bin,m3.bin,regdb*.bin,bd*.elf}` out and writes LISTING.txt; mkadt takes bd_j3sgl.elf (apollo global = J3S gl) by itself. Nothing is mounted on the phone. The phone's listing (user, 2026-10-27): amss20.bin, bd_j1*/bd_j11*/bd_j2s/bd_j3s/bd_j3sgl/bd_j3sin/bd_k11a*/bd_k81*/bd_l3a* .elf, bdwlan.e01..e25 + bdwlan.elf, Data.msc, m3.bin, regdb.bin, regdb_j11.bin; /vendor/etc/wifi/WCNSS_qcom_cfg.ini. ios-spes is WCN3988 (integrated, ICNSS): nothing to take for a PCIe QCA6390. iOSPlus10 (OnePlus 10 Pro, QCA6490 = WCN6855 on PCIe0, the same ath11k family) is at its stage 1 (MHI up to IPCR, untested); its wifi-plan.md board-file rule (bdwlan.eNN by QMI board id; Xiaomi uses its own bd_<project>.elf) agrees with ours. Next: user runs pull + `sweetwifi=11` boot (commands in the chat of 2026-10-28).
-
-### >>> WI-FI, 2026-10-26 evening (user: "lets work on wifi") <<<
-
-**Source:** the Mi 10 (umi) port in JopangJovan/hackios-xnu-kernel-umi `devices/xiaomi-mi-10/` (clone: /home/user/jopangjovan/hackios-xnu-kernel-umi), same SM8250 + QCA6390. Their whole stack: `umi_rpmh.c` (rails) -> `umi_pcie.c` (PCIe0 link) -> `hakios.wifi.c` SMMU context for stream 0x1c01 -> `umi_mhi.c` (BHI/BHIe firmware boot, IPCR channels 20/21) -> QRTR in `umi_wifi.c` -> `hakios.qmi.c`/`hakios.wlfw.c` (firmware handshake) -> Linux 7.0.14 ath11k compiled on FreeBSD 15.1 LinuxKPI + `wifi/lx` (tools/mk-ath11k.sh, one object linked into the kernel; `hakios.lx.c` = its kernel calls) -> `hakios.net.c` (en0) + `hakios.apple80211.c` (wifid's SIOCGA80211/SIOCSA80211 answered in the kernel; join from Settings with `wifi_file=0`) + in-kernel WPA (`lx_wpa.c`). Firmware they use: qca6390/amss20.bin, m3.bin, bd_j1gl.elf (umi's board file), regdb.bin; MAC from boot-arg wifi_mac.
-**Apollo vs umi (checked, Xiaomi kona/apollo DTS in /home/user/micode):** kona-pcie.dtsi pcie0 PHY sequence = umi's table (99 entries identical); PERST 79, CLKREQ 80, WAKE 81, wlan-en 20 (TLMM north 0x0f900000, pinctrl-kona.c); MSI 0x17a10040 SPI 768; iommu stream 0x1c01; same PCIe rails (ldoa9 1.2 V, ldoa5 0.88 V). **Only difference: apollo-sm8250.dtsi `&wlan { vdd-wlan-dig-supply = <&pm8150_s6> }`** (kona/umi: pm8009_s2 = smpf2), so apollo votes smpa4 1.8, smpa6 0.95 (AON + dig), smpa5 1.9, smpc8 1.35 and no smpf2.
-**Stage plan:** (1) **0126 = power, link, SMMU, MHI firmware boot, QRTR** (this). (2) WLFW/QMI handshake (hakios.qmi.c + hakios.wlfw.c; m3.bin, board file, regdb, fixed firmware memory segments). (3) ath11k + LinuxKPI object in CI (mk-ath11k.sh: Linux 7.0.14 + FreeBSD 15.1 src, ~400 MB of downloads, clang + ld64) + hakios.lx.c: scan. (4) en0 + apple80211 + WPA: join from Settings. Multi-day; each stage behind boot-args.
-
-**0126 (built: pending CI) `bsd/dev/sweet_wifi.c` + `sweet_pcie.c/.h` + `sweet_pcie_phy.h` + `sweet_mhi.c/.h` (umi_pcie/umi_mhi renamed, unchanged logic) + `sweet_rpmh.c` changes.** Boot-arg `sweetwifi=N` (default 0 = nothing), thread starts `sweetwifidelay` s (5) after the root mount: 1 read GCC PCIe0 clocks + GPIO 20/21/79/80/81/124; 2 rails (`sweet_rpmh_wifi_power`), wlan-en, PCIe0 clocks/PHY/link Gen2 x1, endpoint ID 0x110117cb, BAR 0x60300000, MHI version/BHI offsets (cold PBL signature accepted), apps SMMU survey; 3 SMMU: first free SMR + lowest unused context (0x15000000, readback = hypervisor's verdict) for stream 0x1c01 with our 3-level tables (IOVA 0xa0000000-0xb0000000, 4K, non-cacheable); 4 WLAON power control, MSI (GIC page as device PTE, data 800), bus mastering (BDF-to-SID route 0x01000100), BHI SBL download (first 512 KiB of /sweet-wifi "amss"); 5 MHI contexts + 3 event rings + M0; 6 BHIe full image + mission mode (`THE WI-FI FIRMWARE RUNS`); 7 IPCR start, QRTR HELLO, poll `sweetwifipoll` ms (5000) logging NEW_SERVER (0x45 = WLFW: `THE WLAN FIRMWARE SERVICE IS UP`). Always ends with PERST + wlan-en low, then the SMMU put back as found; rails stay voted. DMA: kmem_alloc_contig + WCOMB alias (umi's way); a block that is not contiguous (the ~5 MB image) falls back to page-by-page SMMU entries on the cached view, cleaned before the doorbell. All MMIO mapped with ml_io_map_unmappable (kernel_map, not the 8 MiB io_submap). **sweet_rpmh.c:** cmd-db from 0x80860000/0x20000 (kona reserved-memory, proven by sweet_gpu.c) instead of sweet's IMEM locator; idle ACTIVE TCS may carry AMC_EN (restored afterwards); repeated identical cmd-db entries accepted; `rh_send(..., ldo_mode)` (SMPS: voltage + enable only); new `sweet_rpmh_wifi_power()`. **CI run 40381032874 (9a5ec78) FAILED: xnu builds with `-Weverything -Werror`** (makedefs/MakeInc.def USE_WERROR=1, minus its -Wno list: sign-conversion, bad-function-cast, ... are off; declaration-after-statement is a warning only); the copied umi files had 7 -Wcast-align (uint8_t* -> uint32_t* ring element casts; now via `(volatile void *)`) and 1 -Wimplicit-int-conversion (CRC-8 in sweet_pcie_enable_dma). The errors were not readable here (the job log tail is 5000 lines; the Azure log host is blocked), so xnu.yml now tees the build to build.log and a failure step repeats every ` error:` with context at the end. **Local check that matches CI:** clang with the MakeInc.def WARNFLAGS_STD list + `-Wno-unsafe-buffer-usage` (CI's Apple clang 15 lacks it; sweet_gpu.c, which builds, shows the same 19 locally); all 0126 files clean that way. **Run 40382695892 (949dc62)** printed the rest through the new step: `VM_WIMG_IO` / `VM_WIMG_WCOMB` are not visible to BSD code (osfmk/arm/memory_types.h); sweet_wifi.c now defines them like sweet_gpu.c does (0x7 / 0x6). **Tools:** `tools/pull-wifi-fw.sh` (recovery; finds amss*/m3*/bdwlan*/bd_*/regdb*/qca6390 under /vendor/firmware, /vendor/firmware_mnt, /firmware; pulls into research/apollo-wifi/ + found.txt), `mkadt.py --wifi-fw FILE` (/sweet-wifi "amss", 512 KiB..16 MiB).
-**0127 (stage 2, kernel run 40388861270 (4948def) GREEN, incl. the CI-generated ath11k header) = the WLFW handshake, `sweetwifi=8..10`.** `bsd/dev/sweet_qmi.c` + `hakios.qmi.h` + `hakios.qrtr.h` = HackiOS's QMI helpers as the umi port has them (Linux qmi.h interface; host tests tools/qmi-test of the umi repo pass here against Linux 7.0.14's ath11k tables: 56628 checks, also under ASan/UBSan). `sweet_wifi.c`: the QRTR transport of umi_wifi.c (one port, service table from NEW_SERVER/DEL_SERVER/BYE, lookups, RESUME_TX for confirm_rx, requests wait for their reply on the IPCR ring: all on the Wi-Fi thread, MHI polled; the QMI lib unlocks before transport send, so in-send delivery is safe), `sweet_wifi_memory_at` (fixed IOVAs, cached kmem pages cleaned), `sweet_wifi_file` (/sweet-wifi props). `bsd/dev/sweet_wlfw.c` = umi's hakios_wlfw_query: lookup 0x45 v1 instance 1 (QCA6390), ind register (mem request/ready, fw ready, cal done, init done), host cap (wake MSI 813, bdf, m3 + m3 cache, cal_done 0), memory request -> DDR at 0xa1000000 / CAL at 0xa1600000 (stock CNSS), memory ready, target cap (logged: umi had family 0xb, board 0xff, fw 0x1014046e; not enforced here); step 9 regdb (optional) + board (ELF type) in 6 KiB pieces + M3 at 0xa1880000, "init done"; step 10 mode 7 cold-boot calibration, "calibration done"/"ready" within 60 s. Message structs/tables: **generated in CI** (`tools/mk-wlfw-header.py`, xnu.yml step fetches qmi.c/qmi.h/core.c/hw.c/ce.h/htc.h of gregkh/linux v7.0.14 from raw.githubusercontent.com, sha256-pinned, writes dxb/patches/0999-generated-sweet-wlfw-ath11k.patch creating bsd/dev/sweet_wlfw_ath11k.h; BSD-3-Clause-Clear, never in git), included under `#pragma clang diagnostic ignored "-Weverything"`. `mkadt.py --wifi-fw DIR`: amss20.bin|amss.bin -> "amss", m3.bin -> "m3", regdb.bin -> "regdb", the one bdwlan*/bd_*.elf -> "board" (`--wifi-board FILE` if several). All files compile clean locally with MakeInc.def's -Werror flag list (stand-in headers).
-**Boot 51 now uses kernel run 40388861270 with `sweetwifi=10` and `--wifi-fw research/apollo-wifi` (folder: amss + m3 + regdb + board).** Older text: **Test (boot 51+):** in recovery `tools/pull-wifi-fw.sh` (send its output: board file name for stage 2); ADT as boot 50 plus `--wifi-fw research/apollo-wifi/amss20.bin` (or amss.bin); boot-args as boot 50 plus `sweetwifi=7 ufslogsecs=1`; log: `grep -a 'SWEET WIFI\|SWEET RPMH' logs/apollo-bootNN.txt`. Expected milestones: `THE QCA6390 ANSWERS ON PCIe0`, `GOES THROUGH SMMU CONTEXT`, `THE WI-FI FIRMWARE RUNS`, `THE WLAN FIRMWARE SERVICE IS UP`. If the phone hangs, the last SWEET WIFI line names the step. Without --wifi-fw, steps 1-3 still run and step 4 says the firmware is missing.
-
-**0128 (stage 3, kernel run 40466692650 (f28462d) GREEN: the driver step built ath11k.o in 28 s, SWEET_OBJECTS reached the link, kernel 17405712 -> 18018880 bytes; xnu.yml now also fails a run if one of our patches was skipped or the kernel lacks the driver's strings) = the driver: `sweetwifi=11` (ath11k up, scan, down) and `sweetwifi=12` (ath11k up and kept: `en0` for wifid).** Linux 7.0.14's ath11k is compiled unmodified on FreeBSD 15.1's LinuxKPI + `wifi/lx` (HackiOS's layer with the umi QCA6390 `src/`, MIT) into one object by `tools/mk-ath11k.sh`; xnu.yml's new step sparse-clones gregkh/linux v7.0.14 (458c6079) and freebsd-src release/15.1.0 (96841ea0), takes the kernel headers from the series (`tools/xnu-series-file.py`), builds `ath11k.o` for `arm64-apple-macos13.0` (the kernel is built with the macOS SDK: Apple ld refuses mixed platforms) and exports `SWEET_OBJECTS`, which 0128's `makedefs/MakeInc.def` line adds to `LD_KERNEL_ARCHIVES`. Locally (Linux, clang 18, `CHECK_ONLY=1`): 22 objects, 0 stubs, 41 kernel calls, all defined (lx_os_* in `sweet_lx.c`, qmi_* in `sweet_qmi.c`) + 12 libc names XNU has. Kernel side: `sweet_lx.c` (HackiOS hakios.lx.c as umi has it: memory, threads, one lock, firmware by Linux name -> /sweet-wifi props, en0 frame queue, no IRQs), `sweet_sta.c`/`sweet_net.c`/`sweet_apple80211.c`/`SweetWLAN.cpp` (HackiOS station boundary, en0 via ifnet KPI, wifid's SIOCGA80211/SIOCSA80211 answered in the kernel, IO80211Controller/IONetworkInterface registry objects; imported as is under `#pragma clang diagnostic ignored "-Weverything"`), `hakios.{lx,sta,net,say}.h`. `sweet_wifi.c`: radio state kept in statics; `radio_up_locked` (steps 4-7) is reused for ath11k's restart after cold-boot calibration (`sweet_wifi_radio_reset/_boot`, as umi_wifi_radio_reset/_boot); `wifi_mhi_lock` serialises MHI/QRTR (a 1 ms poll thread services the rings while the driver runs), `wifi_map_lock` the SMMU tables; IOVA bump allocator skips 0xa1000000-0xa1900000 for the firmware's fixed regions (`sweet_wifi_firmware_memory`: type 1 DDR <=6 MiB at 0xa1000000 and type 4 CAL <=2.5 MiB at 0xa1600000 cached+cleaned, type 3 M3 <=512 KiB at 0xa1880000 contiguous uncached since the CPU copies m3.bin in); the 64 MiB driver pool is taken at the start of the Wi-Fi thread (`hakios_lx_prepare`); options fixed: wifi_umi=1, wifi_lx=2, wifi_irq=0, wifi_scan=(11), wifi_station=(12), wifi_join=0; MAC from `sweetwifimac` or random; at 12 `en0` + registry entries are made in `sweet_wifi_init` (before wifid) and the radio/SMMU are left up. Our USB Ethernet is `ue0`, no clash. Without the object the kernel still links (weak lx_* in sweet_lx.c say "THE DRIVER IS NOT BUILT IN"). **Test after boot 51 (stages 1-2) works:** `sweetwifi=11` first; log lines to look for: `lx: ... the driver ... IS UP`, the scan list, `IT CAME UP AND SCANNED`; then `sweetwifi=12` and Settings > Wi-Fi. Unknowns: whether a 64 MiB `kmem_alloc_contig` succeeds this early on apollo (log: `the driver's memory and clock: errno`), and HackiOS's `MiniIONetworkStack.cpp` (not ported) may be wanted by configd for en0's network service.
-
-### >>> APOLLO, UPDATE 2026-10-23 (read first) <<<
-
-### >>> NEXT SESSION / FRESH MACHINE (2026-10-25 night handoff) <<<
-
-**2026-10-26 morning (user report): `tools/sweet-root-add.sh` hung while copying the root from the phone** (the adb copy in recovery; cause not known, nothing was written to the phone). The user chose a fresh root instead: `tools/build-ios-root.sh` (IPSW download, build, programs + libs from `sweet-userland/` of userland run 40244681754, flash). That REPLACES the warm root: expect the long first boot (data migration) again; the GPU tests still run and log during it (boot 30 did). Next: boot A (Mesa test) as below, log `logs/apollo-boot33.txt`. Possible fix later: make the copy resumable / chunked.
-
-**Fork survey (2026-10-26, user request): forks of dipa-studio/ios-sweet (~230, ~60 renamed device ports) and oosexgang/hackios-xnu-kernel (~75).** Listed from github.com/.../forks (sorted by stars + renamed ones); cloned read-only to /home/user/<owner>/<repo>. What matters for apollo:
-- **JopangJovan/hackios-xnu-kernel-umi** (HackiOS base: own UEFI loader, iOS 16.5 APFS in RAM; `devices/xiaomi-mi-10/` = Mi 10 umi, SM8250; user-confirmed boot 2026-10-26): Wi-Fi (QCA6390 on PCIe0 + MHI + WLFW + QMI + a Linux 802.11 compat layer `wifi/lx` + apple80211 glue), Bluetooth (QCA6390, htbtfw20.tlv/htnv20.bin), audio (ADSP boot `hakios.adsp.c` 3.4k lines + CS35L41 amps `hakios.speaker.c`), battery level through the ADSP, haptics (AW8697 path `hakios.haptic.c`), cpufreq/thermal, `umi_touch_boost.c`, GPU at 587 MHz, 8 cores. ~26k lines in `overlays/xnu/files/bsd/dev/`. Apollo has the same parts (Xiaomi DTS apollo-sm8250.dtsi: `awinic,aw8697_haptic`, 2x `cirrus,cs35l41`; kona QCA6390; PM8150B fg-gen4 `fg-gen4-batterydata-apollo-sun-5000mah.dtsi`). Different kernel framework from ours (hakios_* helpers), so a port, not a patch drop. Licence: their code MIT/APSL like HackiOS (check per file).
-- **MakrSas/ios-topaz** (573 stars; ios-sweet base like ours, SM6225): `xnu/patches/0092-topaz-direct-mdp-scanout.patch` (+0093 contiguous RAM for scan-out surfaces, 0100 double-buffered kernel frames): AppleCLCD points the MDP VIG0 pipe (SRC0_ADDR +0x14, stride +0x24; their MDP at 0x5e00000) at the iOS surface instead of copying; same SweetFramebuffer.cpp lineage, so it maps onto our code (SM8250 DPU addresses and the pipe ABL uses must be read first). Also Wi-Fi through the modem (WCN3950, not ours), battery gauge (0091). Same open problem: "LaunchServices registers apps but no app extensions".
-- **Gsjsjzhznsz/ios-raphael** (SM8150 + PM8150B like ours): fg-gen4 fuel gauge read for real (SOC/voltage/current, t13), AppleSmartBattery registration (t22), DSI DCS brightness (t14, reverted). New work in Gsjsjzhznsz/hackios-xnu-kernel.
-- Others: ch1tmdgus/ios-v60 (SD865, home + touch only), olzhas0986/ios-munch (SD870, A650 GMU firmware work, behind us on GPU), proshivka/ios-cas (Mi 10 Ultra, not booting), nickstechh/ios-umi7 + JopangJovan/ios-sm8250 (Mi 10 on ios-sweet, untested), mytiantian001/iPadOS-nabu (SD860 iPadOS 16.6.1, no UI yet), leh0726/y2q-iOS (HackiOS copy). Not cloned: the remaining ~50 small device forks (no stars, mostly days old).
-
-**Other ports surveyed (2026-10-26): ry-diffusion/Bergamota (iOS 18.7.8 on Poco F1 / SDM845 / Adreno 630; earlier iOS 16.7.16 20H392 iPhone X like ours, same ios-sweet kernel lineage) and ry-diffusion/Chlorophyll (its Metal driver: AIR -> NIR -> ir3 on Mesa 25.0.7 freedreno).** Clones (read-only): /home/user/ry-diffusion/{bergamota,chlorophyll}. Portable, by value:
-1. **LaunchServices re-seed** (Bergamota docs/EXTENSION_POINTS_2.md, verified on 20H392): lsd seeded its csstore while the catalog was unreadable (all 418 appex ignored) and never re-seeds a seeded+complete store of the same build -> pkd 0 plugins, PosterBoard 0 extensions. Fix: delete `/private/var/mobile/Containers/Data/InternalDaemon/3ED48A87-B795-429E-9BCB-E3502EA1A6EC/Library/Caches/com.apple.LaunchServices-4035-v2.csstore` (+ .syncInterrupted/.error). Prepared: `tools/root-files/ls-rebuild.txt` (removals, xnu 0122). Use if boot 44's migration does not bring the posters/widgets.
-2. **"AMFI"-named MAC policy** (Bergamota xnu/patches/0099-sweet-amfi-named-policy.patch): __mac_syscall("AMFI", 0x60) amfi_interface_query_bootarg_state -> 0x86, other ops ENOPOLICY as before; lsd (catalog) and installd (MIDaemonConfiguration) ask it. Our flag covers lsd's catalog read; installd's query is not covered. Our sweet_amfi.c differs at that hunk (0114), so a re-made patch.
-3. **CommCenter non-cellular job** (Bergamota NOTES.md, iOS 18): without CommCenter SpringBoard's SBTelephonyManager polled com.apple.commcenter.xpc every second (lock-screen wake loop there); fix = put back `com.apple.CommCenter-noncellular` (without `_LimitLoadFromDeviceTree`), remove vmd. Probably behind our Settings > About hang and the blank Phone app (guess). Needs the original job from the IPSW's launchd.plist (Apple file: made on the PC, written through the boot image).
-4. **Scan-out cost** (Bergamota docs/FIXES_KERNEL_SYSTEM.md, patches-11215 0235/0240/0241): CPU copy of an 11 MB frame ~6.5 ms (memcpy + cache clean) capped ~30 fps; GPU copy 1.3 ms; async commits 38.6 fps; earlier MDP QSEED3 scaling + page flipping (sweetfb_hw=1). Our 60 Hz CPU copy is the same cost: input-lag candidate. SM8250 DPU differs in detail.
-5. **freedreno framebuffer-fetch barrier** (Chlorophyll patches/fd6-fb-barrier-reorder.patch, 23 lines, Mesa 25.0.7 = ours): with batch reordering fd6_texture_barrier dropped the FRAMEBUFFER barrier when there was no current batch -> fetch draws read half-written pixels (Control Center blur half missing, timing dependent). Our sgl_vcm uses framebuffer fetch: candidate for the Control Center delay/staleness.
-6. Bigger: SSH over USB CDC-ECM + live kernel log over UDP (docs/SSH_OVER_USB.md; DWC3 on both SoCs, PHY differs); Chlorophyll Metal (iOS 18 arm64e / A630; big port); battery/charger (PMI8998 vs our PM8150B: ideas only); Enxerto bootloader; Bluetooth (ADT bluetooth node + BlueTool stub).
-
-**🎉 BOOT 50 (2026-10-26): WALLPAPERS AND WIDGETS WORK (user: "THE WALLPAPERS AND WIDGETS ARE WORKINGGGG").** Kernel 40348796069 (0124 AMFI 0x60 answer on), ADT `--files-from tools/root-files/files.txt --files-from tools/root-files/jobs-off.txt` (ExtensionKit flag + launchd disabled.plist {fairplayd.H2, bluetoothd}), the LaunchServices store gone since boot 46. So the seeding deadlock of boots 47/48 was the crash-looping fairplayd.H2 (and/or bluetoothd): with them switched off lsd seeded, with the flag every appex registered. Kept on the phone (no need to resend; harmless to keep in the ADT): ExtensionKit.plist, disabled.plist, the rebuilt store. Do NOT use ls-rebuild.txt / migrate-once.txt again. `sweet-root-tweaks.py` now writes the flag and disabled.plist (`extensions()`) for fresh roots. Log `apollo-boot50.txt` pending (About / Phone check). Next: Settings > About and Phone app (may be fixed by the same), then the ports (direct scan-out for input lag: VIG0 at 0x0ae05000 fetches 0x9c000000; battery PM8150B fg-gen4; haptics AW8697), punch-hole clock offset.
-
-**Boot 50 plan (2026-10-26, user: "look for alternate solutions"):** guess for the seeding deadlock (and Settings > About): **fairplayd.H2 crash-looping** (no FairPlay hardware; launchd relaunches it every few seconds, requests queued on its port are never answered: ios-sailfish found locationd and the CoreLocation data migrator blocked that way and removed the job; their root has wallpapers/widgets). LaunchServices' app registration consults FairPlay for each app (guess). boot 48 lsd t7 was in mach_msg from the same framework (0x19c57c558) whose dispatch_sync t1 waits in. launchd.plist edits are refused (boot 46), so: `tools/root-files/jobs-off.txt` writes launchd's override list /private/var/db/com.apple.xpc.launchd/disabled.plist = {com.apple.fairplayd.H2: true, com.apple.bluetoothd: true} (0:0 644; replaces the phone's, contents unknown; undo jobs-on.txt = empty dict). Boot 50: kernel 40348796069, files.txt + jobs-off.txt, sweetsample=SpringBoard,lsd,backboardd. Check: no fairplayd.H2/bluetoothd exec lines, lsd seeding finishes, PosterBoard extensions. Plan B if not: fresh root as ios-sailfish (flag + fairplayd/vmd/diagnostics removed in launchd.plist at build + /private/var/datamigrator/migrate sentinel, no LastSystemVersion: DataMigration registers the appex at the first boot). Symbols: sweet-symbolicate.sh now copies the cache (ipsw followed the absolute links wrongly).
-
-**BOOT 48 (2026-10-26, kernel 40348796069 = 0124 + 0125; files.txt + lists; sweetsample=SpringBoard,lsd,backboardd; log `apollo-boot48.txt`).** Still at the Apple logo (3 swaps). **Display probe:** VIG0 fetches the boot framebuffer 0x9c000000 1080x2400 stride 4320 format 0x237ff; CTL0 layer0 0x1000005; INTF1 hsync period 12, vsync period 1117480, engine-enable reads 0, **72 frames in 500 ms = the panel already refreshes at 144 Hz** (iOS's 60 Hz and our copy are the limits, not the panel). Lists: no LaunchServices file in InternalDaemon/*/Library/Caches; /private/var/db/com.apple.xpc.launchd has config/, disabled.plist, disabled.migrated (launchd's override list exists: the way to switch jobs off). **Samples (5, ~8 min apart, identical):** SpringBoard t0 = the boot 29/30 stack (pc 0x1c2611ad0 semaphore, 0x181c897b8 ... 0x1f0bf8c64 0x18dd4f0f4: waiting in the system-shell check-in that backboardd holds until boot work is done); lsd t1 = __ulock_wait-like syscall 0x1c2610fac <- libdispatch 0x18db67d24/0x18db68360 <- 0x19c57c4bc ... recursive 0x19c5566c8 ... <- 0x1b11b9f10/0x1b11ba1fc (InstalledContentLibrary range per Bergamota: the seeding scan), lsd t3 dispatch semaphore wait <- CF/Foundation frames; backboardd t0 mach_msg <- main+0x9e40. = **LaunchServices seeding deadlocks** (with the ExtensionKit flag; boot 47 without 0124 the same). installd never starts. Unnamed (cache on the PC): `tools/sweet-symbolicate.sh LOG` (new: mounts the root image, links the dyld cache into research/dsc, runs sweet-crash.py --last; needs ipsw). **Boot 49 (recovery + test):** ExtensionKit.plist removed (--delete, files.txt left out), sweetamfistate=0: seeding as at the first boot (extensions dropped) should finish -> lock screen; if so the deadlock is in registering the extensions.
-
-**BOOT 46/47 (2026-10-26).** Boot 46 (kernel 40344402691 + bridge 40342956940; ADT files.txt + ls-rebuild.txt (wildcards) + research/launchd/launchd.txt from launchd-edit.py: ReportCrash, aggregated(.addaily), bluetoothd, fairplayd.H2, spindump, tailspind, vmd removed, 524 jobs left): **panic: initproc exited, exit reason namespace 7 subcode 0x1 "No service cache handshake structure not initialized"** (launchd_cache_loader did not hand launchd a cache: the written launchd.plist was refused, or the write is wrong for it; open). The pulled log was still boot 45's (boot 46 panicked before the first 10 s log flush; boot-arg ufslogsecs=1 from now on). Boot 47 (kernel 40344402691; launchd-undo.txt + files.txt + ls-rebuild.txt + ufslogsecs=1; log `apollo-boot47.txt`): original launchd.plist written back (795526 bytes, 0:80 644), launchd_cache_loader "Using unsecure cache ... Trying to send bytes to launchd: 2819 16384 ... Cache sent to launchd successfully" = **the write path is fine, boot 46's edited plist was refused for its content** (cause open; next: launchd's disabled.plist instead). ls-rebuild lists: **0 com.apple.LaunchServices* files** in InternalDaemon/*/Library/Caches, containers/Data/System/*/Library/Caches, mobile/Library/Caches (so boot 46 most likely removed the store before its panic). Then: SpringBoard, lsd, pkd start, backboardd loads the bridge (texture functions ours), only 4 swaps (the logo), **SpringBoard prints nothing, no PosterBoard, ~13 min at the Apple logo** (boot 45, same root with the store: lock screen, 1000+ swaps, PosterBoard). Guess: SpringBoard waits for LaunchServices seeding, which does not finish (Bergamota's seed took ~1 min; per-app inspection every 100 ms). installd never exec'd (also not in 45). The sampler was set to Preferences/MobilePhone (not running): no samples. Next (boot 48): kernel 40348796069 (0124: AMFI 0x60 answered, which lsd's MIDaemonConfiguration asks during seeding; 0125 display probe), sweetsample=SpringBoard,lsd,backboardd, lists of LaunchServices files and /private/var/db/com.apple.xpc.launchd, 20 min wait. **Kernel run 40348796069 (9dd131b) green.** Asked the user for a plistlib round-trip check of the original (`dumps(loads(r)) == r`). Next approach for the jobs (if the write is fine): launchd's own override list /private/var/db/com.apple.xpc.launchd/disabled.plist instead of launchd.plist (guess: honoured on iOS).
-**Kernel 0124/0125 (building):** 0124 the existing "AMFI"-named policy (0114, dyld 0x5a) also answers 0x60 amfi_interface_query_bootarg_state with 0x86 (Bergamota 0099: lsd's catalog and installd's MIDaemonConfiguration ask it; boot-arg sweetamfistate=0 = ENOPOLICY as before). 0125 read-only display probe in AppleCLCD::start: SSPP VIG0-3/DMA0-3 (src addr/size/stride/format, marks the one fetching the boot framebuffer), CTL0-5, INTF0-3 timing + frame counts over 500 ms (= refresh rate); sweetfb_probe=2 adds the apps SMMU (0x15000000) stream matches for display SIDs 0x800-0x8ff. Groundwork for topaz-style direct scan-out (pool at 0xb0000000: mkadt notes everything from 0xb0000000 is above the carve-outs) and 120 Hz.
-
-**BOOT 45 (2026-10-26, kernel 40328531291, ADT files.txt + migrate-undo.txt + ls-rebuild.txt; log `apollo-boot45.txt`).** User: "nothing changed". Log: migration undone (sentinel removed, LastSystemVersion back, ExtensionKit flag rewritten), but Bergamota's csstore path `.../InternalDaemon/3ED48A87-B795-429E-9BCB-E3502EA1A6EC/...` is **not there** on apollo (error 2): the container UUID is made on each phone (Bergamota's was from their own pulled root), so LaunchServices kept its old database; still no poster/widget extension process (lsd, pkd, PosterBoard run). One sample of Preferences (pid 252, About open): main thread in mach_msg2_trap (unslid 0x1c2611030) <- mach_msg2_internal <- mach_msg <- 0x18db6a308 / 0x18db6a694 <- 0x1d1bee0ec <- 0x18120c224 <- CFRunLoop frames 0x1811a5cb0..: a synchronous request from a main-queue block waiting for an answer (frames not named: the cache is only on the user's PC). Guess: Bluetooth address via a bluetoothd that crash-loops every ~6 s (queued requests never answered); no MobilePhone sample (opened too late or not at all). **Next (boot 46):** xnu **0123** (sweet_files.c: `listN` prints matches into the log, `deleteN`/`listN` take one '*' per component (3 at most; VNOP_READDIR extended entries, static buffers, 32 names a level, 64 actions a path; '*' removals only of regular files); tested on this machine against a real tree with host stand-ins for vnode_open/VNOP_READDIR/unlink1); `tools/root-files/ls-rebuild.txt` now lists and removes `.../InternalDaemon/*/Library/Caches/com.apple.LaunchServices-*.csstore` (+ /private/var/containers/Data/System/*, /private/var/mobile/Library/Caches); `tools/launchd-edit.py ROOT OUT` (PC, from the mounted root image) writes launchd.plist without fairplayd.H2, bluetoothd, vmd, ReportCrash, spindump, tailspind, aggregated(.addaily) (ios-sailfish's list + bluetoothd) plus launchd.txt / launchd-undo.txt; mkadt.py: `?PATH` / --list lines, '*' in -/? lines, prefix /System/Library/xpc/. **Builds: kernel run 40344402691 (b8617cf), userland run 40342956940 (be585ce, quieter bridge), both green.** Boot 46 ADT: `--file libsweet-gl` + files.txt + ls-rebuild.txt + research/launchd/launchd.txt (made by launchd-edit.py on the PC); cmdline as boot 45.
-
-**BOOT 44 (2026-10-26, kernel run 40328531291, ADT files.txt + migrate-once.txt).** DataMigration ran with a progress bar (~90% quickly, then crawling, then "stuck" a few pixels short of full); user stopped waiting. **Boot 44 log** (`apollo-boot44.txt`, 4 MiB ring wrapped: only swaps 46000-193000 = the last ~41 min, all progress UI at ~60 Hz): nothing from datamigrator survived; bridge statistics filled the ring (~16 lines/s: frame line every 20 frames + a 45-line summary every 200); bluetoothd and fairplayd.H2 relaunched 412 times each (crash loop every ~6 s: CPU for nothing; ios-sailfish removes fairplayd.H2). Bergamota NOTES (sweet, boot 0055n): the migration bar reached 99% in ~30 min, then crawled; one full run took ~60 min on 1 CPU. So boot 44 was probably in that last stretch, not stuck (guess). Fix: eagl.c logs every 20 frames / summary every 200 only for the first 2000 frames, then every 1200 / 3600. Next root change (launchd.plist through the boot image, no kernel build): CommCenter non-cellular job back, fairplayd.H2 and bluetoothd jobs out.
-**Boot 45 plan:** pull boot 44's log first (`apollo-boot44.txt`: what the migration was doing), then same kernel with `--files-from tools/root-files/files.txt --files-from tools/root-files/migrate-undo.txt --files-from tools/root-files/ls-rebuild.txt` (migration off again: LastSystemVersion back, sentinel removed; LaunchServices database removed so lsd re-seeds with the ExtensionKit catalog readable = Bergamota's fix) and cmdline + `sweetsample=Preferences,MobilePhone` and `Preferences,MobilePhone` in sweetnull (where Settings > About and the Phone app hang).
-
-**BOOT 43 (2026-10-26, kernel 40325209065 + userland 40325209030; log `apollo-boot43.txt`).** User: "the blur worked on everything" (Control Center, App Library, Spotlight, lock screen clock), "a little delay on the blurred wifi and bluetooth icons in control center" (guess: the vibrant program compiled on first use); lock screen black, widgets all "Waiting...". Log: `SWEET FILES: /private/var/preferences/FeatureFlags/Domain: folder made` (FeatureFlags existed), `ExtensionKit.plist: 280 bytes written (error 0)` (0121 works); no shader compile errors; still no poster/widget extension process (exec list: only diagnosticextensionsd, PosterBoard). As feared: the extensions were turned down when they were registered, and only DataMigration registers them (ios-sailfish: LaunchServices had 1 of 524 appex without it); our root skips it (LastSystemVersion). **Next (user's choice, long boot):** run DataMigration once with the flag in place: `tools/root-files/migrate-once.txt` = ByHost com.apple.migration.<A9683613-3704-53F2-95D0-98A8FB574E78 upper+lower>.plist {} and plain com.apple.migration.plist without LastSystemVersion (501:501 0600), sentinel /private/var/datamigrator/migrate (empty, 501:501 0644, as ios-sailfish); `migrate-undo.txt` puts LastSystemVersion back and removes the sentinel. Needs xnu **0122**: sweet_files.c takes any absolute path without ".." (mkadt.py FILE_PREFIXES decides: /usr/local/, /Library/Wallpaper/, /private/var/), optional "ownerN" (uid, gid, mode; folders made on the way get the owner; set with vnode_setattr also on existing files), "deleteN" (unlink1, before the writes); mkadt list lines `DEST=LOCAL [UID:GID:MODE]`, `-DEST`, `--delete DEST`. So later settings need no kernel build. **Kernel run 40328531291 (commit 0cc1a84) green.** Boot 44 plan: that kernel, bridge as on the phone (no --file needed), ADT `--files-from tools/root-files/files.txt --files-from tools/root-files/migrate-once.txt`, boot 43 cmdline + `com.apple.datamigrator` in sweetnull; expect a long Apple-logo wait; the boot after that must leave migrate-once.txt out.
-
-**BOOT 42 (2026-10-26, kernel 40315383351 + userland 40322689741; log `apollo-boot42.txt` 5595 lines; 4 photos).** Texture functions found and installed: `tex_fragment_shaders at 0x1d5b48a10`, uniform switch `less 0x11 (34 cases) at 0x18855e1e4: color_matrix case 0, minmax_dir case 149 (0x95), default 0xde` (= ios-sailfish's values, iPhone X cache 0x4000 further on), 0x2d/0x14/0x26/0x27 "ours". Photos: Spotlight results now on a dark blur (fixed); App Library plates dark and translucent; lock screen now a pale lavender plate with a striped clock (was red); "Add New Wallpaper" still empty. Log: exactly one shader fails, the sgl_vcm one (`A single interface variable cannot be declared as both input and output`): it reads gl_LastFragData only through our inserted function, so CoreAnimation never put `#extension GL_EXT_shader_framebuffer_fetch : require` in it and our `inout` output is illegal; its program does not link and every glUseProgram of it fails (45x error 0x502): vibrancy (Control Center toggles, lock-screen clock, probably the lock screen plate). **Fix (userland):** my_glShaderSource adds the extension line when the text reads gl_LastFragData and has none (glslang reproduces the error without it; with it the text is the form our own vibrant program uses). **PosterBoard:** runs, no crash, but no poster extension process was ever started (no Collections/Emoji/... in the exec list): ios-sailfish's sweet-root-tweaks.py: the ExtensionKit feature flag enforce_xpc_cache_code_signing must be off, else installd rejects every app extension ("does not correspond to a known extension point": extensions.plist is trusted through a detached .sig against trust caches we lack) -> no wallpapers, widgets stuck at "Waiting..." (ours too). Our root never had it. **Fix:** xnu **0121** (vfs_syscalls.c sweet_kernel_mkdir = mkdir1at(kernel ctx, UIO_SYSSPACE); sweet_files.c: prefix /private/var/preferences/FeatureFlags/, missing folders made 0755 on ENOENT) + `tools/root-files/files.txt` (-> /private/var/preferences/FeatureFlags/Domain/ExtensionKit.plist {enforce_xpc_cache_code_signing: {Enabled: false}}) via `mkadt.py --files-from tools/root-files/files.txt`. Open question: the extensions were turned down when LaunchServices built its database at the first boot; whether they get registered now without a new database or data migration is unknown (ios-sailfish: skipping DataMigration left LaunchServices with 1 of 524 appex; our root skips it via LastSystemVersion). If the posters still do not start: make LaunchServices rebuild, or let DataMigration run once. **Builds (commit a7a0aa5): kernel run 40325209065, userland run 40325209030, both green.** Boot 43 = those + ADT `--file /usr/local/lib/libsweet-gl.dylib=... --files-from tools/root-files/files.txt`, boot 42 cmdline. Look for: `SWEET FILES: /private/var/preferences/FeatureFlags/Domain/ExtensionKit.plist: 280 bytes written (error 0)` (and `folder made` lines), no `A SHADER DOES NOT COMPILE`, poster extension processes in the exec list.
-
-**BOOT 41 (2026-10-26, kernel run 40315383351 + userland 40313942996, ADT with libsweet-gl + wallpaper files-1.txt; log `apollo-boot41.txt` 6792 lines; 5 photos).** Observed: user: touch improved, "nothing else is solved": lock screen still the red gradient; "Add New Wallpaper" sheet empty (pale lavender); Control Center toggles and Spotlight platters still pale lavender (no materials). Log: `SWEET FILES:` all 57 files written, error 0 (libsweet-gl 563952 bytes; list 1 = Clownfish (375w/393w/430w) + iOS_16 WWDC_2022 (375w/393w), 0644): **0120 works**. `SWEET TOUCH: in the first 30 s of reports: 0 edges latched, 7500 reads`: the TLMM latch (0119) never latched (config wrong or the detector needs the summary/enable path); touch is better only because with no edge it reads every look (4 ms). **`sweet-gl: texture functions: not the QuartzCore they were written for; left alone`**: ios-sailfish's addresses are for the iPhone 8 IPSW's cache (their README: iPhone_4.7_P3_16.7.16_20H392); ours is the iPhone X's, laid out differently, so no blur/vibrancy/colour-matrix functions; probably also why the wallpaper layers do not show (the layered wallpapers tint layers with colour matrices; guess). No backboardd crash; no 1125x2436 image textures from the poster seen. **Fix (userland only):** eagl.c finds both places at run time in the loaded QuartzCore: tex_fragment_shaders = the data word pointing at "colorMatrix4x4Bias(s0)" (entry 0x13; entries 0..0x2d NULL or QuartzCore strings); the uniform switch = a `br` fed by a byte jump table (adrp/add or adr table; ldrb; adr first case; add lsl #2) after `sub wI, wF, #bias` (bias <= 0x13), whose case targets load "color_matrix" (must be function 0x13's case) and "minmax_dir" (adrp/add or adr within 32 instructions); default = commonest byte. Logs `sweet-gl: texture functions: tex_fragment_shaders at ...` and `a switch on the function less ...` with unslid addresses. Tested on this machine against a clang 18 / ld64.lld iOS dylib with such a switch (adr+nop LOH form, adrp+add form, -Os, lowest case 0x12): finds table and switch. The api.ipsw.me / Apple CDN are blocked from the agent container, so the real cache could not be inspected here. **Userland run 40322689741 (green, commit 2053512).** Boot 42 = same kernel (40315383351) and cmdline as boot 41; ADT with `--file /usr/local/lib/libsweet-gl.dylib=...` (+ `--files-from research/wallpaper/files-2.txt` if that list exists). Look for: `sweet-gl: texture functions: ...` lines and `texture function 0x2d = sgl_vcm(s0) (uniform case ...): ours`.
-
-**BOOT 41 plan (2026-10-26): kernel run 40315383351 (green; commit 2f26de0 = 0119 touch latch + 0120 files incl. /Library/Wallpaper/) + userland run 40313942996 (libsweet-gl with the texture functions = blur).** No root flash: the warm root stays. ADT = boot-40 args + `--file /usr/local/lib/libsweet-gl.dylib=sweet-userland/lib/libsweet-gl.dylib --files-from research/wallpaper/files-1.txt` (after `tools/wallpaper-files.py /mnt/iosroot research/wallpaper` on the PC); cmdline = boot 40's (sweetfb_hz=60 sweetgpu=22 sweetgpukeep=1 sweetnull=backboardd,SpringBoard,sweet-gpu-test,sweet-gl-test sweetinject=...). Look for in the log: `SWEET FILES:` (each file written, error 0), `SWEET TOUCH: in the first 30 s of reports: N edges latched` (N > 0 = the latch works), `sweet-gl: texture function 0x.. = ...: ours`. Fallbacks: gltexfns=0 (blur table writes off), sweetfiles=0 (no file writes). If wallpaper-files.py made more than one list and the lock screen is still red, the next boot carries files-2.txt (and so on).
-
-**Lock-screen wallpaper (PosterBoard red gradient) fix (2026-10-26, untested):** the stock layered wallpapers' layers are HEIC (`/Library/Wallpaper/Collections/*/Wallpapers/*.wallpaper/*.ca/assets/*.HEIC`), which need the A11's hardware HEVC decoder: only the background gradient draws (ios-sailfish saw the same, plain blue). As ios-sailfish's wallpaper-heic2png.sh: each HEIC gets a PNG twin, main.caml names the PNG. Without reflashing the warm root: `tools/wallpaper-files.py ROOT OUT [--only TEXT]` (on the PC, ROOT = `research/ios-root/ios16-root.img` mounted read-only; heif-convert from libheif-examples, 16-bit output made 8-bit RGBA with ImageMagick) writes the PNGs + edited main.caml files and `OUT/files-N.txt` lists (<= 40 MiB, <= 60 files each); `mkadt.py --files-from OUT/files-1.txt` carries one list in the boot image; xnu **0120** (amended before its first green build: allowed prefixes /usr/local/ (mode 0755) and /Library/Wallpaper/ (0644), no strstr: the first push, kernel run 40313482326, failed on strstr's implicit declaration) writes them before launchd; they stay, so further lists can follow on later boots. Unknown: how big the layers are (the script prints MiB per wallpaper), whether PosterBoard keeps a cached snapshot of the red poster (if the lock screen stays red: long-press it and pick the wallpaper again).
-
-**Blur/materials fix (2026-10-26, userland, untested):** our eagl.c (HackiOS's) has stand-ins for the GL renderer's missing texture functions (vibrant colour matrix, variable blur), but they only run if CA thinks the functions exist; HackiOS made it think so from src/inject.c (CA vtable hook, iOS 16.5 addresses), which we never ported. So CA dropped those layers: flat plates. Now eagl.c `install_texture_functions()` does ios-sailfish's fix: CA's tex_fragment_shaders (unslid 0x1d5b44a10) entries 0x2d/0x14/0x26/0x27 -> "sgl_vcm(s0)", "sgl_cm4(s0)", "sgl_nop()", "sgl_vblur(s1)", and create_shader's uniform switch bytes (0x18855a1e4 - 0x11, a QuartzCore text page, VM_PROT_COPY) to 0 / 0x95; verified first (table[0x13] == "colorMatrix4x4Bias(s0)", cases[0x13] == 0, our entries NULL / 0xde) else left alone; `my_glShaderSource()` inserts the sgl_ function text before main() (texfn_insert(), our 3.00 dialect). Boot-arg gltexfns=0 turns it off. Log lines: `sweet-gl: texture function 0x2d = sgl_vcm(s0): ours` (or "not the QuartzCore ...").
-
-**BOOT 40 (2026-10-26, kernel 0117/0118 run 40309313293 + sweetfb_hz=60; root = the warm boot-37 root, first boot done; log `apollo-boot40.txt` 7591 lines; 5 photos).** Observed (photos): **home screen icons, dock (Phone, Safari, Messages, Music), Settings chevrons, Spotlight results with app icons, keyboard** all render (0117 works). Still: material/blur backgrounds come out as flat pale (lavender-white) platters (Spotlight results, widget placeholders, Today view, App Library?), widgets "Waiting..."; user: noticeably smoother but **input lag**, **touches sometimes not registered**, wants **120 Hz**. Log: 0 GL errors, no backboardd crash (mediaserverd x2, assetsd, driverkitd); bridge `after 2800 frames: ... 8500 us a frame, of which 1613 handing on, 889 waiting` (0118 cut the wait from ~5 ms to <1 ms); 930 empty render textures up to 3088x3088 (blur passes run). **Touch cause found:** sweet_touch.c polled every 10 ms and read a report only while the IRQ line was high or every 6th poll (60 ms); the NT36675 signals with a short rising pulse, so reports were mostly read every 60 ms and quick taps lost. **Fix: xnu 0119** latches the pulse in the TLMM GPIO 39 interrupt detector (intr_cfg 0x8: raw status + rising edge + target APPS, enable off; status 0xc polled and cleared) every sweettouchpoll ms (4); reads every look until the first latched edge, then on each edge and at least every 12 looks; logs edges/reads after 30 s. **Deploying userland without losing the warm root: xnu 0120** (bsd/dev/sweet_files.c, called in bsdinit_task before load_init_program) writes the files of ADT node /sweet-files ("fileN" = path NUL contents, /usr/local/ only, mode 0755) onto the root; `mkadt.py --file /usr/local/lib/X=LOCAL`. So a bridge/Mesa update = new ADT + boot image + fastboot boot (no recovery, no flash). Blur: ios-sailfish (same 20H392 cache as ours: A11) patches CA's GLES tex_fragment_shaders table for the functions the GL renderer lacks (0x2d vibrant colour matrix, 0x14 colour matrix, 0x26/0x27 variable masked blur) in tools/sweetgl/eagl.c; next to port. 120 Hz: needs DSI/panel/MDP mode switching (not done anywhere yet); first measure the rate ABL left.
-
-**🎉🎉 BOOT 39 (2026-10-26): THE WHOLE iOS GUI DRAWN BY THE GPU** (same boot image as boot 38: kernel 0116 + bridge; root = the boot-37 --reuse root, its first boot finished during this boot; the user did NOT do the padded --reuse flash, so sweet-push is not usable yet; log `apollo-boot39.txt` 5994 lines; 4 photos). Observed (photos): lock screen (red gradient wallpaper, clock/date right), home screen with the **stock apps** (FaceTime, Calendar, Photos, Mail, Notes, Reminders, Clock, News, TV, Podcasts, App Store, Maps, Health, Wallet, Settings: the staged_system_apps move works) but **no icons** (labels only), widgets "Waiting..." with pale boxes, dock empty with a red "!" badge; Settings and General render with their row icons, the nav-bar back chevron is missing; "performance is poor" (user). Log: no backboardd crash; `-texImageIOSurface: surface N ('' 180 x 180 ...)` = icons; all those surfaces are created BY backboardd with `fmt 0x0 ... keys 8` (180x180 icons, 28x28 / 6x6 / 23x23 glyphs, 72x72, 256x1 colour tables) = CA making surfaces around its own image bitmaps (IOSurfaceAddress), which our kernel ignored (new zeroed memory) -> every such image transparent. Bridge frame times on the home screen: ~800 GL calls, 160 draws, ~700 triangles, 13-18 ms a frame in backboardd (of which ~3-5 ms waiting for the GPU: glFinish every frame, SweetWaitsForGPU not set). **Big performance cause: the panel copy runs at sweetfb_hz default 10 Hz** (SweetFramebuffer.cpp, `hz = 10`). Other crashes: PosterBoard once (sig 5, Swift trap; lock-screen poster -> probably the red gradient; ios-sailfish converts the stock wallpapers' HEIC to PNG at root build: no HW decoder), assetsd + activityawardsd (sig 6), driverkitd jetsam. **Fixes:** xnu **0117** IOSurfaceAddress = the creator's own pages (withAddressRange + prepare; read-only fallback mapped read-only; cache push for GPU import of such surfaces), from ios-sailfish 0157/0158; xnu **0118** AppleCLCD sets "SweetWaitsForGPU" (present() already waits for GPU-drawn surfaces since 0114), so the bridge stops glFinish()ing (boot-arg glwait=1 restores); boot-arg **sweetfb_hz=60** (commit 56baceb, xnu run 40309313293 green). All kernel/boot-arg: no root flash.
-
-**🎉 BOOT 38 (2026-10-26): THE APPLE LOGO SHOWS WITH THE COREANIMATION BRIDGE (user report, "THE APPLE LOGO SHOWED UPPPP").** Kernel 0116 (xnu run 40302361410: IOSurface sel 6/7 refused), same root as boot 37 (userland run 40298759973, sRGB ADT, CA deep framebuffer off), boot-arg sweetinject=/usr/local/lib/libsweet-ca.dylib:backboardd. Before 0116 backboardd crash-looped and the screen stayed dark. Not yet confirmed from the log that the frames went through Mesa (expect attachImage BGRA lines, SWEET FB swaps, no CRASH backboardd): pull it as logs/apollo-boot38.txt. Next: the root's first boot (data migration, hours) with the bridge on, then lock screen / home screen / stock apps.
-
-**Boot 38 log (`apollo-boot38.txt`, 2155 lines) confirms it:** `sweet-ca: SweetGPU is there (waited 10.6 s)`, screen surface BGRA, `-attachImage: texture 1 is IOSurface 2 ('BGRA' 1125 x 2436, 4608 bytes a row): a texture, copied into its memory by the GPU`, sel 6 now refused -> CA uploads the logo itself (`a new kind of texture: filled ... 194 x 237`), `frame 1: 136 GL calls, 4 draws ... 60209 us`, frames 2-5 ~3-4 ms each, `SWEET FB: swap 3..6` of the BGRA surfaces; then idle (static logo). No backboardd crash (only the old driverkitd jetsam). datamigrator running, SpringBoard t0 in the same first-boot wait as boots 29/30. **Plan:** one `build-ios-root.sh --reuse` now (the first boot is not done, nothing to lose) so the root has the padded libraries + block maps; then the long first boot with the bridge on; after that, bridge/Mesa fixes go on with `sweet-push.sh` and the warm root stays.
-
-**Fast library updates (2026-10-26, after ios-sailfish's tools/sweetgl/push.sh):** `tools/sweet-root-install.sh` now installs libsweet-gl, libsweet-ca and libOSMesa padded to 64 MiB (above HFS+'s on-the-fly defrag / hot-file sizes, so the blocks do not move) and records their block runs with `tools/sweet-extents.py` (FIBMAP on the loop-mounted image, each run read back from the loop device and compared) in `research/ios-root/push/NAME.extents` + `NAME.onphone` (sha256 of the 64 MiB as installed / last pushed). `tools/sweet-push.sh` (recovery) checks HFS+ header + creation date, Mach-O magic at the first run and the whole 64 MiB == .onphone, then dd's the new padded build over the runs, drops caches, reads back and compares. Tested here on an ext4 loop image with a stand-in adb (write/readback, stale map, wrong volume, no Mach-O, answer no). Takes effect for roots built/--reused from this version on (the phone's current root has no padded libs).
-
-**BOOT 37 (2026-10-26, ADT with sRGB display + root with the CA deep-framebuffer prefs + userland run 40298759973, kernel 0115; full log `apollo-boot37.txt`; user: no Apple logo).** Observed: the screen surface is now `fmt 0x42475241` (BGRA) 1125x2436 bpr 4608 (the sRGB/prefs change works), `-attachImage: texture 1 is IOSurface 2 ('BGRA' 1125 x 2436, 4608 bytes a row): a texture, copied into its memory by the GPU` (mirror path), shaders compile, then `SWEET SURF: backboardd sel 6` (first call) and the SAME crash: pc unslid 0x1d1b01e70, far 0x30 (crash loop, 4+). So 'b3a8' was not the crash. **Cause (from ios-sailfish 0152, verbatim situation):** IOSurfaceRootUserClient sel 6/7 = wrap a client's image / memory (CA's GL renderer wraps its bitmaps); our kernel's default branch answered success with zeroed outputs, the framework made an IOSurface with no memory and CA read through it. **Fix: xnu 0116** refuses sel 6/7 (kIOReturnUnsupported): the framework returns NULL and CA uploads the image instead. Kernel only: no root reflash (commit 238a917, xnu run 40302361410 green). GPU in boot 37 fine (no CP faults). Follow-up if images are blank: ios-sailfish 0157/0158 (IOSurfaceAddress in create props = the creator's own memory, wired; our kernel ignores the key and hands out zeroed memory).
-
-**BOOT 36 (2026-10-26, kernel 0115 run 40294365288 + userland run 40294365297, bridge on; full log uploaded `apollo-boot36.txt`, 2762 lines).** Observed: `SWEET SURF: backboardd create id 2 1125x2436 fmt 0x62336138 bpe 4 bpr 4544 planes 2 size 13893632 keys 10`; the bridge now takes it (`-attachImage: texture 1 is IOSurface 2 ('b3a8' 1125 x 2436, 0 bytes a row): a copy`), CA compiles its first two shaders, then IOSurface selector 6 (first ever call; our kernel answers it with zeros) and `CRASH backboardd sig 11 ... far 0x30`, pc unslid 0x1d1b01e70, lr 0x1a3983ffc, bt 0x18833765c 0x18835538c 0x1884088cc ... (same pc as boot 35); crash loop. "0 bytes a row": IOSurface.framework's IOSurfaceGetBytesPerRowOfPlane(0) = 0 although the kernel laid plane 0 out with 4544 (computed: plane 0 bpr 4544 offset 0, plane 1 bpr 1152 offset 11075584; total 13893632 matches): the plane descriptions at lock result + 0x68 + i*0x80 (0046) are not where the framework reads them (width/height/bpe of plane 0 did read right; guess: offset and bytesPerRow swapped). Not symbolicated. **Other ports (user, 2026-10-26):** NWylynko/ios-flame (Pixel 4, Metal via Turnip) HANDOFF.md: global prefs **CAEnableDeepFramebuffer=NO** (else the framebuffer is 'b3a8' and CA renders nothing) + CAEnableFramebufferCompression/CAEnableIOSurfaceCompression; its kernel 0104 sums planar bytes-per-row (CA: "unexpected bytes-per-row value of 4544, expected at least 5625" for 'b3a8'). joranv1/ios-sailfish (GL bridge like ours) mkadt.py: /product display-gamut + artwork-display-gamut "sRGB" instead of "P3" (deep-colour b3a8/w30r snapshots, white backgrounds in the CPU renderer). **Done (this commit):** mkadt.py writes sRGB for both (`--p3` keeps P3; rebuild the ADT); sweet-root-tweaks.py sets the three CA prefs false in mobile's and root's .GlobalPreferences; eagl.c: 'b3a8' plane 0 from the surface's own base/row (not the plane accessors) and `say_planes()` logs every accessor for planar surfaces (to find the framework's plane layout). Kernel unchanged (0115 build stays). Commit 5de7bf3, userland run 40298759973 green.
-
-**BOOT 35 (2026-10-26, boot B = boot 34 + `sweetinject=/usr/local/lib/libsweet-ca.dylib:backboardd`, first boot still pending; user pasted the grep).** Observed: `sweet-ca: SweetGPU is there (waited 10.7 s)`, libsweet-gl loads, `8 of 8 methods of EAGLContext are ours`, `an OpenGL ES 3 context for CoreAnimation ... OpenGL ES 3.2 Mesa 25.0.7; FD650` (CA queries extensions, max texture 16384, etc.). Then `-attachImage: target 0xde1, texture 1, an IOSurface of 'b3a8': not done` -> `glDrawElements: error 0x506` (incomplete framebuffer) -> `CRASH backboardd sig 11 ... far 0x30` (pc in the shared cache, QuartzCore range, guess) -> launchd restarts backboardd, same again (4+ times; crash loop). 'b3a8' = kCVPixelFormatType_30RGBLE_8A_BiPlanar (WebKit IOSurface.mm: 2 planes, 4 + 1 bytes per element): with a GL renderer CA draws the iPhone X screen in it; in software mode (boot 33 log) the display surfaces are 'BGRA' 1125x2436 bpr 4608. HackiOS's eagl.c also only takes 'BGRA'/0. Fix (this commit): eagl.c attachImage takes 'b3a8' (2 planes, plane 0 4 bytes/element, same size), draws it as an 8-bit BGRA texture and reads the frame back into plane 0 as BGRA bytes (CPU path: no mirror/shared for it; plane-aware base/row in target_to_surface and glshow; commit e8cb63a, CI green: xnu 40294365288, userland 40294365297); xnu 0115: the IOMFB swap copy reads a planar surface's plane 0 with its own offset/row/bpe. Deliberate inconsistency: the surface says 10-bit, holds 8-bit BGRA; only our kernel reads it. Untested.
-
-**🎉 BOOT 34 (2026-10-26): MESA DRAWS WITH THE GPU.** Same boot image as boot 33; root = `build-ios-root.sh --reuse` with userland run 40290372833 (gl-test memory-limit fix); first boot of the root still not finished (log pulled ~5 min in, user pasted the grep). Observed: `sweet-gl-test: memory limit 6 MB -> -1 MB` (launchd's default for our job was 6 MB; -1 = system-wide limit only); `freedreno; FD650; OpenGL ES 3.2 Mesa 25.0.7 (the GPU)`; first frame 489339 us (shader compiles), corner 26 26 51 255, red point 213 22 20, green 22 213 20, blue 14 15 226, 17086 of 65536 pixels in the triangle (26 %); `100 frames of 256 x 256, 215 us each ... error 0: MESA DRAWS WITH THE GPU`. Then at teardown Mesa's `os_same_file_description couldn't determine if two DRM fds reference the same file description. (Operation timed out) ... isn't the case` (harmless warning: no kcmp on Darwin). sweet-gpu-test passes (80 us/submission). driverkitd jetsam-killed again (ns 1 code 7), no visible effect. `stock apps:` on the --reuse run: 0 moved, 0 already there, 173 in /Applications (the full run before had already moved them; its line was not seen). **Next: boot B** (bridge: `sweetinject=/usr/local/lib/libsweet-ca.dylib:backboardd`), log ~5 min in as apollo-boot35; then the long first boot (stock apps check).
-
-**BOOT 33 (2026-10-26, fresh root from build-ios-root.sh, kernel run 40244681628, userland run 40244681754, `sweetgpu=22 sweetgpukeep=1 sweetnull=backboardd,SpringBoard,sweet-gpu-test,sweet-gl-test`, log `apollo-boot33.txt` 2395 lines, pulled ~5 min in, Apple logo = first boot).** Observed: sweet-gpu-test passes again (`64 submissions, 300 us each ... 0 words wrong: A PROGRAM DRIVES THE GPU`; 19 us in boot 30, the system is busy with its first boot). **sweet-gl-test was killed by jetsam**: `CRASH sweet-gl-test[34] sig 9`, `reason ns 1 code 0x7` = OS_REASON_JETSAM / JETSAM_REASON_MEMORY_PERPROCESSLIMIT (checked in xnu-8796 headers); it printed nothing after "waiting for the SweetGPU service", so it died inside OSMesaCreateContextAttribs/MakeCurrent (bt in libOSMesa, top frame an IOKit call: mapped GPU buffers count as footprint, guess). Also `CRASH driverkitd ... ns 1 code 0x7` (same jetsam limit; effect unknown) and launchd "Could not opt into 50 MB Jetsam high watermark: 22". Fix (commit below): sweet-gl-test lifts its own limit at start (root; memorystatus_control SET_MEMLIMIT_PROPERTIES -1 = system-wide limit only) and logs `memory limit X MB -> Y MB` (commit ae2c53e, userland run 40290372833 green; Actions had been switched off on the repo, the user turned it back on). Risk for boot B: backboardd (runs as mobile, guess) has its own jetsam limit and the bridge maps GPU buffers into it.
-
-**2026-10-26: stock apps.** User report: the home screen only ever shows App Store, Phone, Settings and Photos. Guess (not verified on the phone; sources: theapplewiki "Removable system apps", UniXNU PRs 41 / sheng 11): the removable apps (Weather, Notes, Calendar, ...) ship in `/private/var/staged_system_apps` and the first boot's data migration (SystemAppMigrator, via installcoordinationd) installs them; this root records the migration as done (`LastSystemVersion`), so they never get installed. `sweet-root-tweaks.py` now moves every staged `.app` to `/Applications` (LaunchServices registers it when it first builds its database, so only a fresh root picks them up) and prints `stock apps: N moved ...`. Run: `git pull && tools/build-ios-root.sh --reuse` (the unbooted image from the run the user just did). Non-removable apps also missing (Camera: no camera hardware, expected; Clock, Messages, Safari (App cryptex), Wallet, Health: cause unknown) — check after the next boot which still lack.
-
-**Rename to `aTechGeekDev/project-BadApple` (2026-10-25, user request).** The repo text already uses the new name; the GitHub rename itself is the user's step (Settings → General → Repository name; the agent proxy refuses settings writes, HTTP 403). Until it is done, `-R aTechGeekDev/project-BadApple` below fails: use `aTechGeekDev/ios-apollo`. Afterwards, in an older clone: `git remote set-url origin https://github.com/aTechGeekDev/project-BadApple.git` (GitHub also redirects the old name). The repo is still a GitHub fork (forked-from badge); detaching is also the user's step (Danger Zone → leave fork network, or GitHub Support). Commit 3afdc19 (CI green: xnu 40244681628, userland 40244681754): README rewritten short and simple; the earlier project's name and links removed everywhere (NOTES.md's 10-14…10-18 logs trimmed, still in `git show aa5c123:NOTES.md`; `site/` deleted); USB descriptor strings in 0073/0075 are now `project-BadApple` / `BadApple (USB …)` (only visible with `sweetusb=2`; the kernel below still has the old strings, nothing else differs); `tools/xnu-cc.py` reads the runner's checkout path from the CI log (it follows the repo name). LICENSE keeps the original MIT copyright line (the MIT terms require it) under the new one. The push of 0073/0075 starts a kernel CI run and the Mesa patch comment a userland run; both should match the artifacts below.
-
-**Everything is BUILT, nothing new is run on the phone yet.** Latest artifacts:
-- kernel: xnu.yml run **40241992775** (patch 0114; `kernel.development.sweet` 17,366,128 bytes) — artifact `xnu-kernel`.
-- userland: userland.yml run **40242220938** — artifact `sweet-userland`: `sweet-gpu-test`, `sweet-gl-test`, `lib/libOSMesa.8.dylib`, `lib/libsweet-gl.dylib`, `lib/libsweet-ca.dylib`.
-The phone currently holds the **warm root** (fresh IPSW build that finished iOS first-boot/data-migration and reached the lock screen, boot 31). Keep it: do NOT reflash a fresh (unbooted) root, or the hours-long first boot comes back.
-
-**The user will next use a Kali with files from ~2 days prior (2026-10-23).** After `git pull`, these gitignored local files may be MISSING or stale there, needed to build the boot image:
-- `research/apollo-gpu/` (Adreno firmware `a650_gmu.bin`, `a650_sqe.fw`, `a650_zap.mdt`, `a650_zap.b00/.b01/.b02`): almost certainly absent (pulled from the phone on 10-24). Get them back with **`tools/pull-gpu-fw.sh`** (phone in recovery; pulls `/vendor/firmware/*` into `research/apollo-gpu/`).
-- `research/apollo-fw/novatek_nt36675_j3s_fw01.bin` (touch firmware): re-download per README step 3 (curl the `.ihex` from MiCode `apollo-q-oss`, `objcopy`; sha256 `429137d3...be628`).
-- `dtb/boot_unpacked/dtb` (stock DTB the shim needs): `python3 tools/unpack_bootv2.py backup/boot.img dtb/boot_unpacked` (needs `backup/boot.img`).
-- `recovery/recovery.img` (for log pulls and `sweet-root-add.sh`): must be present.
-- `research/ios-root/ios16-root.img` will NOT exist there, so `build-ios-root.sh --reuse` can't be used — use `sweet-root-add.sh` instead (it pulls the warm root FROM the phone).
-
-**Deploy the new programs+libraries onto the warm root (preferred — keeps first boot done):**
-```
-git pull
-rm -rf sweet-userland && gh run download 40242220938 -R aTechGeekDev/project-BadApple -n sweet-userland -D sweet-userland
-fastboot boot recovery/recovery.img && adb wait-for-recovery && tools/sweet-root-add.sh   # ~20 min pull + flash changed blocks
-```
-`sweet-root-add.sh` (no args) installs the known test programs + `sweet-userland/lib/*` (libOSMesa, libsweet-gl, libsweet-ca) via `sweet-root-install.sh`, and afterwards saves its copy as `research/ios-root/ios16-root.img`.
-
-**Kernel 0114 + boot image** (needs the firmware above):
-```
-rm -rf xnu/out && gh run download 40241992775 -R aTechGeekDev/project-BadApple -n xnu-kernel -D xnu/out
-python3 tools/mkadt.py shim/out/apollo.adt --highmem --touch-fw research/apollo-fw/novatek_nt36675_j3s_fw01.bin   --gmu-fw research/apollo-gpu/a650_gmu.bin --sqe-fw research/apollo-gpu/a650_sqe.fw   --zap-mdt research/apollo-gpu/a650_zap.mdt --zap-seg research/apollo-gpu/a650_zap.b02
-```
-**Boot A — Mesa alone** (bridge off): mkpayload cmdline = the usual boot-30 args + `sweetnull=backboardd,SpringBoard,sweet-gpu-test,sweet-gl-test` (GPU on: `sweetgpu=22 sweetgpukeep=1`); expect log `sweet-gl-test: ... MESA DRAWS WITH THE GPU`.
-**Boot B — the bridge**: same, add `sweetinject=/usr/local/lib/libsweet-ca.dylib:backboardd`; expect `sweet-ca:` + `sweet-gl:` lines and the screen drawn by the GPU. Full cmdline ~365 chars (boot-args buffer is 608, mkpayload truncates at 607 — fine). If it hangs/black, boot without `sweetinject` (nothing else changes).
-Log: `fastboot boot recovery/recovery.img && adb wait-for-recovery && tools/sweet-log-pull.sh logs/apollo-bootNN.txt`.
-
-**Code review (this session, no changes made to kernel/userland):** reviewed 0114 (SweetGPU surfaceBuffer refcounting, cache-push, the gGPULock/sweet_surface_lock ordering — no inversion/deadlock; present() wait path) and the bridge port — all sound. README cleaned (lock screen, GPU up, Mesa+bridge built; patch table 0113/0114 reordered; added CoreAnimation boot-args). Added `tools/pull-gpu-fw.sh`. Did NOT touch the secure-mode/zap code (0105–0109). Model switched to Opus 4.8 mid-session; attribution lines updated accordingly.
-
-
-**🎉 BOOT 30: A PROGRAM DRIVES THE GPU (log uploaded `apollo-boot30.txt`, 2897 lines).** `|sweet-gpu-test| sweet-gpu-test: Adreno 650, chip id 0x6050002, GMEM 1152 KiB, 305 MHz`; command buffer handle 1 GPU 0x20000000 mapped at 0x102210000, target handle 2 GPU 0x20010000 at 0x102214000 (16 KiB each, write-combined: 0113 holds); submissions 0..63 = fences 2..65, `64 submissions, 19 us each (submit + wait), 0 words wrong: A PROGRAM DRIVES THE GPU`. Output reached the log through the 0048 tee (`sweetnull=backboardd,SpringBoard,sweet-gpu-test`). GPU phase 4a/userland test DONE; next GPU step: Mesa freedreno (HackiOS redwood-drm, service name SweetGPU). **Apple logo in boot 30, from the log:** same as boot 29: datamigrator exec'd 3 times (lines 926, 1759, 2204), no AKS calls, no plugin wrapper, backboardd 6 swaps then idle, samples 0-6 (~13 min) SpringBoard stuck. **Next diagnosis:** `build-ios-root.sh --reuse --oslog` (sweet-root-tweaks.py --oslog: OS_ACTIVITY_DT_MODE=YES for backboardd, SpringBoard and the datamigrator XPC service Info.plist) + boot-arg `sweetnull=backboardd,SpringBoard,sweet-gpu-test,com.apple.datamigrator` (proc_selfname copies p_name, full name) -> their os_log in the console log should say what backboardd waits for and what datamigrator decides.
-
-**2026-10-25 night: CoreAnimation bridge BUILT (kernel 0114 run 40241992775, kernel.development.sweet 17,366,128 bytes; userland run 40242220938 = sweet-gpu-test, sweet-gl-test, lib/libOSMesa.8.dylib, lib/libsweet-gl.dylib, lib/libsweet-ca.dylib), not yet run.** 0114: sweet_amfi.c policy "AMFI" (only mpo_policy_syscall; 0x5a -> 0xff all allowed only while boot-arg sweetinject exists, else ENOPOLICY); kern_exec.c sweet_exec_inject() matches the basename of the saved executable path (ip_strings after "executable_path=") against `sweetinject=LIB:NAME[,NAME]` and adds DYLD_INSERT_LIBRARIES=LIB after the environment (parser tested in user space); SweetGPU.cpp newBuffer() helper, surfaceBuffer() (0x7e; SURFACE_DESCRIBE 0xffffffff; whole surface memory from offset 0, page-rounded allocSize; physical panel surface too), submit pushes surface buffers (dc civac over the cached kernel mapping) when seed (state page +0xc) changed / first time / >= 4 ms since, records surfaces named with MSM_SUBMIT_BO_WRITE -> fence (32-entry table); sweet_gpu_surface_ready(id, kernel, size) for the framebuffer: false while that fence is not done, pushes once when done; SweetFramebuffer present() returns false (re-marks dirty, next tick) when any layer is not ready. Userland `userland/ca-bridge/`: eagl.c (HackiOS 4205 lines; names, IOKit decls, dlopen OpenGLES when EAGLContext missing), sweet_gl_osmesa.c, sweet_gl.h, mkeagl.py + eagl_slots.txt (409 entries: 355 passed to Mesa, 30 by hand, 24 none; generated in CI from Mesa's gl.xml + exports, kept by build.sh in mesa-work/meta), sweet_ca.c loader (backboardd only; caenv=; sweetgl=0 off; waits for SweetGPU up to sweetgl_wait=60 s because the GPU comes up ~15 s after the window server; then dlopen /usr/local/lib/libsweet-gl.dylib). eagl.c's own boot-args (gltrace=, glframes=1, glwait=, glblit=, glcopy=1, ...) work as in HackiOS; "SweetWaitsForGPU" registry property is not set by our framebuffer yet, so eagl.c waits for every frame itself (glFinish) — correct, slower; set it later (the framebuffer does wait since 0114). **Test order:** (1) sweet-gl-test (Mesa alone) with 0114 kernel + new artifact via sweet-root-add.sh; (2) then add boot-arg `sweetinject=/usr/local/lib/libsweet-ca.dylib:backboardd` (and sweetnull with backboardd) -> log `sweet-ca:` / `sweet-gl:` lines, screen drawn by the GPU.
-
-**2026-10-25 late: CoreAnimation bridge (phase 4c) PLAN, after HackiOS (userland/src/eagl.c 4205 lines + gl_osmesa.c + mkeagl.py + eagl_slots.txt, MIT; kernel RedwoodGPU.cpp surfaceBuffer + kern_minimac.c + exec inject, APSL).** How theirs works: libredwood-gl.dylib is dlopen()ed in backboardd (by libredwood.dylib, put in by DYLD_INSERT_LIBRARIES) and its constructor replaces EAGLContext's -initWithAPI:properties:, -API, -setParameter:to:, -getMacroContextPrivate (a table of functions at the offsets of iOS's OpenGLES dispatch, eagl_slots.txt, read off 16.5 20F66; mkeagl.py generates our table from Mesa's gl.xml + the library's exports), -texImageIOSurface:..., -attachImage:toCoreSurface:invertedRender:, so QuartzCore's EAGLServer renders with OpenGL ES through OSMesa/freedreno instead of its software rasterizer; IOSurfaces become textures/render targets through glEGLImageTargetTexture2DOES -> osmesa_surface_resource -> drmPrimeFDToHandle -> kernel request 0x7e (a GPU buffer of the surface's memory; already in userland/mesa/patches/0001 + sweet-drm). 16.5-specific in eagl.c: the slot offsets (OpenGLES has not changed in years: expected to hold on 16.7.16; unknown slots are logged) and QuartzCore context offsets +0x10/+0x10 (function index; used for special cases). Needed here: **kernel 0114** (1) our AMFI policy named "AMFI" answering dyld's policy request 0x5a with everything allowed (else dyld ignores DYLD_INSERT_LIBRARIES on iOS), (2) boot-arg `sweetinject=LIB:PROG[,PROG]` adding DYLD_INSERT_LIBRARIES at exec (launchd strips DYLD_ variables from job descriptions), (3) SweetGPU request 0x7e: IOSurface (SweetSurface, page-aligned IOBufferMemoryDescriptor) -> GPU buffer, describe mode (handle 0xffffffff), surface held while the buffer lives, (4) caches: surface buffers named in a submission are pushed out of the CPU cache first (sweet_gpu_to_memory), (5) the panel copy (SweetFramebuffer) waits for / skips a surface whose last GPU write (fence) is not done. **userland**: libsweet-ca.dylib (loader: in backboardd only, if SweetGPU is there and boot-arg sweetgl != 0, dlopen /usr/local/lib/libsweet-gl.dylib), libsweet-gl.dylib (eagl.c + gl_osmesa.c ported: names, IOKit declared locally; table generated in CI). Not started on the phone side until sweet-gl-test passes.
-
-**2026-10-25 late: Mesa for the phone (phase 4b) BUILT, not yet run.** userland run 40240946285 (commit 651ed69): `userland/mesa/build.sh` = Mesa 25.0.7 (archive.mesa3d.org, sha256 pinned) + `patches/0001-freedreno-darwin.patch` (HackiOS's, redwood->sweet names: sweet-drm as libdrm, freedreno_bo map/unmap through IOConnectMapMemory64, CLOCK_MONOTONIC_RAW timeouts = mach_continuous_time, no ir3 disk cache, OSMesa screen on the GPU unless OSMESA_SOFTWARE=1, fd6 fb-read barrier) + `0002-osmesa-es-profile.patch` (OSMESA_ES_PROFILE 0x38) + `sweet-drm/` (drmIoctl -> IOConnectCallStructMethod selector = request & 0xff, version 1.7 softpin, surfaces 0x7e not in SweetGPU -> ENOSYS). Cross file: Xcode 15.4 clang -target arm64-apple-ios16.0, iPhoneOS17.5 SDK; drivers softpipe,freedreno; meson in a venv, Homebrew bison. Result: `libOSMesa.8.dylib` 14,977,024 bytes, 1296 gl* exports, "SweetGPU" string inside, install name /usr/local/lib/libOSMesa.8.dylib, ad hoc signed; build ~2.5 min. `userland/gl-test/sweet-gl-test.c`: waits for SweetGPU, OSMesa ES2 context, 256x256 FBO texture, clear (26,26,51) + RGB triangle (-0.8,-0.6)/(0.8,-0.6)/(0,0.7), glReadPixels, checks corner, colour dominance near each vertex, coverage 24-28 % (26 % by geometry), renderer not softpipe/llvmpipe; then 100 frames timed; success `MESA DRAWS WITH THE GPU`. Artifact sweet-userland: sweet-gpu-test, sweet-gl-test, lib/libOSMesa.8.dylib. Deploy (keeps the warm root): `tools/sweet-root-install.sh` (programs + jobs + sweet-userland/lib -> /usr/local/lib) used by build-ios-root.sh and sweet-root-add.sh; sweet-root-add.sh now takes any number of PROGRAM LABEL (none = known test programs) and afterwards moves its copy to research/ios-root/ios16-root.img. **Next:** user: artifact download, recovery, `tools/sweet-root-add.sh`, boot with `sweetgpu=22 sweetgpukeep=1 sweetnull=backboardd,SpringBoard,sweet-gpu-test,sweet-gl-test`, log -> `sweet-gl-test:` lines. Then: the ir3 fix patches HackiOS has (round-default, shift-split, ssbo-subdword) if shaders misbehave; then the CoreAnimation bridge (HackiOS userland/src/eagl.c, 4205 lines, injected into backboardd; needs the IOSurface request 0x7e in SweetGPU).
-
-**🎉 BOOT 31 REACHED THE LOCK SCREEN (2026-10-25 night, user report "we booteddddd"; boot-only, GPU off, root = the --reuse root of boot 30, no reflash).** How long it took and what happened before it is not known yet (log not pulled). Next: pull this log (how long the wait was, what released it), then boot again: quick = the first-boot step is recorded. **Do not reflash the root now** (build-ios-root.sh --reuse writes the unbooted image again and the first-boot wait comes back); new programs go onto the phone's root another way (sweet-root-add.sh, or a faster path to be made).
-
-**Other ports, first boot (web, 2026-10-25):** eShard's iOS 14 in QEMU (t8030, "Emulating an iPhone in QEMU - Part II") hit the same stall: backboardd and SpringBoard waiting on data migration, which never finished; they binary-patched com.apple.datamigrator to skip it and BackBoardServices so backboardd stops waiting (then SpringBoard became active). QEMU-AppleSilicon/Inferno (NixOS wiki) only gets migration to finish by closing the VM right after the first-stage restore plus filesystem patches. Real iPhone after an erase restore: about a minute; Apple says up to an hour with lots of data. sweet: ~60 min with a progress bar on 1 CPU (0053s), skipped once the IOPlatformUUID/ByHost fix landed; news reports of sweet: 4-5 min per normal boot. Our boots 29/30 look like eShard's (datamigrator idle, no progress UI), not a slow migration. Plan B if the night does not end it and --oslog does not explain it: skip it like eShard (patch the on-disk datamigrator and re-sign ad hoc with its entitlements; our AMFI takes valid ad hoc signatures).
-
-**Boot 31 (2026-10-25 night, user's plan):** no reflash (the boot 30 root stays; no --oslog), GPU off (`sweetgpu`/`sweetgpukeep` dropped: the test waits 3 min and exits), `sweetfb_noconsole=1`, default log flush; left on overnight to see whether the first-boot wait ends by itself as the user remembers from the old root. If it reaches the lock screen: boot once more (quick?) and pull that log. If not: `--reuse --oslog` + sweetnull with com.apple.datamigrator.
-
-**BOOT 30 on apollo (2026-10-25, --reuse root with the ByHost migration marker + new test, `sweetnull=...`; user photo at sample 5): still at the Apple logo.** SpringBoard t0 unslid stack identical to boot 29 frame for frame (slide 0x306dc000 vs 0x4fcd8000; pc 0x1c2611ad0, bt 0x181c897b8 0x181bf0bc0 0x181cb6238 0x181bdfbb8 0x181bdfb20 0x1f0bf8c64 0x18dd4f0f4 0x1f0bf8bf4 ...), backboardd has a thread waiting under its own code at vmaddr 0x100018a78 (both boots). So the ByHost marker alone did not release it; cause not yet known. sweet-crash.py now also reads SMP samples (--last, whole log as input, merged lines split, each address looked up once, `ipsw macho disass` before main-binary return addresses) so the user can symbolicate on the PC (the shared cache is only there). Asked for: boot 30 log, its symbolicated last sample, and logs/apollo-boot27.txt (old root, reached the home screen) to compare. **Is it the GPU test app?** Probably not (the user asked; continues tomorrow): what changed since boot 27 (lock screen) is mainly the whole root (fresh IPSW build instead of the old root, whose state went back to a pulled sweet phone after one completed first-boot migration), plus the test job and the one-line 0113. backboardd does not use SweetGPU (it looks for IOAcceleratorES, none). **Cheap separating test (no reflash):** boot without `sweetgpu=22 sweetgpukeep=1`: no SweetGPU, the test waits 3 min and exits. Lock screen then -> GPU/app; still stuck -> the root. **User recollection (2026-10-25 evening):** the old apollo root also sat at the Apple logo on its first boots; left on overnight, then "tried something" (not recorded what), it came up to the lock screen. Fits a first-boot DataMigration that takes hours here and, once finished, is recorded (CurrentHost prefs work since the ADT has unique-chip-id/chip-id). Plan: leave boot 30 running overnight (plugged in); if it reaches the lock screen, boot once more to confirm the next boot is quick, then pull that log for sweet-gpu-test. The 4 MiB log ring likely wraps overnight (exec spam), so the overnight log may lose its early lines.
-
-**BOOT 29 on apollo (2026-10-25, 0113 kernel run 40228785949, same root as boot 28 (second boot of the fresh build-ios-root.sh root), log uploaded `apollo-boot29.txt`, 2453 lines): no panic, but stuck at the Apple logo.** GPU: steps 1-22 pass, kept on, self-test passes, `SweetGPU: registered`; sweet-gpu-test (pid exec at line 594) opened it and submitted (`SweetGPU: submission 2..5`: SweetGPU.cpp logs only the first 4 submissions), no CRASH, no `no answer` report, but **none of the test's own lines are in the log**: its launchd job had StandardOutPath /dev/console, which does not reach the persistent log (only kernel printf and the 0048 /dev/null tee for the `sweetnull` names do). The kernel's "no answer" report only fires for waits >= 1000 ms and the test's 1 s deadline arrives as < 1000 ms, so a timeout would also have been silent: result of the test UNKNOWN. **Apple logo:** backboardd drew 6 swaps then idles; samples 0-4: SpringBoard t0 blocked at the same pc every sample (pattern of the sweet-era `BKSSystemShellService _checkIn`, held by backboardd while DataMigration runs; not symbolicated here: no shared cache in the container), backboardd t9 waiting in a dispatch block; `com.apple.datamigrator` exec'd 3 times, no migrationpluginwrapper, no progress UI. The fresh root lacks the ByHost `com.apple.migration.<IOPlatformUUID>.plist` {LastSystemVersion} that image v11 added (sweet-root-tweaks.py only wrote the plain plist; the old apollo root descended from v11-v15). **Fixes (no kernel change):** sweet-root-tweaks.py writes ByHost com.apple.migration.A9683613-3704-53F2-95D0-98A8FB574E78.plist (upper + lower case, 501:501 0600, dir 0755; UUID computed like IOPlatformExpertDevice::generatePlatformUUID from mkadt's unique-chip-id 0x5357454554000001 + chip-id 0x8015, verified = the v11 UUID); add-launchd-job.py no longer sets StandardOut/ErrorPath (stdout = /dev/null -> boot-arg `sweetnull=backboardd,SpringBoard,sweet-gpu-test`); sweet-gpu-test waits 2 s per fence (so the kernel report fires) and prints every 16th submission; `build-ios-root.sh --reuse` re-applies tweaks + programs to the unbooted research/ios-root/ios16-root.img and reflashes. Also: the fresh root is not what the old root was: v10+ started from a pulled sweet phone state (after one completed migration), not from mkiosroot output alone.
-
-**BOOT 28 on apollo (2026-10-25, fresh root from build-ios-root.sh, 0112 kernel, `sweetgpu=22 sweetgpukeep=1 ufslogsecs=1`, user photo of the panic screen): the GPU test program starts and opens SweetGPU, then the kernel panics.** `panic(cpu 5 caller 0xfffffe0007ae22bc): phystokv_range: illegal PA: 0xdc690000; phys base 0x100000000, size 0xfff00000 @arm_vm_init.c:406`, panicked task pid 78 `sweet-gpu-test`. Cause (read from xnu-8796.141.3 source): GEM_NEW's IOBufferMemoryDescriptor with kIOMapWriteCombineCache changes the pages' WIMG copyback -> WCOMB; pmap_sync_wimg -> pmap_sync_page_attributes_phys(pn) -> `flush_dcache((vm_offset_t)(pp << PAGE_SHIFT), PAGE_SIZE, TRUE)` with pp a 32-bit ppnum_t: 0x771a4 << 14 = 0x1dc690000 truncated to 0xdc690000 -> phystokv_range panic. Only reachable without __ARM_COHERENT_IO__ (real iPhones have it; there flush_dcache is a DSB), and only for pages above 4 GiB (all of XNU's memory on apollo). The kernel's self-test never changed a page's cache mode. **0113** uses ptoa(pp) (64-bit). No other `x << PAGE_SHIFT` on a ppnum_t in pmap.c/caches.c/loose_ends.c.
-
-**2026-10-25: kernel rebuilt on request ("just to be safe"): xnu.yml run 40227148331 (workflow_dispatch on main, same patches as 0112).** The user prefers one pasted command chain over a boot script (tools/apollo-boot.sh was removed again): unzip the xnu-kernel artifact from the browser into xnu/out, `strings ... | grep -c SweetGPUUserClient`, mkadt --highmem --touch-fw/--gmu-fw/--sqe-fw/--zap-mdt/--zap-seg (research/apollo-fw/, research/apollo-gpu/), mkpayload with boot-args incl. `sweetgpu=22 sweetgpukeep=1 ufslogsecs=1` (no sweetfb_noconsole), shim/build.sh, fastboot boot; then recovery + sweet-log-pull.sh.
-
-**2026-10-25: `tools/build-ios-root.sh` (run by the user 2026-10-25: reported done; next is boot 28 with the fresh root).** The user abandoned the phone-copy path (sweet-root-add.sh: slow, cut by PC sleep) and thinks Android/userdata may be corrupted, so: a fresh root from the IPSW. Steps: (1) api.ipsw.me v4 -> IPSW URL (or `IPSW_URL=`), remotezip.py BuildManifest.plist, OS / Cryptex1,SystemOS / Cryptex1,AppOS paths from the first `RestoreBehavior Erase` identity (expected 087-86698-044 / 087-86593-047 / 087-86715-047), downloads them into research/ipsw/iPhone10_3-20H392/ (kept, resumable); (2) mkiosroot.sh -> research/ios-root/ios16-root.img 16G; (3) fsck -fy, mount loop,force, sweet-root-tweaks.py (= image v14 content; v15's network preferences.plist is not included), each PROGRAM into /usr/local/bin + add-launchd-job.py LABEL (default sweet-userland/sweet-gpu-test com.sweet.gputest); (4) img2simg -> ios16-root.simg; (5) asks, then `fastboot flash -S 512M userdata`. systemd-inhibit re-exec, sudo keepalive, deletes old img/simg first, ~40 GB free check. remotezip.py: one updating progress line on a tty, and an exact member name now wins over substring match (tested against a local Range server). mkiosroot.sh: rsync `--info=progress2`. Not testable here: the container's proxy blocks api.ipsw.me and Apple's CDN (403). **Next:** user runs it on the Kali PC, then boots the 0112 kernel with `sweetgpu=22 sweetgpukeep=1` and pulls the log for `A PROGRAM DRIVES THE GPU`.
-
-**2026-10-24: userland/ (built: run 40129344044, artifact sweet-userland; not yet run).** **`tools/sweet-root-add.sh PROGRAM LABEL`** (the user found the manual steps confusing) does the whole deploy from recovery: checks tools and 33 GB free, pulls 16 GiB of sda34 to research/apollo-root-base.img (size checked), copies to apollo-root-new.img, fsck.hfsplus -fy, loop mount force, installs to /usr/local/bin, add-launchd-job.py, unmount, sparsediff -> apollo-root-new.simg, then asks; only `yes` does adb reboot bootloader + fastboot flash userdata. sweet-gpu-test: Mach-O 64-bit arm64, links only IOKit (/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit, from the iPhoneOS SDK's tbd) and libSystem, ad-hoc signed (CodeDirectory v=20400, flags adhoc), sha256 cbaaf71caca87d4fb046eae9c12904c49dd7dce98ba908257e4fa2f04e421c4f. `userland/gpu-test/sweet-gpu-test.c`: waits up to 3 min for the SweetGPU service, GET_PARAM (GPU_ID, CHIP_ID, GMEM, MAX_FREQ), two 16 KiB WC buffers (GEM_NEW, GEM_INFO GET_IOVA, IOConnectMapMemory64 type = handle), 64 submissions of one CP_MEM_WRITE each (command buffer offset 16*i, target word i = 0xc0de0000|i), WAIT_FENCE with a 1 s deadline on mach_continuous_time, checks every word; success `A PROGRAM DRIVES THE GPU`; IOKitLib prototypes declared in the file (the iPhoneOS SDK has no IOKit headers). `.github/workflows/userland.yml`: macos-14, xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -framework IOKit, codesign -s -, artifact `sweet-userland`. `tools/add-launchd-job.py IN OUT LABEL PROGRAM`: adds a RunAtLoad root job with stdout/stderr on /dev/console to launchd.plist['LaunchDaemons']. Deploy steps (fresh root pull, fsck, loop mount, install, launchd.plist, sparsediff, fastboot flash userdata) in `userland/README.md`; the phone booted rootrw since its last flash, so the pull is required.
-
-**🎉 BOOT 27 on apollo (2026-10-24, run 40116817469 = 0112, `sweetgpu=22 sweetgpukeep=1`, log `logs/apollo-boot27.txt`): THE GPU IS KEPT ON AND OFFERED TO PROGRAMS.** Steps 1-22 as boot 26 (target 0x10000000 -> 0x1bfd98000, rptr 123 of 123, pixels as told, picture on the panel). Then `THE GPU IS KEPT ON (305 MHz, ring at word 123, addresses 0x20000000+0xe0000000)`, `kept: self-test: submission 1 (indirect buffer at 0x20000000) done, word 0x5eed600d: SUBMISSIONS AND FENCES WORK`, `SweetGPU: registered: the GPU is offered to programs`. The kernel side of the GPU (phase 4a) works. **Next:** a userland test (open SweetGPU, GEM_NEW/INFO, map, submit CP_MEM_WRITE in a command buffer, WAIT_FENCE, check), then Mesa freedreno with HackiOS's redwood-drm (service name -> SweetGPU). Deploying programs needs root edits: the phone booted rw since the last flash, so a fresh baseline must be pulled (adb dd from recovery, ~12 min) before sparsediff + `fastboot flash userdata`.
-
-**2026-10-24: 0112 = the GPU kept on + SweetGPU service (built: run 40116817469; booted: boot 27, all pass).** The link proves SweetGPU.cpp was compiled in: sweet_gpu.c calls SweetGPUStart(), defined only there (this container cannot download artifacts or full logs: the Azure blob hosts are not allowed by its network policy). Ported from HackiOS (redwood_adreno.c "the GPU kept on" redwood_gpu_*, iokit/Kernel/RedwoodGPU.cpp, APSL 2.0), trimmed. **sweet_gpu.c:** page tables per space now up to 2304 tables (4 GiB of 4K pages) found by a physical-address hash, each PTE and new table pushed out of the cache as written, `gpu_unmap`; `core_proven` set when step 21 passes (and again when 22 passes; a failed 22 clears it), recording smmu/pg/npg, ring, scratch, ring position, speed; with `sweetgpukeep=1` and core_proven the teardown is skipped, the address allocator starts (0x20000000+0xe0000000, 64 KiB granules, first fit, coalescing, 1024 runs), **a self-test** submits one indirect buffer (CP_MEM_WRITE 0x5eed600d to scratch+0x80) through sweet_gpu_address/map/submit/done and checks it, then `SweetGPUStart()`. API: sweet_gpu_ready/parameter (a650: GPU_ID 650, GMEM 0x120000, CHIP_ID 0x06050002, MAX_FREQ = step 17's speed, TIMESTAMP mach_absolute_time, GMEM_BASE 0, PRIORITIES 1, HIGHEST_BANK_BIT 16, UBWC_SWIZZLE 6, MACROTILE_MODE 1; VA_START/SIZE refused)/address/address_free/map/mapped (tables + TLBIASID)/unmap/to_memory/submit (Linux a6xx_submit: CCU invalidate depth+color, CP_INDIRECT_BUFFER_PFE per cmd, CP_SCRATCH_REG2 = fence, CACHE_FLUSH_TS to scratch+0x40; ring wraps at 8192 words, room checked against CP_RB_RPTR)/done/last/report. No IRQ (polling), no recovery. **iokit/Kernel/arm/SweetGPU.cpp** (new, files.arm64): `SweetGPU` IOService attached to the platform expert, `SweetGPUUserClient` with the msm selectors (GET_PARAM 0x40, SET_PARAM, GEM_NEW 0x42 = IOBufferMemoryDescriptor WC kIOMemoryKernelUserShared mapped 4K by 4K, GEM_INFO GET_IOVA/OFFSET/FLAGS, CPU_PREP (buffer's fence), CPU_FINI, GEM_SUBMIT 0x46 (copyin bos/cmds, CMD_BUF only, no relocs), WAIT_FENCE 0x47 (msm_timespec on mach_continuous_time, capped 5 s), MADVISE, SUBMITQUEUE_NEW/CLOSE/QUERY, DRM GEM_CLOSE 0x09 (waits the buffer's fence 1 s; a busy buffer is leaked, never freed under the GPU)); client memory type = handle. Same ABI as HackiOS's, so their tools/mesa/redwood-drm works once REDWOOD_GPU_SERVICE is "SweetGPU". Not ported: IOSurface buffers, kept-buffer cache, stats, recovery, show. Stub checks: sweet_gpu.c -Weverything clean; SweetGPU.cpp syntax-checked against stand-in IOKit headers only (CI is the real compile). **Test:** `sweetgpu=22 sweetgpukeep=1`; expect `THE GPU IS KEPT ON`, `kept: self-test: ... SUBMISSIONS AND FENCES WORK`, `SweetGPU: registered`. The CX/GPU then stays powered for the rest of the boot.
-
-**🎉🎉🎉 BOOT 26 on apollo (2026-10-24, run 40104643758 = 0111, `sweetgpu=22`, log `logs/apollo-boot26.txt`, the user saw the bands on the panel): THE GPU DRAWS.** Step 20 as boot 24 (signature accepted, header at 0x1b89ec000, mem_setup 0x8681a000/0x1000, auth 0, CP_SET_SECURE_MODE rptr 11 of 11). Step 21: scratch 0x1200000 -> 0x1b89f0000, CP_MEM_WRITE ring words 11..14, rptr 15 of 15, **page reads 0x600dc0de**. Step 22: target 0x10000000..0x109f5fff -> 0x1ba2ec000 (0x9f6000 bytes), ring words 15..122 (marker, CCU 0x18000000, three fills, two event writes, wait), rptr 123 of 123, status 0x1, no faults; flush words 0xc0c0c0c 0xd0e0d0e as told; pixels first 00 80 ff ff, middle ff ff ff ff, last ff 80 00 ff, all as told (so the CCU offset for 3 CCUs and DST_INFO swap 1 are right for the a650); copied into 0x9c000000 via ml_io_map_unmappable: **A PICTURE DRAWN BY THE GPU IS ON THE PANEL**. Teardown clean (bus halt 0x3, slumber, GMU reset, zap PAS_SHUTDOWN 0, RSCC asleep, contexts off, CX 0x00222001). Confirms boot 25's steps 21-22 had passed too. **Next (phase 4):** keep the GPU up as a kernel service (no teardown; IRQ 300 or polling; GPU memory allocation in core_space; ring submission with fences) with an IOKit interface like HackiOS RedwoodGPU.cpp; then Mesa freedreno (a650 supported upstream) on Darwin with HackiOS's fake libdrm and the EAGL/CoreAnimation bridge (hackios-xnu-userland, MIT); later GMU power management (DCVS through the perf table, IFPC) and thermal.
-
-**BOOT 25 on apollo (2026-10-24, run 40103579318 = 0110, `sweetgpu=22`, user photo; the user reports the log empty): PANIC in step 22's framebuffer map.** `panic(cpu 7 caller 0xfffffe0007aca71c): kmem_alloc(0xfffffe10029ba668, 10371072, 0x100021) failed with 3 @vm_kern.c:178`, panicked thread tid 197 in kernel_task (the GPU probe thread). 10371072 = round_page(4320 x 2400) = exactly step 22's `ml_io_map_wcomb(0x9c000000, ...)`; return 3 = KERN_NO_SPACE with KMA_NOFAIL. Cause (xnu-8796 osfmk/arm/io_map.c): after startup, io_map allocates from `io_submap`, a permanent **8 MiB** submap (IO_MAP_SIZE), shared with every ml_io_map in the kernel; 10 MB cannot fit. Inference: the framebuffer map comes after the pixel check in the code, so steps 21 and 22's fills and checks passed (THE 3D CORE WRITES OUR MEMORY ON COMMAND / THE GPU HAS DRAWN A PICTURE were printed but not flushed before the panic) -- to be confirmed by the next log. **0111**: the framebuffer is mapped with `ml_io_map_unmappable(FB_PA, size, VM_WIMG_WCOMB=0x6)` (kernel_map, KMA_DATA range) and released with `ml_io_unmap` after the copy. Lesson: big device mappings must not use ml_io_map*/ml_io_map_wcomb (8 MiB total for the whole kernel). **Test:** `sweetgpu=22`, same ADT.
-
-**2026-10-24: 0110 = GPU steps 21-22 (booted: boot 25 panicked at the framebuffer map).** Ports HackiOS steps 21 (test write) and 22 (frame) after the user's step 20. 21: page at core VA 0x01200000 (PTE_CORE), then `gpu_smmu_refresh` (tables dc civac + TLBIASID/TLBSYNC on context 0, new: pages added to a live context), CP_MEM_WRITE (0x3d, 3 words) of 0x600dc0de, ring continued after step 20's words; success `THE 3D CORE WRITES OUR MEMORY ON COMMAND`. 22: 1080x2400 target at core VA 0x10000000, rows 4352 bytes (RB_2D_DST_PITCH is in 64-byte units, so the panel's 4320-byte rows cannot be the target); CP_SET_MARKER RM6_BLIT2DSCALE, RB_CCU_CNTL 0x18000000 (color offset 3 CCUs x 64 KiB: Mesa's a650 num_ccu 3 is from memory, HackiOS's a660-class value was 0x10000004), three solid fills (GRAS/RB/SP 2D regs as HackiOS ring_fill, FMT6_8_8_8_8, DST_INFO swap 1 = BGRA), PC_CCU_FLUSH_COLOR_TS and CACHE_FLUSH_TS event writes into the scratch page, CP_WAIT_FOR_IDLE; CPU checks first/middle/last pixel (b g r a: 00 80 ff ff, ff ff ff ff, ff 80 00 ff), then copies the rows into the panel framebuffer 0x9c000000 (wcomb map, 4320-byte rows); success `A PICTURE DRAWN BY THE GPU IS ON THE PANEL` (iOS may draw over it soon after). Helpers ring_pkt7/ring_reg/ring_run/ring_fill. The scratch and 10 MiB target are not freed (like the other blocks). Stub-compiled -Weverything clean. **Test:** `sweetgpu=22`, same ADT as boot 24.
-
-**🎉🎉 BOOT 24 on apollo (2026-10-24, run 40100694412 = 0108, `sweetgpu=20 sweetgpuzap=3`): THE 3D CORE IS OUT OF SECURE MODE.** Stage 3, all clean: the signature accepted again (header at phys 0x1b82b0000); **PAS_MEM_SETUP (smc 0x42000202, image 13, 0x8681a000/0x1000) `returns 0` -- the DT's pil_gpu_mem address is right**; the reserved memory read 0 before, the `.b02` (starts 10 d0 6d 01) written to 0x8681a000; **PAS_AUTH_AND_RESET (smc 0x42000205) `returns 0` -> TRUSTZONE HAS AUTHENTICATED AND STARTED THE ZAP SHADER**; CP_SET_SECURE_MODE 0 on the ring (rptr 11 of 11, no cp/protect/smmu fault) -> **THE 3D CORE IS OUT OF SECURE MODE**. Teardown clean, and the final PAS_SHUTDOWN (smc 0x42000206, the call that hung in boot 21) now `returns 0` because a shader was really loaded: confirms the boot-21 hang was shutdown-of-nothing and nothing else. **GPU milestone 15 phase 3 (zap shader + leaving secure mode) DONE.** **0109** makes sweetgpuzap default 3 (full) now that boots 22-24 verified every rung, so `sweetgpu=20` leaves secure mode without the arg. Next (handed to the other agent): the test write (core writes a word to our memory), a GPU-filled frame on the panel (HackiOS step 22), then the kernel GPU service + Mesa freedreno.
-
-**🎉 BOOT 23 on apollo (2026-10-24, run 40100694412 = 0108, `sweetgpu=20 sweetgpuzap=2`, no hang): TRUSTZONE AUTHENTICATES OUR ZAP SHADER, AND YIELDING SMCs WORK.** Steps 1-19 as boot 20; stage 1 queries as boot 22. Stage 2: the `.mdt` parsed (3 ELF segments, header+table 148 bytes, hashes 6712, file 6860 = a650_zap.mdt), handed to TrustZone: **PAS_INIT_IMAGE (smc 0x42000201, args 0x82 = value+buffer, image 13, header at phys 0x1b15bc000) `returns 0, answer 0` (after resuming an interrupted call) -> `TRUSTZONE ACCEPTS THE ZAP SHADER'S SIGNATURE`.** Two firsts: (1) a **yielding** PAS call returned -- it was interrupted and the resume loop (x0 = SCM_INTERRUPTED) drove it to completion, so boot 21's hang was only the blind PAS_SHUTDOWN-of-nothing, not yielding calls in general; (2) apollo's TrustZone authenticates our signed a650_zap.mdt from this kernel. Clean teardown, touch fine. **Next: `sweetgpuzap=3`** = PAS_MEM_SETUP (pil_gpu_mem 0x8681a000), write the .b02, PAS_AUTH_AND_RESET, then CP_SET_SECURE_MODE -> the goal `THE 3D CORE IS OUT OF SECURE MODE`. Only unknown left: the reserved-memory address/size for mem_setup; if it is wrong the calls now return an error (not a hang), so we will see it. Same 0108 kernel, no rebuild.
-
-**🎉 BOOT 22 on apollo (2026-10-24, run 40100694412 = 0108, `sweetgpu=20 sweetgpuzap=1`, no hang): TRUSTZONE TALKS TO THIS KERNEL.** Steps 1-19 as boot 20. Step 20 stage 1 (the atomic, no-memory queries) all returned and the phone did **not** hang (clean teardown: core bus halted, OOB clear, slumber accepted, GMU reset, RSCC asleep, SMMU off, CX collapsed, `done after step 20`; touch unaffected). So the boot-21 hang was specific to the **blind yielding PAS_SHUTDOWN** (now removed), not SCM being blocked. Results: is-call-available (smc 0xc2000601) `returns 0, answer 0x1`; **is-call-available for PAS_INIT_IMAGE (0x2000201) and PAS_AUTH_AND_RESET (0x2000205) both `returns 0, answer 0x1` -- the two calls the zap shader needs are present**; pas-is-supported (smc 0xc2000207) audio(1)=0, modem(4)=err -3145792, video(9)=0, GPU(13)=0 -- i.e. is-supported says "not supported" for everything including images the phone really does boot via PAS, so it is uninformative on this TrustZone (HackiOS warned it might be; init_image/auth is what matters, and those are available). **Next: `sweetgpuzap=2`** -- PAS_INIT_IMAGE on the real `.mdt`, the first *yielding* call (the class that hung in boot 21, though that one was shutdown-of-nothing). If it returns, yielding calls work and the zap load should go; if it hangs, yielding calls need fixing (interrupt/resume). Same 0108 kernel; no rebuild, just repack with the new boot-arg.
-
-**2026-10-24: 0108 = gpu_scm logs the result of every TrustZone call (`returns %d, answer %#llx`).** Trivial but needed: without it stage 1's queries (is-call-available, is-supported for GPU/audio/modem/video) printed only "about to ask" and no answer, so the probe told us nothing. Now each SMC prints its return and answer word. Test with `sweetgpu=20 sweetgpuzap=1`.
-
-**2026-10-24: 0107 = step 20 reworked into a safe TrustZone ladder; the blind PAS_SHUTDOWN that hung is removed. Written, NOT booted yet.** Supersedes 0106's staging. The driver is sound through step 19 (boots 11-19 all passed, 3D core takes commands); the only blocker is leaving secure mode, which is one TrustZone interaction, so step 20 is reworked rather than the driver rewritten. `sweetgpuzap` is now a 0-3 ladder, each rung one SMC class riskier, safe by default:
-- **0 (default):** step 20 is a no-op -- no SCM call at all, so `sweetgpu=20` can no longer hang the phone.
-- **1:** only the atomic (`SCM_FAST`), no-memory queries HackiOS asks first (its step 11, skipped in 0105): is-call-available 64- then 32-bit; is-call-available for PAS_INIT_IMAGE and PAS_AUTH_AND_RESET; PAS_IS_SUPPORTED for the GPU and, for comparison, audio(1)/modem(4)/video(9). Fast calls return at once, so this is the safe way to learn whether TrustZone talks to this kernel and how it answers.
-- **2:** + PAS_INIT_IMAGE on the zap `.mdt` (the signature). First yielding call with a buffer, but touches no GPU (HackiOS step 12); milestone `TRUSTZONE ACCEPTS THE ZAP SHADER'S SIGNATURE`.
-- **3:** + PAS_MEM_SETUP (pil_gpu_mem 0x8681a000), write the `.b02`, PAS_AUTH_AND_RESET, then CP_SET_SECURE_MODE.
-
-Key change vs 0105/0106: **the blind `PAS_SHUTDOWN` fired first is gone** -- that is the exact yielding call (smc 0x42000206) that hung apollo and took touch down, and it was shutting down an image that was never loaded (Linux never does this; it was HackiOS's defensive re-run cleanup). A shader is now handed back only in the teardown, and `zap_loaded` is set only after a *confirmed* PAS_AUTH_AND_RESET, so the teardown PAS_SHUTDOWN runs only after a yielding call has already returned. If the signature is refused (a prior shader may be held), stage 3 skips the load and tries CP_SET_SECURE_MODE with what TrustZone has. Re-added SCM_FAST/SCM_IS_CALL_AVAILABLE/SCM_PAS_IS_SUPPORTED. Compiles clean (clang --target=aarch64, -Wall -Wextra; -Weverything no new warning class); validator passes (107 patches). **Test next, climbing one rung at a time and rebooting between:** `sweetgpu=20 sweetgpuzap=1` first -- read every `TrustZone returns %d, answer %#llx`. If stage 1 (FAST, no memory) also hangs, SCM is blocked from this kernel entirely (the hypervisor is likely not forwarding owner-2 SIP calls to EL3) and zap-via-SCM is a dead end -- then the alternative is a non-SCM secure-mode exit (write RBBM_SECVID_TRUST_CNTL directly, Linux's "switch ourselves out manually"; expected to fault on a650 but worth a labelled try) or running the GPU secure-only. If stage 1 answers but stage 2 hangs, the problem is yielding calls specifically (resume/interrupt handling). If stage 2 accepts the signature, stage 3 is the real attempt.
-
-**2026-10-24: 0106 = stage step 20's SCM calls behind `sweetgpuzap` so `sweetgpu=20` is safe by default. Written, NOT booted yet.** Superseded by 0107 (kept for history). `sweetgpuzap=0` (default): step 20 is a no-op, no SCM call, no risk. `=1`: only the atomic (`SCM_FAST`), no-memory "is-call-available" queries Linux asks first (qcom_scm __qcom_scm_is_call_available), 64-bit then the 32-bit fallback, then for PAS_INIT_IMAGE and PAS_AUTH_AND_RESET -- tells us whether TrustZone answers this kernel at all without risking the yielding-call hang. `=2`: the full zap load (the yielding PAS calls, one of which hung) + CP_SET_SECURE_MODE. Re-added `SCM_FAST`/`SCM_IS_CALL_AVAILABLE`. Compiles clean (clang --target=aarch64, -Wall -Wextra; -Weverything no new warning class); validator passes (106 patches). **Test next:** `sweetgpu=20 sweetgpuzap=1` first and read the `TrustZone returns %d, answer %#llx` lines -- if even the FAST query hangs, SCM is blocked from this kernel and the zap-via-SCM route needs rethinking (e.g. the TrustZone handling is the hypervisor's, not EL3's); if it answers (`returns 0, answer 0x1`), the hang is specific to yielding calls and that is the thing to fix before `sweetgpuzap=2`.
-
-**2026-10-24: 0105 = GPU step 20 (zap shader, out of secure mode). Written; booted as boot 21 (below) and hung on the first TrustZone call.** After `THE 3D CORE TAKES COMMANDS` (step 19) and before the `collapse:` teardown, step 20 unlocks the 3D core from secure mode the way Linux's a6xx_zap_shader_init does. The shader comes from the ADT: `mkadt.py --zap-mdt a650_zap.mdt --zap-seg a650_zap.b02` adds /sweet-gpu "zap-metadata" (= the .mdt = ELF32 header + program headers + hash segment; apollo a650 = .b00 148 + .b01 6712 = 6860 bytes) and "zap-segment" (= .b02, the one loadable segment, 1676 bytes). The SCM/PAS calls are SMCs the hypervisor passes to TrustZone (qcom_scm-smc.c, GPU is PAS image 13), all preemptible (no SCM_FAST, like Linux's qcom_scm_pas_*), retried on `interrupted`: (1) PAS_SHUTDOWN first, so a shader a kernel before this one left is given up; (2) PAS_INIT_IMAGE with the .mdt copied into a page of ours (round_page, dc civac + dsb); the file is checked = header + 32*segs + hashes; (3) PAS_MEM_SETUP pointing TrustZone at the reserved region **pil_gpu_mem 0x8681a000**, one page; (4) the .b02 written there through a write-combine mapping + `dsb sy`; (5) PAS_AUTH_AND_RESET. If INIT_IMAGE or MEM_SETUP is refused it is read as "TrustZone keeps an earlier shader" (HackiOS) and the command below is tried with it. Then **CP_SET_SECURE_MODE 0** (PM4 opcode 0x66) is appended to the ring after CP_ME_INIT (reusing step 19's `ring`/`at`, so wptr 9 -> 11) and waited for (rptr==wptr, rbbm_status bit 23 clear, no CP_HW_FAULT, no SMMU fault); success prints `THE 3D CORE IS OUT OF SECURE MODE`. Teardown: a loaded shader is handed back with PAS_SHUTDOWN (between GMU reset/GX collapse and RSCC sleep), as the next kernel loads its own (no phone restart between our kernels). Ports HackiOS steps 19 and 21 (redwood_adreno.c; redwood is a660/SM7325, so a650_zap.* and 0x8681a000 replace a660_zap.* and 0x8b71a000). **Not** included: the test write / GPU-filled frame (HackiOS step 21 tail and 22). Compiles clean (clang --target=aarch64, -Wall -Wextra; -Weverything adds no new warning class vs the before-file). Validator passes (105 patches, 82 series-created files replay). **Guesses to check on the phone (inference, not observed):** pil_gpu_mem 0x8681a000 is from the live DT (apollo GPU DT line below) but its *size* is unverified -- mem_setup asks for one page; and whether apollo's TrustZone authenticates a650_zap for this kernel at all is unknown, since the TrustZone probe (HackiOS steps 11-12) was never ported -- this is the first SCM call this kernel makes, so AUTH may simply be refused. The per-call `returns %d, answer %#llx` lines show what TrustZone says. **Test:** `sweetgpu=20`, ADT `--gmu-fw a650_gmu.bin --sqe-fw a650_sqe.fw --zap-mdt a650_zap.mdt --zap-seg a650_zap.b02`; expect `TRUSTZONE HAS AUTHENTICATED AND STARTED THE ZAP SHADER` then `THE 3D CORE IS OUT OF SECURE MODE`. Next after it works: Mesa freedreno + the test frame (HackiOS step 22).
-
-**BOOT 21 on apollo (2026-10-24, run 40095157597 = 0105, `sweetgpu=20`, ADT --gmu-fw --sqe-fw --zap-mdt --zap-seg, log `logs/apollo-boot21.txt`): stops at the first TrustZone call.** Steps 1-19 as boot 20 (CP_ME_INIT rptr 9 of 9, no faults). Step 20 printed `ask TrustZone to give up a zap shader a kernel before this one may have left` and `about to ask TrustZone give up the zap shader: smc 0x42000206, args 0x1 (0xd, 0, 0)`; **nothing after it in the persistent log** (observation). The user reports touch stopped working in this boot. Inference: the call did not return and the system hung there, which would also stop the touch driver; to be confirmed by a `sweetgpu=19` boot (touch should work, as in boot 20). Until step 20 works, boot with `sweetgpu=19` or without `sweetgpu`.
-
-**🎉 BOOT 20 on apollo (2026-10-24, run 40089740855 = 0104, `sweetgpu=19`, log `logs/apollo-boot20.txt`): THE 3D CORE TAKES COMMANDS.** Step 18: ring 0x1000000 -> 0x1b5e20000, SQE 0x1100000 -> 0x1b5e28000, context 0 tables 0x1b5e11000; **smr0=0x84010000 accepted** (stream 0 mask 0x401 as the DT has it), s2cr0=0 (translate, context 0), cbar0 0x1f300, sctlr 0x127, ttbr0 0x1:0xb5e11000, tcr 0x803519, fsr 0x400. Step 19: sqe_instr_base 0x1100000, rb_base 0x1000000, rb_cntl 0x800020c, apriv 0x6e; after CP_SQE_CNTL=1 status 0x1, no faults; CP_ME_INIT: **rptr 9 of 9**, status 0x1, int 0, cp fault 0, protect 0. Teardown: GBIF halt_ack 0x3 then released, slumber, GMU reset, RSCC asleep, both SMMU contexts off, CX collapsed. **Next:** the core is still in secure mode; the user is working on the zap shader step themselves (not written by the agent). Nothing after step 19 is written yet.
-
-**🎉 BOOT 17 on apollo (2026-10-24, run 40086545467 = 0101, `cpus=8 sweetgpu=17`, ADT --touch-fw --gmu-fw, log `logs/apollo-boot17.txt`): THE GMU POWERS THE 3D CORE.** cmd-db version 1, magic ok; gfx.lvl 0x30050: 0 48 64 128 144 192 224 256 320 384 416; cx.lvl 0x30000: 0 16 64 128 192 256 320 384 416; mx.lvl 0x30010: 0 16 128 192 224 256 320 384 416; MC0 0x50000, SH0 0x50004, ACV 0x5007c (= Linux), **CN0 0x50074 (Linux a650 table uses 0x500a4)**. GPU votes 0, 0x400202, 0x800203, 0x900304, 0xc00305, 0xe00406, 0x1000507; GMU 0, 0x400202. HFI perf table, bw table, core fw start, start all accepted (seq 1-4), rpmh_power_state 0. GX_BW_PERF_VOTE level 1 accepted. OOB: before sptprac 0xc0, gx gdsc 0x00222001, pll0 mode 0xd9000005 L 0x1f (595 MHz, already locked before); after gmu2host 0x80000000 (granted), sptprac 0, **gx gdsc 0xf8222800**; 3D core: rbbm_status 0x1, int 0, clock_cntl 0, cp_rb_base 0. Teardown: OOB clear, slumber accepted, cx busy 0x30000000, sptprac 0xc0, gx gdsc 0x00222801, rpmh_power_state 0xf; GMU reset; RSCC asleep (0x1010006); SMMU off; CX 0x00222001.
-
-**BOOT 19 on apollo (2026-10-24, run 40088722089 = 0103, `sweetgpu=19`, user saved the log as `logs/apollo-boot18.txt` again):** steps 1-17 as boot 17. Step 18: SQE 0x093 warning, ring 0x1000000 -> 0x1be4d4000, SQE 0x1100000 -> 0x1be4dc000, context 0 written and read back fine (cbar0 0x1f300, sctlr 0x127 = on + HUPCF, ttbr0 0x1:0xbe371000, tcr 0x803519) but **smr0=0 s2cr0=0: the stream entry (stream 0, mask 0x400) was not accepted**. The GMU's entry, written as its DT node has it (<5 0x400>), is; apollo's DT gfx3d_user is <0x0 0x401> (HackiOS: only the DT's own stream/mask pairs are taken). **0104**: core stream written as the DT has it, stream 0 mask 0x401 in match 0 (covers streams 0 and 1; the separate stream 1 entry dropped); gpu_smmu_stream takes the mask. Teardown clean as boot 17. **Test:** same ADT, `sweetgpu=19`.
-
-**BOOT 18 on apollo (2026-10-24, run 40087935654 = 0102, `sweetgpu=19`, ADT --gmu-fw --sqe-fw, log `logs/apollo-boot18.txt`):** steps 1-17 as boot 17 (GX on, gx gdsc 0xf8222800). Step 18: a650_sqe.fw 31632 bytes, version word 0x016dd093 -> **0x093 < Linux's 0x095: refused** (`microcode too old`); teardown clean as boot 17. Linux's minimum is about security fixes for untrusted command streams (a6xx_ucode_check_version), not function; Xiaomi's kgsl (no such check) runs this file. **0103**: the check only warns. Option for later (before userland submits commands): a newer a650_sqe.fw from linux-firmware (qcom/), kept out of git like the rest. **Test:** same ADT, `sweetgpu=19`.
-
-**2026-10-24: 0102 = steps 18-19 (booted: boot 18 stopped at the SQE version check).** 18: `mkadt.py --sqe-fw` -> /sweet-gpu "sqe-firmware"; version word (file word 1) & 0xfff must be >= 0x095 (Linux); ring 0x01000000/32 KiB and SQE (file minus first word, read-only PTE) at 0x01100000 in a new `core_space`, SMMU context 0 with HUPCF, streams 0 (match 0) and 1 (match 2), mask 0x400 (DT gfx3d_user <0 0x401>; HackiOS: the hypervisor only takes mask 0x400). 19: Linux v6.6 hw_init values for a650 (GBIF/RBBM halts 0, SECVID TSB 0, 12 ADDR_MODE regs, QSB sides 0x71620, QOS 3, UCHE ranges, ROQ 0x02000140/0x8040362c, mem pool 128, PC_DBG_ECO 0x00300200, UBWC hbb 16: RB 0x816 TPL1 0x6 SP 0x26 UCHE 3<<21, hang detect, APRIV 0x6e), no HWCG/CP protect/IRQ mask; SQE base, RB base, RB_CNTL 12|2<<8|NO_UPDATE; CP_SQE_CNTL 1; CP_ME_INIT (8 words) then wait rptr == wptr and rbbm_status bit 23 clear. Teardown: GBIF halt 1/2 and release before OOB clear; core matches/context off. Refactor: page tables per space (gmu_space, core_space), SMMU context/stream helpers shared with step 11 (same writes, same order). Step 15 now uses cmd-db's bus addresses (falls back to Linux's). **Not in 0102:** leaving secure mode (zap shader) and the test write/frame (HackiOS steps 19, 21, 22). **Test:** `sweetgpu=19`, ADT with `--gmu-fw a650_gmu.bin --sqe-fw a650_sqe.fw`; expect `THE 3D CORE TAKES COMMANDS`.
-
-**2026-10-24: 0101 = GPU phase 3, steps 15-17 (booted: boot 17, all pass).** Sources: HackiOS step_core_power (redwood_adreno.c 2062-2386), vendor kgsl_hfi.c hfi_start / kgsl_gmu.c gmu_rpmh_init + gmu_dcvs_set / adreno_a6xx_gmu.c oob_set/clear + a6xx_rpmh_power_off_gpu, Linux v6.6 a6xx_hfi.c (a650_build_bw_table, a6xx_hfi_start) and a6xx_gmu.c (fw_start, shutdown). **15** maps cmd_db 0x80860000/0x20000 wcomb (RAM below our 0xb0000000/highmem range, so intact), magic db 30 03 0c, prints gfx.lvl/cx.lvl/mx.lvl levels and MC0/SH0/ACV/CN0 addresses; perf table = 7 GPU levels 0/305/400/441.6/490/525/587 MHz (DT bin 0) at RPMh vlvl 0/64/128/144/192/224/256 (kona-v2-gpu.dtsi OPPs), vote = vlvl<<16 | mx index<<8 | gfx index (vendor setup_volt_dependency_tbl), ACD 0xffffffff; GMU levels 0 and 200 MHz at cx vlvl 0/48. BW table = Linux a650 (1 level off; ddr 0x50000 0x50004 0x5007c data 0x40000000 wait 1; cnoc 0x500a4 0x40000000/0x60000001 wait 1). **16** HFI v2 messages: PERF_TABLE (4, 59 words), BW_TABLE (3, 160 words), CORE_FW_START (14), START (10); header id | words<<8 | seq<<20, padded to 4 words with 0xfafafafa, HOST2GMU_INTR_SET bit 0, poll GMU2HOST_INTR_INFO bit 0, ack = type 1 with seq in word 1 bits 31:20, verdict word 2 == 0; debug queue drained and F2H ERR/DEBUG printed; no FW_VER (vendor skips it once the DTCM version is known, Linux never sends it). **17** GX_BW_PERF_VOTE (30) {ack 1, level `sweetgpulevel` default 1 = 305 MHz, bw 0}, then OOB GPU set = HOST2GMU bit 30, wait GMU2HOST bit 31, clear it; GX on when sptprac & 0xc0 == 0; then reads RBBM_STATUS/INT_0/CLOCK_CNTL/CP_RB_BASE at 0x3d00000. Prints gx gdsc 0x3d9100c, gx domain, pll0 0x3d90000 mode/L before and after. On failure: GMU log tail (16 events from pwr_col_cp_resp) + GMU status. Teardown now: OOB clear (bit 31), PREPARE_SLUMBER (33, 3 words) if the tables were sent + wait cx busy bit 23, GMU reset, GX GDSC collapse if still on (HackiOS gx_off), RSCC sleep (CONTROL_REQ 1, status0 bit 16, vendor a6xx_rpmh_power_off_gpu; also runs for sweetgpu=13/14 now), then SMMU off and CX collapse as before. Step 13 also writes CX_FALNEXT_INTF=1 (Linux, a650 family; vendor writes only FAL_INTF). Stub-compiled with -Weverything clean; object: MMIO only through gpu_rd/gpu_wr (`ldr w0,[x8]` / `str w2,[x8]`), the 3 writeback accesses are RAM (perf table, HFI queue copy). **Test:** `sweetgpu=17` (same ADT with --touch-fw --gmu-fw). Expected milestones in the log: `THE GMU HAS ITS TABLES AND IS STARTED`, `THE 3D CORE HAS POWER AND ANSWERS`. Next after it works: SQE microcode (a650_sqe.fw, needs mkadt `--sqe-fw`), zap shader via SCM, CP start (HackiOS steps 18-20).
-
-**🎉 BOOT 16 on apollo (2026-10-24, 0100, `cpus=8 sweetgpu=14`, ADT with --touch-fw and --gmu-fw, log `logs/apollo-boot16.txt`): THE GMU FIRMWARE RUNS, HFI QUEUES UP.** Blocks of a650_gmu.bin: prealloc ITCM 0/0x200, 0x200/0x200, 0x400/0x3c00; cache 0x4000/0x8000, 0x144000/0x13000, 0x157000/0x9000; DTCM 0x10004000/0x3fe0, 0x10007fdc/0x24; keep 0x60000000/0x1000; data (type 0xefbeadde) ITCM 0+0xc0, 0x200+0x140, 0x400+0x370c, 0x4000+0x55d0, 0x157000+0x398, DTCM 0x10004000+0xec0, 0x10007fdc+0x18. Mapped: 0x4000->0x1bad28000, 0x144000->0x1bb840000, 0x157000->0x1bb84c000, 0x60000000->0x1bb850000, log 0x60001000->0x1bb858000, HFI 0x60005000->0x1bb85c000; root table 0x1bad2c000. SMMU (hypervisor accepted): `smr1=0x84000005 s2cr1=0x1 cbar1=0x1f300 sctlr=0x27 ttbr0=0x10001:0xbad2c000 tcr=0x803519 fsr=0x400 sgfsr=0`. Versions core 0x20010008 power 0x20010008 hfi 0x20000001. RSCC seq_mem0 0xeaaae5a0, PDC enable 0x80000001. `fw_init_result 0x100, gmu2host 0, hfi_ctrl_status 0x1, breadcrumb 0xb0c0d10, fsr 0x400` (format bits only). Step 14: `hfi_ctrl_status 0x1 hfi_version 0x20000001: THE GMU'S MESSAGE QUEUES ARE UP`. Teardown clean (GMU reset, SMR/S2CR/SCTLR off, CX 0x00222001). **Next (phase 3, HackiOS step 17+):** HFI v2 messages per kgsl_hfi.c (INIT, FW_VER, perf table = GPU levels from DT pwrlevels mapped to RPMh ARC levels from cmd-db gfx.lvl/mx.lvl, BW table from ddr, start), GX power via OOB/HFI, then SQE (a650_sqe.fw), zap via SCM (a650_zap.mdt), CP start, test frame.
-
-**2026-10-24: GPU firmware from the phone** (`research/apollo-gpu/`, not in git): a650_gmu.bin 41548 bytes (sha256 df79fa8482fcc7587bb239b9c9e2b24bce4729893b990fe3f82b30da8175b01c), a650_sqe.fw 31632 (b4c27420fd6a5c6b511b254cc0fad8cdd40eea38ceb3418f895a1084f4460487), a650_zap.mdt 6860, .b00 148, .b01 6712, .b02 1676, .elf 13964. **Vendor kgsl facts (Xiaomi apollo-q-oss drivers/gpu/msm, cloned sparse at /home/user/micode/xiaomi_kernel_opensource):** adreno-gpulist.h a650v2 (6,5,0,ANY): gmu 2.0, a650_gmu.bin/a650_sqe.fw/a650_zap, veto_fal10, pdc_in_aop; GMU fw block format <addr,size,type,value>, types 1/7 = prealloc; gmu_vma: ITCM 0/16K, CACHE 16K..16M, DTCM 0x10004000/16K, NONCACHED_KERNEL 0x60000000; LOGMEM 4K; HFI 3 default queues + 1 disabled DSP, 4 KiB each, prio 10/10/40(/20); a6xx_gmu_fw_start (cold): FAL_INTF=1, GENERAL_7=1, _load_gmu_rpmh_ucode (RSC: status0 BIT24, slave id 1, hidden cmd2 data **0x80000000** (HackiOS a660: 0x80000021), override 0, pdc seq 0x4520, match 0x4510/0x4514, seq mem 0xEAAAE5A0 0xE1A1EBAB 0xA2E0A581 0xECAC82E2 0x0020EDAD; PDC in AOP -> only SEQ_START 0, ENABLE 0x80000001), load_gmu_fw, FW_INIT_RESULT=0, BOOT_CONFIG=load_mode (TCM_BOOT=2), QTBL addr/info, AHB_FENCE_RANGE_0 = BIT31|(0xA<<2)<<18|0x8A0, CM3_CFG 0x4052, **HFI_SFR_ADDR = chip 0x06050200** (0x06050002 packed), PWR_COL_CP_MSG = log | pages-1, power config (SYS_BUS/ICACHE/DCACHE 1, PWR_COL_INTER_FRAME_CTRL 0x9C40400, RPMH_CTRL |= 0xF11), GBIF_HALT 0, CP_RESP 0, SYSRESET 0, wait FW_INIT_RESULT & 0x1FF == 0x100 (0xBABEFACE for core <= 0x20010004), failure breadcrumb at DTCM byte 0x3fdc. **0100**: steps 11 (prealloc + uncovered data blocks backed, log/HFI after them in 0x6000_0000, page tables, SMMU context 1 / stream 5 / match 1 with readback check), 12 (TCM via registers + verify, rest memcpy), 13 (RSCC/PDC, HFI table 3 queues, config, start, logs init result/breadcrumb/SMMU fault), 14 (HFI_CTRL_INIT, wait status bit0). Teardown: GMU back in reset, SMR/S2CR/SCTLR off, CX collapsed. `mkadt.py --gmu-fw`, `tools/gmu-fw-info.py`.
-
-**BOOT 15 on apollo (2026-10-24, 0099 kernel, `cpus=8`, default sweetcpufreq=1): boots to Setup with all eight cores, user: "feels faster".** Milestone 10 done. No thermal management yet (only hardware LMh): watch heat; `sweetcpufreq=N` caps.
-
-**BOOT 14 on apollo (2026-10-24, 0099, `cpus=6 sweetgpu=10 ufslogsecs=1`, log `logs/apollo-boot14.txt`): CPU clock works, all ten GPU steps pass.** CPUFREQ (EPSS): domain 0 enable 0x3, 17 levels 300..1804, firmware request 13 = **1516 MHz** -> level 16, request reads 16, running 1804 MHz; domain 1 enable 0x3, 18 levels 710..2419, request 0 = **710 MHz** -> level 17, running 2419 MHz; domain 2 enable 0x2, 20 levels 844..2841, running 0 (cpu7 not started) -> level 19 requested. Busy loop (on cpu0, silver) 52760 -> 44352 us (+19 % = 1516->1804). User: "the phone feels faster now". GPU: steps 1-7 as boot 12/13; SMMU idr2 0x5511 (0x5311 in boot 13), smr0-5 = 0, s2cr random-looking and different each boot, cbar0-4 = 0, cb0 sctlr 0x1e5f870a ttbr0 0xd59c1f85:0xbd86f468 tcr 0x1aae27e6 fsr 0 -> SMMU state is uninitialized after CX power-up (inference): nobody (hypervisor included) has programmed it; we program our own streams/contexts like HackiOS step 13. Step 10: DTCM 0x3d71000 read back 0x600d0001 0x0a110002 -> **GMU memory writable, firmware can be loaded**. CX collapsed again.
-
-**BOOT 13 on apollo (2026-10-24, 0098, `sweetgpu=10`, user photo, no log: the probe ran before sweet_log_start):** steps 1-7 as boot 12; RSCC `drv_config=0x4000000a rsc_status0=0 pdc_slave_id=0x1 seq_busy=0 seq_mem0=0 tcs0_status=0x1`, gmu rscc_control_ack=0; SMMU `idr0=0x4c017e06 idr1=0x20000005 idr2=0x5311 idr7=0x24 scr0=0x270406 sgfsr=0` = 6 stream matches, 5 contexts, 8 pages of 0x1000 (layout matches the DT's 0x10000); smr0-5 = 0, s2cr0-5 = 0x17dacbff 0x0b7ec8ff 0x192ae3ff 0x0932eaff 0x2316faff 0x1ab2e9ff (look scrambled: hypervisor view?). **Froze on the first CBAR read (0x3da1000).** The old object code had exactly one post-indexed load, `ldr w2, [x27], #0x4` (the CBAR loop): writeback forms give no valid ISV, so the hypervisor cannot emulate the trapped access (HackiOS warns the same). **0099**: gpu_rd/gpu_wr are non-inlined `ldr wN,[xM]` / `str wN,[xM]` (value always in a register, never wzr; verified with objdump), CBAR reads moved to step 9 and announced one by one, probe on a kernel thread after `sweetgpudelay` (15 s) so the log keeps the CPUFREQ lines. CPUFREQ result of 0098 still unseen.
-
-**🎉 BOOT 12 on apollo (2026-10-24, run 40080519636 = 0097, `cpus=6 sweetgpu=6`): THE GPU BLOCK IS ALIVE.** Step 4: `cx gdsc = 0xf8222000, hw ctrl = 0x80001fe0: CX ON`. Step 5: memnoc_gfx 0x00004221, snoc_dvm_gfx 0x1, ddrss_gpu_axi 0x00100001 running; gmu rcg cfg 0x602 (200 MHz); gpucc cxo/ahb/cx_snoc_dvm/cx_gmu (0x00004221)/smmu vote running, cx_apb reads off (voted). Step 6: cm3_sysreset 1, boot_config 0, fw_init_result 0, cm3_cfg 0x4052, hfi 0/0, rpmh_power_state 0xf, sptprac 0xc0 (GX no power/clock), ao_gpu_cx_busy 0x30000000, **always-on counter 19198548 Hz**. CX collapsed again (0x00222001). **CPUFREQ root cause:** apollo's DT node is `qcom,cpufreq-hw-epss` (reg 0x18591000/0x18592000/0x18593000, `qcom,lut-row-size = <4>`, `qcom,skip-enable-check`), not OSM. Raw LUT (4-byte rows at 0x100): silver 0x0004000f (300 alt), 0x15..0x5e step = 403..1804 MHz (17 levels); gold 0x25..0x7e = 710..2419 MHz (18 levels); ENABLE 0x3/0x3/0x2. 0095/0097 wrote level 2 to OSM's 0x920 (nothing observable happened). **0098**: EPSS layout (LUT 0x100 row 4, PERF_STATE 0x320, DOMAIN_STATE 0x020 [7:0] running multiplier, no enable check), logs request and running MHz before/after; GPU steps 7 (RSCC 0x3de0000 reads), 8 (SMMU 0x3da0000 ID/SMR/S2CR/CBAR reads, layout check vs 0x10000), 9 (context 0 reads), 10 (GMU in reset, DTCM 0x3d71000 write/readback/restore).
-
-**BOOT 11 on apollo (2026-10-24, kernel run 40079234887 = 0096, `cpus=6 sweetgpu=3`, log `logs/apollo-boot11.txt`):** six cores `came alive` (mpidr 0x0..0x500). **CPUFREQ did nothing:** `domain 0: 3 levels 691..1804 MHz, firmware left level 0 (691 MHz)`, `-> level 2 (1804 MHz), readback 0`; `domain 1: 3 levels 1171..2419 MHz, level 0`, readback 0; `domain 2 not enabled by firmware (0x2)`; busy loop 52760 us before and after. Only 3 levels and a write that reads back 0 -> LUT layout/row size or control register wrong for this firmware (inference); 0097 dumps raw words 0x0-0xc, 0x100-0x1ff, 0x900-0x90c, 0x920-0x924 per domain; also need apollo's `qcom,cpufreq-hw` DT node. **GPU phase 1 (all reads fine):** gcc_gpu_cfg_ahb 0x00000001 running; memnoc_gfx 0x80004221 / snoc_dvm_gfx 0x80000001 enabled but off; iref 0x80000000; vote 0x52000 = 0x01206d7f (gpu_gpll0 0, div 0); GPUCC: pll1 mode 0 (off), gmu rcg cmd 0x80000000 cfg 0x1 (XO); ahb 0x80000001, cxo 0x80000001 (enabled, off), cxo_aon 0 running, cx_gmu 0x80004220, gx_gmu/cx_snoc_dvm/smmu vote off; **cx gdsc 0x00222001 = collapsed, not HW-controlled**; gx domain 0x003c0001, cx hw ctrl 0x00005ff4. **0097**: steps 4 (CX GDSC on), 5 (GCC votes 0x52000 b15+b16, memnoc/snoc/ddrss_gpu_axi 0x71154, GMU RCG -> 0x602 = GPLL0 div 300 MHz/1.5 = 200 MHz, gpucc cxo/ahb/cx_apb 0x1088/cx_snoc_dvm/cx_gmu/smmu vote on), 6 (GMU 0x3d6a000 regs as HackiOS step 6 + always-on counter rate; 19.2 MHz = alive); CX collapsed again afterwards unless sweetgpukeep=1.
-
-**2026-10-24: GPU plan.** User asked for GPU acceleration like HackiOS (github.com/oosexgang/hackios-xnu-kernel + hackios-xnu-userland; POCO X5 Pro redwood, SM7325, Adreno 642L, iOS 16.5): kernel `bsd/dev/redwood_adreno.c` (4125 lines, 22 logged steps: GCC/GPUCC, CX GDSC, GMU fw a660_gmu.bin, RPMh/HFI, SMMU contexts, TZ zap shader via SCM, SQE microcode, ring, test fill) + `iokit/Kernel/RedwoodGPU.cpp` (1295) [APSL 2.0]; userland Mesa 25.0.7 freedreno on Darwin + fake libdrm (`tools/mesa/redwood-drm`) + `userland/src/eagl.c` (4205, GL ES bridge injected into backboardd) [MIT]. Apollo GPU from the live DT (`research/apollo-gpu/dt-gpu.txt`, user): kgsl-3d0@3d00000 (0x40000) chipid 0x06050002 irq 300, cx_dbgc 0x3d61000, rscc 0x3de0000, isense 0x3d8b000; gmu@3d6a000 (0x30000), PDC cfg 0xb290000, PDC seq 0xb490000, irqs 304/305, AOP mbox; gpucc@3d90000 (0x9000, qcom,gpucc-kona), gpu_cx_gdsc 0x3d9106c, gpu_gx_domain_addr 0x3d91508, gpu_cx_hw_ctrl 0x3d91540; kgsl-smmu@3da0000 (qsmmu-v500, skip-init, 3-level tables), TCU 0x3dc2000, TBUs 0x3dc5000/0x3dc9000, SIDs gfx3d_user 0x0/0x401, secure 0x2/0x400, gmu_user 0x4/0x400; pil_gpu_mem 0x8681a000; pwrlevels 305/400/441/490/525/587 MHz (670 on speed bins 1,2,4). Firmware on the phone: /vendor/firmware/a650_{gmu.bin,sqe.fw,zap.mdt,zap.b00-b02}. **0096 `bsd/dev/sweet_gpu.c`** (phase 1, `sweetgpu=N`, default off): 1 read GCC gpu_cfg_ahb 0x71004 / memnoc_gfx 0x7100c / snoc_dvm_gfx 0x71018 / iref 0x8c014 / vote 0x52000 b15,b16; 2 enable gpu_cfg_ahb only if off; 3 read GPUCC pll1 0x100, gmu rcg 0x1120, branches 0x1078/0x109c/0x1004/0x1098/0x1064/0x108c/0x5000, cx gdsc 0x106c, gx domain 0x1508, cx hw ctrl 0x1540 (offsets: Xiaomi gcc-kona.c, gpucc-kona.c). CI check: run 40078187131's object list contains sweet_cpufreq.o (0095 really built).
-
-**2026-10-24 later: touch "works flawlessly" (user), GUI slow.** User photo of the boot console: `SWEET CPU: requested=6 selected=6 (limit=8)`, ml_processor_register cpu_number 0..5, cpu0 and cpu1 `came alive`, cpu2 being started when the photo was taken: all six cores come up (verify with `grep -a 'came alive' log`). Probable cause of the slowness (inference): nothing sets the CPU clock; Android's qcom-cpufreq-hw raises it, XNU has no driver, so the cores run at the bootloader's level. **0095** `bsd/dev/sweet_cpufreq.c` (started first in sweet_ufs.c's attach): OSM domains 0x18591000/0x18592000/0x18593000 (upstream sm8250.dtsi, unverified on apollo: check `qcom,cpufreq-hw` in dtb/apollo-live.dts), ENABLE 0x0 bit0, LUT 0x110 + 32*i ([31:30] src: 0 = 300 MHz alt, else 19.2 MHz x [7:0]; [18:16] core count, fewer than row 0 = boost), PERF_STATE 0x920 (Xiaomi qcom-cpufreq-hw.c std offsets). Logs table + firmware level per domain, sets the highest non-boost level (`sweetcpufreq=0` log only, `=N` cap at N MHz), times a 20M-iteration loop before/after. No thermal software (LMh hardware throttling only): watch heat.
-
-**🎉🎉 TOUCH WORKS ON APOLLO (boot 10, 2026-10-24, kernel run 39988450601 = 0093, `cpus=6 sweettouchstage=4 sweettouchdelay=20 sweettouch_debug=1`, ADT with `--touch-fw` from Xiaomi's kernel source).** Log: `trim id 0e 00 00 72 66 03 = NT36675` -> `fw 139264 bytes, image 0x20000, version 0x10 (bar 0xef)` -> `fw 15 partitions (ovly 0 info 13), ILM sram 0 size 0x13b1b, DLM sram 0x27140 size 0x4377` -> **`fw running, reset state 0xa0 (attempt 1)`** -> report loop at 0x22d00; user: "THE TOUCH WORKS NOW". The first `raw` lines (`ff b4 33 59 c7 a5 ff ...`) are the event buffer before the first touch. Not yet checked: coordinate accuracy over the whole panel, multi-touch, edge swipe (home gesture, 0071). **0094**: default sweettouchstage=4 and sweettouchdelay=20; if the download fails the driver stops instead of polling SRAM garbage. All inputs on apollo now work (touch, power, volume up/down).
-
-**2026-10-24: touch firmware source found.** It is compiled into Xiaomi's kernel: MiCode/Xiaomi_Kernel_OpenSource `apollo-q-oss` `firmware/Makefile` has `fw-shipped-$(CONFIG_TOUCHSCREEN_NT36xxx_HOSTDL_SPI) += novatek_nt36675_j3s_fw01.bin novatek_nt36675_j3s_mp01.bin novatek_ts_fw.bin novatek_ts_mp.bin`, and `apollo_user_defconfig` sets it =y. That is why the file is on no partition (phone search) and why the stock kernel holds only the name table. Get it: `curl -LO https://raw.githubusercontent.com/MiCode/Xiaomi_Kernel_OpenSource/apollo-q-oss/firmware/novatek_nt36675_j3s_fw01.bin.ihex && objcopy -I ihex -O binary novatek_nt36675_j3s_fw01.bin.ihex research/apollo-fw/novatek_nt36675_j3s_fw01.bin`. Verified (cloud session): 139264 bytes, sha256 429137d357f25c62be6652c179041fe2f1a815e4890bbd531eb1506110bbe628, image 0x20000 ("NVT"), FW_VER 0x10 / bar 0xef, header end 0x100 (13 info sections, no overlay), ILM bin 0x100 -> SRAM 0 size 0x13b1b crc 0xe8c003e3, DLM bin 0x18100 -> SRAM 0x27140 size 0x4377 crc 0x4bb1244b, Header partition 0xff bytes -> 0x27040. novatek_ts_fw.bin is identical. The user's extracted fastboot-ROM `vendor` (no apollo firmware, qdcm files for nt36672e 90Hz / nt36525 truly panels) was probably not apollo's ROM; not needed now. `tools/nvt-fw-find.py` also recovers this blob from a kernel image (tested with the real file embedded in random data).
-
-**HANDOFF END OF 2026-10-23 (read this first).** State: apollo boots XNU (`cpus=6`) to iOS Setup; all three buttons work (0084); touch: SPI + chip ID work (boot 9), the firmware download (0093, CI run 39986366019) is written and NOT yet tested. **Next action:** user downloads + converts the firmware from Xiaomi's kernel source (curl + objcopy, see the 2026-10-24 entry above) into `research/apollo-fw/`, then boots the 0093 kernel with `mkadt.py --highmem --touch-fw research/apollo-fw/novatek_nt36675_j3s_fw01.bin` and boot-args `... cpus=6 ... sweetfb_noconsole=1 sweettouchstage=4 sweettouchdelay=20 sweettouch_debug=1 ufslogsecs=1` (full line in README step 3), pulls `logs/apollo-boot10.txt`. Look for `fw running, reset state 0xa?` and changing `raw` lines while touching; on failure the `fw not running ... crc-flag ... ilm/dlm` line compares the bin/golden/result CRCs. After touch works: make sweettouchstage=4 the default, check raw finger coordinates vs 1080x2400, then cpus=8, the red band on the Setup page, USB networking (0072-0077 addresses for SM8250). All apollo patches 0082-0093 are on `main` (merged 2026-10-23).
-
-**🎉 BOOT 9 on apollo (0092 kernel run 39983230953, log `logs/apollo-boot9.txt`): SPI TALKS TO THE TOUCH CHIP.** `gpio8..11 cfg 0x1 -> 0x84`, then `trim id 0e 00 00 72 66 03 = NT36675`. The report loop then read the same 24 bytes from 0x22d00 forever (`raw 7b b4 33 59 e5 a5 ...`): SRAM garbage, no firmware running. **0093** ports Xiaomi's host download (nvt_download_firmware_hw_crc): parse the bin header (ILM/DLM at 0/12, CRCs at 0x18/0x1c, info sections from 0x30, overlays), bootloader reset + RD_FAST off, write every partition (size+1 bytes, 4 KiB SPI chunks) to SRAM, program ILM/DLM DES/LENGTH/golden CRC banks (0x3F128/0x3F118/0x3F100, 0x3F12C/0x3F130/0x3F104), BLD CRC enable (0x3F30E |= 0x80), clear 0x22D60, host cmd 0xAE at 0x22D50, BOOT_RDY 0x3F10D = 1, wait reset state 0xA0..0xAF at 0x22D60 (logs CRC flags/values on failure, 3 attempts). The firmware comes from the ADT: `tools/mkadt.py ... --touch-fw research/apollo-fw/novatek_nt36675_j3s_fw01.bin` adds /sweet-touch "firmware" (round-trip tested with a 200 KB blob). `sweettouchfw=0` skips the download. SPI xfer: rx may be NULL, timeout now 10 ms without FIFO progress (large writes).
-
-**BOOT 8 on apollo (0091 kernel run 39980776488, log `logs/apollo-boot8.txt`):** clocks OK (`GCC branch 0x17008 hw-gated`, `SE4 clocks on, clk-sel 0`), `SPI setup div=4 m-clk=0x41 word=0x4 pack=0x7f8fe/0xffefe`, transfers complete without error, but `trim id 00 00 00 00 00 00`. Inference: SE4's pins are not muxed. Xiaomi pinctrl-kona.c: `PINGROUP(8..11, NORTH, qup4, ...)` -> gpio8-11 north tile, function 1 = qup4 (boot 4 read gpio8 cfg=0x1 = GPIO mode). **0092**: before the SPI setup, set gpio8-11 cfg = func 1, 6 mA, no pull (0x84), logged before/after; `sweettouchmux=0` skips.
-
-**BOOT 7 on apollo (0090 kernel run 39978207125, cpus=6, stage 4, log `logs/apollo-boot7.txt`): no hang.** Touch pins GPIO 38/39 are in the **south tile 0x0f500000** (cfg=0x1 defaults; west/north read 0). SE4: `fw=0x101 proto=1` (SPI) m-clk=0x11 clk-sel=0. Reset pulse ok (`rst io=0x3 irq io=0`). GCC: `vote=0x41043c0` (our bits 6-9,14 set) `rcg=0 cfg=0x100000 dfs=0x21`; DFS levels: 0=0x1 (XO/1), 1-4=0x2601, 5=0x605, 6-7=0. Stopped at `GCC branch 0x17008 still off (0x80000002)`: s_ahb has hwcg_bit 1 in gcc-kona.c (HW clock gating, CLK_OFF reads 1 while idle) -> my check was wrong, not the clock. **0091** skips the halt check for branches with HW_CTL (bit 1), like Linux.
-
-**BOOT 6 on apollo (0089 kernel run 39976278533, cpus=6, stage 4; user photo):** screen showed steps 1-3 and stopped at `SWEET TOUCH: step 4: SPI setup + chip ID`, then the phone crashed. Reaching step 4 means SE4 0x990000 reported protocol 1 (SPI firmware present). The persistent log only had `starting in 20 s` (hang before the next flush). Diagnosis (inference): stage 2 read only GENI common registers (0x40/0x48/0x68/0x7c/0xe24/0xe28) fine; the first SPI register write (0x2xx) hung because the SE4 serial clock is off under fastboot boot. **0090**: vote GCC (0x100000) APCS_CLOCK_BRANCH_ENA_VOTE_1 0x52008 bits 6-9 (wrap0 m/s AHB, core, core 2x) + 14 (S4), check halt regs 0x17004/0x17008/0x23000/0x23008/0x174cc BIT31; S4 RCG 0x174d0: in DFS mode pick the first level with cfg&0x371f == 1 (XO/1) as SE_GENI_CLK_SEL, else program XO/1 (as sweet's touch_clocks). Values from Xiaomi apollo-q-oss gcc-kona.c.
-
-**Xiaomi apollo touch driver source** (MiCode/Xiaomi_Kernel_OpenSource branch `apollo-q-oss`, `drivers/input/touchscreen/nt36672c/`, sparse clone at /home/user/micode/xiaomi_kernel_opensource in the 2026-10-23 cloud session): NT36675 EVENT_BUF_ADDR **0x22D00** (0088 guessed 0x2fe00), trim ID read = set page 0x1F600 + read 0x4E (= **0x1F64E**, 0088 used 0x1fb104), IDs `{0x0C|0x0E|xx, xx, xx, 0x72, 0x66, 0x03}`, bootloader reset = write 0x69 to SWRST_N8 then 5 ms then write 0 to SPI_RD_FAST_ADDR; carrier_system 2 / hw_crc 2 (host download with HW CRC: BOOT_RDY 0x3F10D, ILM/DLM/BLD length+dest regs 0x3F114..0x3F13A, see mem_map.h); IRQ_TYPE_EDGE_RISING; 1080x2400; SPI read = len+1 dummy, data from rx[2] (matches 0088); firmware via `request_firmware()` (DT fw-name, default novatek_ts_fw.bin); bins mark sector ends with "NVT"/"MOD". **0089** applies these values. **Firmware file is on NO partition of the user's phone** (find over /, /vendor, /odm, /system*, /product, modem: nothing; stock kernel only has the names). Source options: Xiaomi official fastboot ROM vendor image.
-
-**Live DT (user: `adb pull /sys/firmware/fdt` from recovery -> `dtb/apollo-live.dts`, not in git):** touch is `/soc/qupv3_se4_spi: spi@990000/touch_spi@0` (spi-max-frequency 10 MHz); `ts_novatek`: `novatek,reset-gpio = <&tlmm 0x26 0>` (**GPIO 38**), `novatek,irq-gpio = <&tlmm 0x27 0x2001>` (**GPIO 39, rising edge**), swrst-n8-addr 0x3f0fe, spi-rd-fast-addr 0x3f310, fw novatek_nt36675_j3s_fw01.bin; TLMM = `pinctrl@f000000` qcom,kona-pinctrl reg 0xf000000/0x1000000 (phandle 0x65). The earlier "gpio 8/9, spi@994000" notes were wrong. NT36675 is flashless: Linux downloads that firmware every boot, so without a download the IC can answer bus reads but should not report touches. **0088** (driver rewrite): SE4 0x990000, GPIO 38/39, TLMM map 0x40000 per tile, IRQ active-high, stage 4 = GENI SPI setup (sweet's generic GENI init + mode 0, CS0, 8-bit, packing 0x7f8fe/0xffefe, M_CLK div `sweettouchdiv` default 4) + NT36xxx bootloader reset (0x69 -> 0x3f0fe) + trim-ID read at 0x1fb104 (logged) + report loop reading event buffer `sweettouchbuf` (default 0x2fe00, guess) with the nvt 6-byte finger format. Boot-args: sweettouchse/tlmm/rst/irq/div/buf.
-
-**BOOT 5 on apollo (0086 kernel run 39970150347, cpus=6, sweettouchstage=4, log `logs/apollo-boot5.txt`):** no hang. North tile found again; `step 3: reset pulse` -> `reset pulse done (gpio 8)` (GPIO writes in the north tile are fine). **SE 0x994000: `fw=0x203 proto=2` = UART firmware, not SPI** (hw0=0x20102864 hw1=0x20104800: 16-word FIFOs, 32-bit). Transfers: `SPI timeout done=0 tx=40 rx=0 status=0xf1`, then `SPI error irq=0x2`. So 0x994000 is not (or not configured as) the touch SPI SE. **0087**: `sweettouchse=PA` selects the SE; stage 4 refuses transfers unless protocol 1 (SPI). Next: find the novatek node's parent spi@ address and status in apollo's live DT.
-
-**User test (2026-10-23): `cpus=6` boots on apollo and is noticeably faster** (SM8250: cpu0-3 A55, cpu4-6 A77, cpu7 A77 prime; kernel treats them as one cluster). `cpus=8` not reported yet. If a hang appears, re-test with cpus=1 before blaming a driver.
-
-**BOOT 4 log (`logs/apollo-boot4.txt`):** volume-up = **PPID 0x0c5** (PM8150 GPIO6: `rt=0x1 mode=0 en=0x80 subtype=0x11 -> input`), presses toggle gpio(0xc5) 0x1 -> 0. Touch pins are in the **north TLMM tile 0x0f900000**: `rst cfg=0x1 io=0x1 irq cfg=0x1 io=0` (west/south read 0). cfg=0x1 = reset default (GPIO func, pull-down, 2 mA, input): ABL did NOT set up the touch pins. Reset reads high despite the pull-down (driven by the IC side?, guess). GENI SE 0x994000: `status=0 irq=0 tx-fifo=0 rx-fifo=0`, readable without hang. **0086**: stage 2 also logs SE FW revision/protocol, M clock cfg, clk-sel and FIFO HW params. Next: stage 3/4 on the 0085 kernel (`sweettouchstage=4 sweettouch_debug=1`).
-
-**BOOT 4 on apollo (2026-10-23, kernel run 39967009457 = 0084 + 0085, sweettouchstage=2, sweetfb_noconsole=1):** user reports **power, volume-up and volume-down all work** (which PPID 0084 picked: see the `SWEET KEYS: volume-up on (ppid ...)` line in `logs/apollo-boot4.txt`, not yet seen). Touch still off (stage 2 = reads only); waiting for the stage-1/2 TLMM tile and GENI SE values.
-
-**BOOT 3 log (`logs/apollo-boot3.txt`, user pull):** `SWEET KEYS: arb=0x50010000 apids=512 pon-apid=13 gpio-ppid=0x4c1 gpio-apid=254 pon=0x4/1 gpio=0/1 mode=0x1/1 en=0x80/1 subtype=0x10/1` -> 0x4c1 exists on apollo but is an OUTPUT (mode&3 = 1) -> correctly withheld; 0084 tries 0x0c5 first. `SWEET TOUCH: rst cfg=0 io=0` / `irq cfg=0 io=0` at TLMM 0x0f100000 -> gpio8/9 are not in the west tile (configured pins never read all-zero; the IRQ line idles high). **0085**: stage 1 reads gpio8/9 in the west/south/north tiles (0x0f100000/0x0f500000/0x0f900000), uses the first non-zero one, `sweettouchtlmm=PA` forces one; stage 3 refuses GPIO writes without a tile.
-
-**BOOT 3 on apollo (2026-10-23, 0083 kernel run 39963693449, sweettouchstage=1, user photo): iOS Setup "Siri" page on screen.** No hang, so stage 1 TLMM reads are safe (values not yet seen; the earlier hang is in the GPIO writes/reset or later). Boot 2 (0082 kernel, sweettouch=0) also booted. Touch off by design at stage 1. Volume-up dead: `SWEET KEYS: read error pon-ok=1 gpio-ok=0 arb-status=0x1` every 5 s = the volume-up GPIO was withheld (not an enabled input) and the thread counted the missing GPIO as a read error. **0084**: probe 0x0c5 (PM8150 GPIO6, Xiaomi kona gpio-keys; guess), 0x4c1, 0x1c1 and take the first enabled input, one log line each; no error spam without volume-up. Kernel text over the GUI: boot-arg `sweetfb_noconsole=1` was not set. Bottom third of the Siri page drawn red: unexplained, ask whether sweet showed the same.
-
-**BOOT 1 on apollo (2026-10-23, kernel from CI run 39960680543, cpus=1, user photo):** XNU boots on SM8250 and the iOS userland on userdata runs (launchd execs softwareupdated/xpcproxy/siri embeddedspeech, backboardd IOKit matching for IOAcceleratorES, AKS selectors from suggestd/healthd/coreidvd/coreduetd). Last touch line: `SWEET TOUCH: apollo NT36675 @ SPI 0x994000 RST=gpio8 IRQ=gpio9`; "reset pulse done" never appeared; other processes logged a little longer, then the phone hung and rebooted (hard hang -> watchdog, guess). Suspect: first TLMM access at 0x0f100000 + 0x8000/0x9000 (tile or XPU-protected region; unverified). **0083** makes the touch driver staged (`sweettouchstage`, default 1 = TLMM reads only; 2 + GENI SE reads; 3 + reset pulse; 4 full) and logs before each access. Next: boot 0083 with stage 1, then raise. Also test the 0082 kernel with `sweettouch=0` to confirm touch is the cause.
-
-**Start of the apollo bring-up (2026-10-23).**
-
-**Observed:**
-- Commits 8b1ea62 / 2fb6c69 / 8cda14d (user): shim GIC/IMEM/timer PPIs for SM8250 (vtimer INTID 27, ptimer 30, restart reason 0x146bf65c), mkadt FB 0x9c000000 size 0x2300000, VTIMER_INTID 27, HIGH_MEM_SIZE 4 GiB, compatible + `xiaomi,apollo`/`qcom,sm8250`; patch 0082 (NT36675 SPI touch + volume-up). The shim builds cleanly (checked with clang --target=aarch64, -Wall -Wextra).
-- As committed, **0082 was malformed and would have failed CI**: the sweet_keys.c hunk header said `-136,7 +136,10` for 7/9 lines (`patch`: "malformed patch at line 949"), and the sweet_touch.c hunks were diffed against the 0060 version of the file, not the version after 0062/0063 (3 of 4 hunks rejected). The root-level copies `0082-apollo-novatek-touch.patch` / `sweet_touch.c` hold the same content.
-- `boot.txt.bin` (since removed from the tree; 4198400 bytes = the 1025-block log ring, committed by the user) is **all zero bytes**: no persistent log was written on that boot. Whether the kernel ran at all is unknown.
-
-**Done 2026-10-23 (this session):**
-- 0082 regenerated with `diff -u` against the files as left by 0060..0081; `patch -p1` and `git apply --check` both pass. The intended driver (root `sweet_touch.c`) was kept, with these changes: GENI opcode in M_CMD0[31:27] (it was in the low bits, with the length OR'd in); full-duplex equal TX/RX lengths; TX queued and RX drained while the command runs (69 bytes per report read can exceed the SE FIFO depth); NT36xxx read framing (addr & 0x7f, one dummy byte, data from byte 2); all MMIO/reset work moved into the thread after `sweettouchdelay` (default 45 s, like sweet) instead of blocking `sweet_touch_init`'s caller; rate-limited errors with 1 s backoff instead of a permanent `dead` after one timeout; the first non-empty raw report is always logged. Keys: volume-up PPID 0x4c1 then 0x1c1 (the user's fallback), `sweetvolup=0xPPID` override, GPIO register offsets derived from the PPID. Both files were stub-compiled with clang -Weverything (only unused-register-macro warnings).
-- `tools/validate-repo.py` now checks hunk line counts and replays every series-created file (80 files) through all patches with `patch -p1` (0.6 s). It flags the old 0082 with 3 errors. `xnu.yml` runs it as an Ubuntu `validate` job before the macOS build.
-- README rewritten for apollo. `.gitignore`: `logs/`, `*.img`, `*.simg`.
-- Removed (user OK, 2026-10-23): root duplicates `0082-apollo-novatek-touch.patch` / `sweet_touch.c`, `boot.txt.bin` and the CI zips (`xnu-kernel.zip`, `xnu-buildtree.zip`). They remain in git history.
-
-**Guesses / unverified (check first on apollo):**
-- TLMM GPIO 8/9 at 0x0f100000 + n*0x1000: SM8250's TLMM has west/south/north tiles (0x0f100000 / 0x0f500000 / 0x0f900000); which tile holds GPIO 8/9 is unchecked (no network to the Linux sources in this session).
-- Volume-up PPID: on many SM8250 boards vol-up is PM8150 GPIO6 (PPID 0x0c5); try `sweetvolup=0xc5` if 0x4c1/0x1c1 read nothing.
-- NT36675 event buffer: reads go to address 0 of whatever page is selected; the real point data needs the 0xff page select to EVENT_BUF_ADDR from the NT36675 memory map. Boot with `sweettouch_debug=1` and look at the `SWEET TOUCH: raw` lines.
-- HIGH_MEM_SIZE 4 GiB from 0x1_00000000 was not checked against apollo's `/memory` node and reserved-memory carve-outs.
-- Kernel-side sweet assumptions still present: CPU topology (0078 cpus=8 = 6×A55 + 2×A76), RPMh L11C touch rail (0062, now unused by touch), USB QSCRATCH/DWC3 addresses (0072–0074), display power (0079).
-
-**Next:** push → CI kernel build with the new 0082 → boot with `cpus=1 sweettouch_debug=1`, then pull the log. If the log ring is empty again, use the framebuffer console (`sweetfb_noconsole` unset) to see how far the kernel gets.
-
-## Earlier notes
-
-The 2026-10-14 … 2026-10-18 session logs (first XNU boots, iOS root image versions, USB, the first GUI) were trimmed on 2026-10-25; they are in git history: `git show aa5c123:NOTES.md`. The reference sections below still apply.
-
-## QEMU emulation (2026-10-15)
-- `tools/mkadt.py OUT.adt --qemu` = same ADT with QEMU virt GICD 0x08000000 / GICR 0x080a0000 / CNTFRQ 62.5 MHz.
-- `tools/qemu-sweet.py PAYLOAD OUTDIR [--secs N] [--hmp "x /8gx ADDR"] [--gdb]`: host-side copy of shim/loader.c
-  (segments + ADT + boot_args at their PAs, 6-instruction stub sets x0 and jumps), `-M virt,gic-version=3 -cpu cortex-a76`
-  (same ID_AA64MMFR0 as Kryo 470), 4G RAM so 0x9c000000 fb and 0xb0000000 kernel are plain RAM.
-  Outputs `fb.png` (the screen), `regs.txt`, `qemu.log` (exceptions with ESR/FAR/ELR). `--gdb` halts with a stub on :1234
-  (system `gdb` + `set architecture aarch64`, `hbreak *VA` works with the MMU on).
-- Not emulated: Qualcomm XPUs, ABL, real panel, PSCI conduit (QEMU virt uses hvc). Hardware still decides those.
-- Example: `python3 tools/mkadt.py /tmp/q.adt --qemu && python3 tools/mkpayload.py xnu/out-0013/kernel.development.sweet /tmp/q.adt /tmp/pq.bin --cmdline 'debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam' && python3 tools/qemu-sweet.py /tmp/pq.bin /tmp/q`
-
-## Layout
-- `backup/`  partition dumps + full sdb..sdf LUNs, `SHA256SUMS` (all verified on-device == local)
-- `dtb/`     live FDT (from OrangeFox), PixelOS boot.img dtb, dtbo, dts versions
-- `shim/`    bare-metal boot shim (`./build.sh` -> `out/shim-boot.img`)
-- `research/` mainline sm7150 dts, XNU pe_fiq.c etc, PocketDarwin patches
-- `tools/unpack_bootv2.py`
-
-## Device access
-- No root in PixelOS 17 (user build, adb root disabled). Root = `fastboot boot recovery/recovery.img` (OrangeFox R12.0_2, temp boot, not flashed).
-- `fastboot boot` works for stock boot.img, OrangeFox, and our shim.
-- Shim resets itself via PSCI SYSTEM_RESET; IMEM restart_reason 0x77665500 is seen
-  (bootreason=bootloader) but ABL still boots Android, so it does not stop in fastboot.
-
-## Hardware facts (live DT + shim measurements)
-- Framebuffer (ABL cont splash): 0x9c000000, 1080x2400, stride 4320, a8r8g8b8, panel is DSC *video* mode (no kick needed).
-- RAM: 0x80000000+2G, 0x100000000+0xfcc00000. Live reserved-memory = PixelOS base dtb + sweet dtbo fixups.
-- GICv3: GICD 0x17a00000, GICR 0x17a60000 (stride 0x20000, 8 PEs). GICD_TYPER 0x007B041D: SecurityExtn=1 (DS=0).
-  ABL leaves GICD_CTLR = 0x10 (ARE_NS on, groups off). Writing 0x13 reads back 0x12: EnableGrp1A (bit1) is the one that matters.
-- GIC Group 1 VERIFIED (shim 2c): vtimer INTID 19 = 30 IRQs/300ms, ptimer INTID 18 = 30, SGI 1 to self = 10/10.
-  ICC_SRE=1 already, ICC_CTLR 0x8440, priority/enable writes stick. GICR_IGROUPR0 and GICD_IGROUPRn read 0 from NS
-  even though Group 1 delivery works (RAZ in NS view) - do not use them as a health check.
-  INTID 28 shows pending constantly (unknown PPI 12).
-- Timer 19.2 MHz. Qualcomm PPI numbering: secure-phys/phys/virt/hyp = PPI 1/2/3/0 -> vtimer INTID 19, ptimer 18 (NOT 27/30).
-- PSCI 1.1 via SMC, SMCCC 1.1. CPU_ON ok; SYSTEM_SUSPEND and SYSTEM_RESET2 unsupported.
-- SMP: CPU_ON works for all 7 secondaries (MPIDR 0x81000n00).
-- Entry EL1, MMU off, x0 = DTB (magic ok). ID_AA64MMFR0 = ...101122: 16K granule YES, 4K YES.
-- No serial console: debug UART SE is in SPI mode on sweet. Screen is the only debug channel.
-
-## XNU implications
-- XNU GICv3 path (pexpert/arm/pe_fiq.c, VMAPPLE) puts the timer (PPI 27) in Group 0 = FIQ. With SecurityExtn=1,
-  Group 0 is secure -> impossible from NS EL1. Need: Group 1 IRQ, ICC_IGRPEN1, INTID 19, and the timer handled in the IRQ path.
-- XNU VMAPPLE PSCI uses `hvc`; sweet needs `smc`.
-- PocketDarwin NonAppleGenericCpu.patch only swaps -mcpu=apple-h7 for -march=armv8-a.
-
-## Milestone 3 (2026-10-14): 16K MMU verified
-- ABL loads the Image at 0x80080000 (base 0x80000000 + 0x80000) regardless of text_offset=0.
-- 16K granule, T0SZ=28 (L2 start, 32MB blocks), MAIR 0x44ff00, TCR 0x1409CB51C, PARange=2 (40-bit PA).
-- Only own image pages WB (Qualcomm XPUs: never map carve-outs cacheable); fb Normal-NC; rest Device.
-- AT S1E1R checks all as expected; unmapped -> translation fault L2.
-- Fill fb: 110 ms (MMU off) -> 3.5 ms (NC). Memory loop 70 ms -> 0.7 ms. vtimer + SGI IRQs still fine with MMU on.
-
-## XNU loader design notes (xnu-8796)
-- Entry: `_start` -> `start_first_cpu`, x0 = boot_args (PA), MMU off, EL1. boot_args: Revision/Version 2,
-  virtBase/physBase/memSize/topOfKernelData, Boot_Video (fb 0x9c000000, rowBytes 4320, 1080x2400, depth 32),
-  deviceTreeP/Length (ADT), CommandLine[608], bootFlags, memSizeActual.
-- start.s maps [kernel mach header .. physBase+memSize) with cacheable BLOCKS. On Qualcomm every XPU carve-out
-  must therefore lie below the kernel: use physBase = 0xb0000000 (above ramdump_fb 0xaf000000+16M,
-  cdsp_sec, qseecom), end before rmtfs 0xfde01000 -> memSize ~0x4d000000 for bring-up.
-- Base ADT: iPhone 8 d20ap DeviceTree from iOS 16.7.16 IPSW (tools/remotezip.py + tools/adt.py; LZFSE payload).
-  Template values are empty: the loader must fill chosen/*, memory-map, cpu*/reg etc. like iBoot.
-- XNU build: GitHub Actions (xnu.yml) via blacktop/darwin-xnu-build, MACOS_VERSION=13.5.
-  New-clang fixes in xnu/patches; Xcode 16 iig is incompatible (IORPC.kernelContent) -> macos-14 runner, oldest Xcode.
-
-## Kernel architecture plan (SWEET machine config)
-- First stock build (VMAPPLE) is arm64e (PAC). Kryo 470 = ARMv8.2, no PAC -> SWEET must build plain arm64
-  (HAS_APPLE_PAC is only defined for __arm64e__, so arm64 drops PAC automatically).
-- Template: VMAPPLE (16K pages, GICv3 code in pe_fiq.c) minus APPLEVIRTUALPLATFORM hypercalls/paravirt PAC,
-  plus BCM2837 (generic ARM: no APPLE_ARM64_ARCH_FAMILY Apple sysregs). Do not link the KDK lib<cfg>.os.*.a.
-- Timer: XNU expects it on FIQ (sleh_fiq -> rtclock_intr). SWEET: GIC Group 1, so sleh_irq must ack ICC_IAR1,
-  route INTID 19 to the same timer path, SGIs to cpu_signal_handler, EOI via ICC_EOIR1.
-- SMP/interrupts: open-source AppleARMSMP (USE_APPLEARMSMP) needs an IOInterruptController (AIC role) and an
-  IOPMGR (CPU power -> PSCI CPU_ON via SMC). Plan: built-in IOKit classes (SweetGIC, SweetPMGR, platform
-  expert) compiled into the kernel and matched via iokit/KernelConfigTables.cpp -> no closed kexts needed.
-- Debug: xnu patch 0003 sweet-fbcon = kprintf drawn on the framebuffer (ADT node "sweet-fbcon").
-- ADT /arm-io ranges must not map to parent 0 (pe_arm_get_soc_base_phys()==0 disables serial): use parent 0x1000000.
-
-## Status 2026-10-14 late: first XNU boot attempt
-- SWEET kernel builds (CI run 38635343732, patches 0001-0009). Verified offline: arm64, no PAC, no >v8.2 code,
-  70300 classic relocs all in range (slide 0 = no loader work), entry = __start.
-- Boot: shim loader worked (initrd 0x846F0000-0x855FE3E0, BOOTARG 0xB1FF8000, JUMP 0xB146A488) but screen stayed
-  red -> xnu died/hung before serial_init (fbcon). kprintf is a no-op before STARTUP_SUB_KPRINTF.
-- Historical next-step plan (patch 0010, now implemented and built; see active handoff above): early fb debug channel
-  1. start.s start_first_cpu (after mov x20,x0 / mov x21,#0): PA marker band (MMU off, direct store to 0x9c000000).
-  2. start.s after both create_bootstrap_mapping calls: add ONE block entry to the existing V=P L2 table
-     (x25 + 2*PGBYTES; do NOT call create_bootstrap_mapping again: fb and RAM share L1 entry 0, it would replace
-     the L2 table). Entry = TYPE_BLOCK|VALID|SH(OUTER)|ATTRINDX(CACHE_ATTRINDX_WRITECOMB=1)|AF|PNX|NX|0x9c000000,
-     index = (va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT.
-  3. new osfmk/arm64/sweet_early.c (+files.arm64 entry): sweet_early_mark(n) colored bands at screen bottom and
-     sweet_early_putc using iso_font via VA=PA while the bootstrap TTBR0 is live; disable before
-     arm_vm_init's set_mmu_ttb(invalid_ttep) (arm_vm_init.c:2148).
-  4. markers in arm_init after PE_init_platform, ml_parse_cpu_topology, cpu_bootstrap, kernel_startup_bootstrap,
-     cpu_init, before arm_vm_init.
-  5. panic hook at top of panic_trap_to_debugger: va_copy + _doprnt(fmt, &copy, sweet_early_putc, 16).
-  Verify with tools/xnu-cc.py (compile+symbols) and patch-order simulation before the single CI run.
+CI commit 651e7fbf5c49d5450d55af4984984c857c1afef4, run 41306610630,
+completed the build and all patch-application checks. The separate validator
+retains the old 0137 advisory. The downloaded kernel passed ZIP CRC, SHA-256
+and TOP/CPUSTAT/FBST/KEYS markers; it has not been run on the phone.
+
+### Chronod trial closed; CPU and A660 driver priority
+
+The chronod-only profile used the unchanged 0153 kernel and settings. The user
+reports no perceived change, but the saved execution still contains chronod,
+so successful process disable was not established. The real override became
+315-byte XML with only dhcp6d/bootpd/FTPproxy; a checked pending-journal overlay
+resolves to the same path and bytes. The original 401-byte rollback profile
+booted once at 12:57:02 UTC; subsequent runtime and actual-file readback remain
+pending while Recovery USB is being reconnected. Do not repeat any recorded
+flash/boot intent, and do not resume chronod or low-resolution experiments.
+
+The user explicitly prioritizes actual multi-core CPU and Adreno 660 drivers.
+0155 adds an opt-in bounded remote xcall/timebase observation after 0154. Its
+normal xcall/handler prefix is unchanged; one-use static storage retains late
+callbacks, each sender makes one CAS attempt, and callbacks never wait. Host
+ASan/UBSan scenarios total 146, two real arm64 translation units compile, and
+main-owner independent fuzz=0 target replay matches the candidate. The patch
+has no device acceptance and is not a black-screen or performance repair.
+
+Actual vendor GPU firmware was extracted through bounded raw LP/EROFS reads
+and verified against file layout and checksums. The source view is the raw
+LP base, not a verified Virtual A/B COW view. GPU startup still lacks confirmed
+runtime resource/ownership handoff. GMU/HFI protocol and memory-contract code
+is being implemented in scratch; no renderer, hardware init or acceleration
+has been enabled.
+
+### Recovery readback closes rollback and supplies native CPU/GPU state
+
+The 0153 rollback runtime has matching fresh double-read tails and passes all
+core/touch/key/30-window checks. The five injected writes report no error.
+The actual override is again exactly 401 bytes, original SHA-256
+4a973f56392542a9aee375f96c2b7570137acf6ce52c4a868806dbb71acb1f19;
+the pending-journal overlay independently resolves to the same original path,
+record and bytes. Forty-two files were copied and rehashed in
+backup/chronod-ab-20261101/rollback-completed. The trial is closed.
+
+One new Recovery boot supplies /proc/cpuinfo, eight MIDRs, topology and three
+qcom-cpufreq-hw policy tables. CPU0-3 MIDR is 0x412fd050, CPU4-6 0x411fd410,
+and CPU7 0x411fd440. All are online in Recovery; the policy domains are 0-3,
+4-6 and 7, with selected-table maxima 1804800/2419200/2841600 kHz. Recovery
+uses the performance governor and reports those current values. These are
+native Linux observations, not proof of XNU big-core execution.
+
+The cached KGSL model is Adreno660v2. Its selected ten-level table is
+840/778/738/676/608/540/491/443/379/315 MHz, and gpuclk returns configured
+active-level 315 MHz, not a hardware clock measurement. The kernel version
+suffix matches Lineage source commit 7ede20c8692e. Existing globals debugfs
+is unavailable; no device open, ioctl, mount, module load or GPU init was
+performed. The other 97 bounded read items are captured. Because adb exec-out
+can return zero for a remote head error on merged stdout, capture-audit.json
+records source availability separately from transport status. These files
+are hash-verified under backup/native-performance-20261101.
+
+0155's first CI run 41310291455 failed because its new private header was not
+in the XNU export list. The build rule now appends venus_smp_probe.h only to
+EXPORT_MD_LIST before MakeInc.rule. The three runtime source files are
+unchanged. Both actual TUs compile with a dedicated exported-header layout
+after removing the candidate/osfmk shortcut. CI commit 06c7088 starts run
+41311100710; hardware remains untested.
+
+That 0155 build subsequently succeeded. Its artifact is being fetched by a
+process-local adapter of the frozen 0153 fetcher; the original helper is not
+modified. The normal runtime code still matches the independent concurrency
+review. Hardware remote callback/timebase acceptance is pending.
+
+### 0156 fixes the explicit Venus CPU-mask ceiling
+
+The SWEET default forced cpu_boot_arg=1 whenever cpus= was absent, also when
+cpumask= was present. Since cpus and cpumask are mutually exclusive, a mask
+intended for CPU0+CPU4 could select only CPU0. For exactly venus=1 plus an
+explicit mask and no cpus argument, 0156 allows the existing eight-node loop
+to filter the mask before dense logical IDs are assigned. Defaults, cpus=N,
+other boards and the boot-CPU/mutual-exclusion rejection remain unchanged;
+zero or above-bit7 masks are marked invalid. There is no MMIO, clock, power,
+GIC, PSCI or scheduler change.
+
+The actual old/new topology functions and real XNU boot parser ran against
+the captured eight-node ADT: 2,352 cases/63,562 ASan+UBSan assertions passed.
+The full changed machine_routines.c compiles as a real arm64 TU. Main-owner
+independent fuzz=0 reconstruction from vanilla through the actual final
+155 export patch matches the candidate target SHA. CI commit 463995e, run
+41311817945, is building. This is a source selection fix, with no big-core
+or UI performance acceptance yet. Any later mask profile must remove all
+cpus= tokens, and the 155 physical0/0x100-only observer cannot validate a
+0/0x400 or 0/0x700 pair without a separate reviewed extension.
+
+### 0155 two-A55 interactive sample and 0158 big-core trial preparation
+
+0155 dual10xcall booted once at 13:59:21 UTC. The user confirms home screen,
+click/scroll and slight subjective improvement. Fresh double-read console SHA
+92ee0f5deefc607ebddda93a7fb0bd824c97d6c94ea553b85b5d29afb8ba1bd0
+records selected2, 2/2 CPU initialization, PSCI target0x100 and timer progress
+on both CPUs. All four rounds/twelve callback identities, payloads and ACKs
+pass. The owner independently recomputed the four raw points and both clock
+brackets; CNTFRQ is 19.2MHz and all intervals contain zero. This establishes a
+sampled two-A55 interactive run, not eight-core, complete SMP/cache/TLBI or GPU
+acceptance. No percentage UI improvement or CPU-only cause is inferred.
+Runtime UUID was not directly printed; the flashed artifact UUID and new
+runtime code path are separately bound. Fifteen runtime files are rehashed in
+backup/smp155-20261101/runtime-dual10xcall.
+
+0157 adds default-off read-only cmd-db observation for the actual Venus RAM
+range and exact GPU ARC/BCM resources. No GPU/RSC/clock/SMMU commands occur.
+0158 keeps the prior bounded callback protocol but fixes each permanent slot's
+expected physical identity for exactly0/0x100,0/0x400 or0/0x700. Its normal
+sender and log schema remain unchanged;608 sanitized checks and two real TUs
+pass. Main-owner full158 target replay also includes the actual157 BSD patch.
+CI f93ae496084d9e9a9e854255524f3753390a34ce/run41316350552 built successfully.
+Kernel CRC/SHA, all required executable definitions and actual acyclic sender
+control flow pass. Three images were independently unpacked and backed up.
+The A78 profile preflight passed and reboot-bootloader was sent; flash/boot
+and actual A78/GPUOBS readback are still pending at this note's timestamp.
+
+GPU speed-bin0 is confirmed by two1-byte reads of the dedicated QFPROM cell;
+the kernel already extracts its3-bit field, so no second host shift occurs.
+The same current DT reports DDR type8. GMU/HFI revision APIv2 closes the three
+independently reproduced lifecycle issues; it still has no live hardware
+adapter or renderer. Its159 source-only build candidate is separate from
+the158 device kernel and has not been enabled.
+
+
+### 0158 A78 first boot and dormant GMU source integration status
+
+The A78 pair profile booted exactly once at 2026-11-01 15:20:31.901210 UTC,
+using the already checked CI158 kernel and image SHA
+7ab07692a88330e41d03057601aff11f5c820103085478ed9e9b6e10b4dd52c2.
+All six deploy phases completed once; A78 UI and fresh console readback are
+still pending. No recovery phase or X1 trial has occurred. No eight-core or
+A78 improvement is inferred from image preparation or the prior A55 sample.
+Ten current deployment receipts are rehashed in the ignored backup directory.
+
+0159 dormant GMU/HFI core CI96bad3c/run41319301023 and0160 native HFI vote
+constructors CIf085252/run41322779790 both built and passed every-patch checks.
+These source objects have no live init caller; GPU execution and rendering
+remain unverified. The workflow validate job retains the earlier0137 parser
+issue and must be distinguished from actual successful build/link. The0160
+revision additionally rejects misaligned runtime RPMh addresses; actual
+cmd-db values must still come from this phone, not test fixtures.
+
+The complete latest native Recovery capture, including the actual GMU reg
+base03d6a000 despite its node name, dedicated bin0 cell and provider details,
+is now backed up and independently rehashed:224 files/1113462 bytes. The
+GPU plan corrects its stale node-name address and cached-clock wording,
+records the raw-LP firmware boundary, and separates a future GMU handshake
+from the existing Apollo Mesa/CoreAnimation bridge's still-needed A660 port.
+
+
+### 0161/0162 native phases integrate and the full CI workflow passes
+
+CI commit0ede3a3b3512624981a91e4290ac04dc23d33eda/run41326406670 completed
+with both build and Linux validate success. The source-only161 seal3b44bf68
+is unchanged. Main integration adds only its standard BSD object registration;
+power C/H remain byte-identical to that seal. Integrated161 patch SHA
+f76e90baf021172dc9d52881d378f2ba3e421716d7eaa8873d1befb67e0dc0f4.
+Sealed162 patch stays aa765988337d38c643c356b11076083ed92d1cd1624eaceb0dc2f85dd19cea33.
+All12 final core files,2 power files and unchanged160 vote files match the
+independently replayed combination with zero fuzz/offset. There is no boot
+caller, real hardware lease, GPU execution or renderer acceptance.
+
+161 includes real source-ordered CX/local-clock/native-register/PDC-RSCC
+control logic, actual-operation callbacks and strict one-shot retention. Its
+final new ASan/UBSan and TSan suites each pass18083 checks. Independent review
+closed refusal/reentry and exact DDR request issues; the no-scope error path
+only latches atomic stop/effect evidence.162 API3 requires after-upload native
+configuration and exact AB0/IB1761718kBps ACK, then independently checks MMIO
+under the same held token before reset release. Its two targeted sanitizer
+runs each pass175190 assertions. All are host models, not hardware grants.
+The genuine rail/clock/SMMU/IRQ/platform backends are still being implemented.
+
+0137 originally had five context lines before its insertion and only one
+after. Main normalized it to standard three/three context. Old/new zero-fuzz
+replays through160 yield exactly the same27648-byte sweet_ufs.c SHA
+7e543ca1fb777635de594c1af17caa046d1051cf742a6c2e177d92ffef289b5d.
+Linux CI validate now passes, independently confirming the format-only repair.
+This does not change or reuse any frozen158 device artifact/action.
+
+All8 host preparation is complete, still gated off. Main independently unpacked
+the vendor header/gzip/CPIO/payload, nine kernel segments/entry, full original
+ADT/DTB/RAM and all573 command bytes. Onlymaskff selects8, no cpus token,
+XCALL0, GPUOBS1; all other profile controls match the reviewed baseline.
+Image SHA2da2b58a06efb4fea4e87c40b051f0a7b95a0b68be086ff5e33b8b9d614fc58e.
+The253 directed helper checks and42 frozen files are host evidence only.
+Real A78/X1 readback and generic owner/user UI acceptance files are absent;
+actual gate status is false. No all8 device action or acceptance was created.
+
+### 0163/0164 transport and read-only provider integration
+
+The main owner independently replayed163 from the root162 series with zero
+fuzz/offset and matched all9 sealed candidate files. Patch SHA
+9229a9a0906b6b818efbe7fb06c153f254b20363a6247ecab20be0a88dae61d9
+retains the original touch MMIO sequence and the existing rh_lock. New source
+references require actual touch completion and the two-pass private157 source.
+Twenty protocol model cases, ten old/new touch traces, nine actual-producer
+owner cases under ASan/UBSan and TSan, and five actual BSD TUs passed before
+integration. These tests use synthetic registers, not hardware receipts.
+
+The164 narrow revision removes pre-prepare HUB from the bootstrap mask, now31
+(GPLL0/XO/CX/MX/MXC), while later165 still requires all127 capabilities. Its
+two C sources are unchanged from the original seal. Main added only two BSD
+object registrations to the source-only patch, giving integrated patch SHA
+b28b8e52a36ef3935b4388b1f56d1252c2b020301bf1a3bbf3fc33e752c2d249.
+All three files match the revised seal; actual dependency query deliberately
+returns MISSING/held0. Root and CI repository validation both pass164 patches
+and137 created files. CI79ddb1af94ce322568edb2602b489d1db04745db,
+run41332186914 completed with full build, every-patch and Linux validate success.
+
+Both164 seals were independently rehashed (195 original and54 revision files).
+The163 candidate and receipt hashes were also independently verified. Ignored
+backup/gmu-transports164-20261101 contains488 rehashed files/8258834 bytes,
+including pinned source and independent integration results. No new caller,
+firmware operation or GPU runtime acceptance occurred. FASTBOOT and ADB remain
+absent on this check; the A78 image was not redeployed or recovered.
+
+### 0165/0166 full CI and independent source integration
+
+CI5eed37e8758fd2833a07e30db9194908515c98c0/run41334545717 passed build,
+every-patch checks and Linux validate. Main rehashed165's144-file seal and
+replayed its10 candidates from exact164 bytes with zero fuzz/offset. Patch SHA
+035c9b15c517c7cc33a602b5de50b76c46557660921c8c8fe778054c9cbe2b00.
+Source review covers controller, tables, namespace/legacy writer serialization,
+actual allocator/pmap/cache and narrow hardware callback policy. Existing24
+targeted sanitizer cases and6 actual TUs are preserved; no broad rerun occurred.
+Actual164 negative linkage still returns MISSING/held0 before165 MMIO.
+
+Main then replayed the166 narrow revision, patch SHA
+8ee4ff03cfcea0cc1a537174fa18f6689e419cbb2aea69c76b35ca76c579ecd9,
+matching all5 candidates and preserving165 build objects. It waits without
+rh_lock, uses a genuine boot UUID/private source and registers only once.
+Only a real scope can observe164; logging follows scope release. Main found
+and closed the small completion-before-unlock race: the pure getter now reads
+both completion and rh_lock, never acquiring the latter. Its3 new getter
+cases/actual TU supplement the original36 cases/3 TUs, without rerunning them.
+The final26-file revision and68 original sealed entries were rehashed; both
+older seals remain intact. Root/CI validation passes166 patches/146 created
+files. Backup/gmu-mapping166-20261101 preserves318 files/13552801 bytes.
+
+No165/166 device call or runtime result exists. A55 read-only host preparation
+is separate from the still-pending158 A78/X1/all8 device sequence. New167
+ACTIVE proxy,168 ADT firmware source and169 real platform broker remain source
+work in temporary directories, not running GPU support. No root replacement
+or replay of consumed158 actions occurred.
+
+### 0166 prepared image, 0167/0168 integration and the high-memory defect
+
+The166 host trial is sealed at /tmp/venus-gmu-readonly166/device-trial,
+seal d7e4199349feb6d5842fccac613b49df85bf1973765052a735e17c816d68b021.
+Main rehashed47 frozen files and independently inflated the downloaded kernel
+member, recomputed ZIP CRC460814138, parsed actual UUID51d308b3-8b55-3f68-9668-cb6f038f0c32,
+LC_UNIXTHREAD entry,9 loadable segments and18 executable definitions. Vendor
+header/DTB match both143 and the separate verified Lineage recovery source;
+all original3191568 ADT bytes, root files and RAM bounds remain identical.
+Image24768512B SHA ccd6f1cabbd5b17ffe7e5ec7d28ab5f12fe000b725923a0c901f576c9a7e9e7a,
+command545B without truncation. All three write gates are absent and rejected
+if nonzero. Nine new reader groups pass with actual lowercase ok/missing log
+names. The log's snapshot SHA and MXC table remain kernel-reported source
+facts, not independently recomputed raw RAM by the reader.50 files/70201395B
+are rehashed under backup/gmu-readonly166-20261101/prepared. There is no actual
+Recovery identity, deployment intent or runtime/owner acceptance.
+
+Root168/152 created-file validation and CIeb19ef81325fd00a2ee9bdd82873f279ebb2fbce,
+run41337791651 passed complete build, every-patch checks and Linux validation.
+167's304-file seal was rehashed and all11 candidate outputs match zero-fuzz/
+offset replay. Final167 patch1137774f84ab080b120f5ae26583cfe1dd6f980e9bf7dbda46cbfde08eedc20c
+keeps the existing serializer and native XO/DDR semantics; actual same-owner
+ACTIVE31 production is implemented, still default off and without a caller.
+The old-Apps-unknown to DT proxy384 conversion is explicit policy, not a
+nondrop guarantee. SLEEP/WAKE remain unknown/unowned, with no unvote path.
+Independent final review found no blocker.8 actual TUs and20 new producer/
+9 HUB cases are host evidence; none are device results.
+
+168's C/H match their34-file source seal exactly; main only adds one BSD
+object registration, final patch6ded9c4d484b87e16cdb55fbc1eab618035a0634c15a099f8fec91cd6efffd6f.
+The checked fixed55256B raw-LP firmware source stays out of git; the provider
+only returns its private copied/hashed/parsed ADT bytes. The host helper adds
+one new node to a new ADT, preserving all original data.11 sanitizer cases,
+one actual BSD TU,10 helper cases and independent raw-byte restoration pass.
+No firmware authentication, COW-overlay identity or execution is inferred.
+167/integration/review backup346 files/6320817B and separate168 backup39 files/
+3571360B are verified; the old frozen166 image remains unchanged.
+
+Main found a real165 integration defect before hardware execution: the actual
+XNU ADT starts managed RAM at0x100000000, but the allocator and table checks
+limited PA below4GiB.169 temporary incremental source removes only that PA
+restriction, keeping32-bit IOVA and enforcing observed SMMU IAS/OAS before
+the first controller write. Actual vm_resident max_pnum0 semantics and native
+GMU's64-bit coherent DMA mask were checked.10 new high-memory/fault witnesses
+pass;32-bit IAS and OAS each reject with zero writes. This source correction
+was not integrated or device-tested at that checkpoint. The following entry
+records its later source integration; no GPU run has occurred.
+
+### 0169–0171 real backend, provider and worker integrate with full CI
+
+CI5d189b03f5de81c060f798ffe0340f1e06373bea/run41341951875 completed successfully:
+build124953668354, every-patch checks and Linux validate124953668500 all pass.
+Main independently rehashed169's26 sealed files,170's127 and after170's16.
+Original169 patchf7bf07766de0c1d15d6633ef5356139a2c0ac294cdbc38226c1427f3ab000c44
+replays from root168 with zero fuzz/offset. Five changed existing created files
+also match fresh reconstruction through the root168 series. All14 candidates
+and every untouched base file match; the standalone170 C/H match its seal.
+
+Integrated170 patch0cec179392e5c7168f6a21f08f4d706b12fa6903fd7781bd8616a345f30da37c
+combines those C/H, the reviewed three-file after170 increment and exactly one
+standard BSD object. Genuine167 completion and164 authentication precede170
+bind/step/query. A pending or missing/ON-without-handoff provider never reaches
+161 PREPARE. Each new root scope gets a fresh typed170 query; its single child
+borrows the unchanged receipt/time. Native management clock precedes GPUCC
+reads; bit11 follows the real CX-on poll, is allowed by only its exact RMW
+policy, and is independently required in post96. The source-plan digest is
+the actual final power.c SHAef3263cd7293c4f3dbf19ba70d1c82f2b9ec3e364bcf67c52518afe730cae306.
+
+169 also fixes the initial165 high-PA ceiling for the actual managed RAM
+starting at4GiB. Physical pages/table descriptors may use the architectural
+bound; IOVA remains32-bit and actual SMMU IAS/OAS are checked before its first
+controller write. Original165/166/169 seals remain untouched. Ten high-memory
+and fault witnesses, source boundary/helper cases and actual TUs passed in
+their separate package. The final170 integration adds only three targeted
+joint cases and three TUs; it does not rerun the old large models. Successful
+FW/HFI paths in these cases still model OS APIs,163/167 and hardware/FW.
+
+Integrated171 patch2bd07e58aa49d06fa71429c9946f7e4f8bcf527e5f3d3816523644339a07ef51
+adds the approved pacing query, thin worker, one BSD object and one Venus-only
+UFS hook. Worker SHAe3a2c0550bf4f158f9859ed937ac3220e8eec4babd77e2b8390900c4c71a4e09
+requires all seven gates exactly1 and diagnostic0 before one atomic attempt.
+Short native polls get zero scheduler delay, source waits are bounded, and
+all waits/logs require an authenticated no-active-scope hint. Unknown release
+sets a sticky failure and exits quietly without step/retry/forced release.
+The worker limits are65536 steps and180s of checked monotonic time, not a
+hard real-time scheduling guarantee. Standard thread termination is not a
+claim that a retained hardware lease has been released.
+
+The real query ABI returnsOK for a copied snapshot, carrying driver state in
+out.result. Main corrected the new boundary model to that convention, then
+reran only its29 ASan/UBSan cases. All pass with the same final worker SHA as
+the actual BSD TU. Independent read-only review of worker/pacing/ACK/hook
+has no concrete blocker; report SHA1f2818696aaa7e451f55ba08bd38e56d6e56d119ab8db6a4ce987e08309de9fa.
+Final170/171 patches independently replay with zero fuzz/offset and exact
+candidate bytes. Root validation passes171 patches/163 created files/34 Python
+tools/18 shell scripts. Backup/gmu-platform171-20261101 contains771 rehashed
+files/35294898B plus later worker-seal and exactCI metadata supplements.
+
+The G1 helper/image preparation is separate and still underway. No new device
+phase, Recovery identity, deployment intent, runtime result or owner acceptance
+exists. Current fastboot/ADB listings are empty; last known action remains158
+A78's single15:20:31UTC boot. Its real readback, thenX1/all8, remain first when
+the user returns. G1 will target only freshFW_INIT and a new sequence-matched
+HFI version ACK. GX/CP/SQE/ZAP, the startup HFI vote packets, drawing and actual
+iOS acceleration remain unverified and outside this worker's execution path.
+
+### 0171 G1 image is independently unpacked and the runtime reader is sealed
+
+Main fetched only the unique kernel member from that exact successful CI:
+compressed6983571B, uncompressed18273032B,
+SHA206c805a2846dd8182f9dad28bfc842ffb7c600ec0cf666f3308dd1337e48e69.
+Actual LC_UUID is29e6b570-20db-3b95-96ed-8bd3feacb4a3. Six new artifact-boundary
+groups pass;166's old kernel is rejected. No old large suite was repeated.
+After the main fetch, one host prepare produced a55-g1 only, image25653248B
+SHAa2b0511be582ea87790586372aabbe793586b90549ac1a433090dec3ace80ed7.
+There is no new physical device action, identity, intent or acceptance.
+
+Main's verifier imports none of the packaging/device/ADT helpers. It directly
+re-inflates the compressed member, recomputes CRC/SHA, parses actual Mach-O
+UUID,37 unique executable definitions,9 segments and LC_UNIXTHREAD entry
+fffffe00074bd488; it then unpacks vendor header/gzip/newc and compares every
+payload segment. Both original143 and the separate Lineage header/DTB match.
+The575-byte command is exactly the frozen166 baseline minus readonly plus
+the three explicit driver gates. All seven gates are1, with2A55/10Hz and
+unchanged touch/default-disabled diagnostics. The independent rawADT decoder
+checks exact55256B firmware and776903B nativeDT bytes/hashes; removing their
+two added nodes and restoring root child count recovers all3191568 original
+bytes, including four root files/eight CPU nodes. EnhancedADT is4023928B.
+Payload memory/bootargs/entry/RAM bounds all pass without regenerating image.
+
+A separate actual-binary check finds the sole BL to worker_init at
+fffffe0007539e38 fromfffffe000751a488, inside sweet_ufs_rootdev+0x670 where
+the compiler inlined static sweet_ufs_init. Actual ADRP/ADD decoding recovers
+the seven gate names plus diagnostic; seven compare-to-one checks, the atomic
+attempt and one kernel_thread_start/thread_deallocate path remain. This is
+reachability/gate-shape evidence, not proof that the phone ran the code.
+
+Verifier and binary receipts are under /tmp/venus-gmu171-owner-review.
+The separate prepared-artifacts backup has18 files/75807708B, independently
+rehashed at source and destination. New runtime-reader semantics now pass
+five new pure boundary groups and independent read-only review;
+counters retain their actual meaning: write-attempts
+covers169 raw_write only, scopes is cumulative token_count, and retained
+means a prepared memory owner is present. None independently proves all
+hardware writes, current active scopes or a configured SMMU/held rail set.
+Only the complete fresh FW/HFI chain can establish the intended G1 result.
+
+The first parser run caught a real host-reader defect: the stage regex did
+not accept digits in p2/bind-p2. The narrow correction passes all five groups;
+the initial failed receipt is preserved. Epoch==nonce, power12 andP2state13
+are checked against the actual final169/161/162 sources, not fixture guesses.
+Absent CPU/touch/GPUOBS and directly printed kernel UUID stay unreported;
+explicit conflicts fail. A capture without a terminal, including an uncertain-
+release quiet exit, cannot pass. Raw capture/intent/Recovery/exception ASTs remain identical
+to166; no real reader or device helper was executed for these tests.
+
+Final G1 host seal SHA
+cdd1891cc099a16563db86300d3bc1454f5b394ec579b4868caf00278d1d4970
+contains55 files/76144445B. Main rehashed every entry and copied56 files
+including the seal/76154033B with independent source/destination readback;
+40 independent-review files are also rehashed. Review report SHA
+34d6d153c809629625b15125602f47fcdb6b16c67e1dd13fa45bb39f966664ba.
+The source/input pins and19 current Python syntax checks pass. No native-current,
+deployment, runtime directory or owner acceptance exists. Device actions remain
+pending the user's physical return; the original158 A78 readback takes priority.
+
+- 2026-11-12/13 America/Chicago: prepared host-only framebuffer A/B candidates from the restored UI image. The 30 Hz candidate changes only `sweetfb_hz=10` to `30` (same 596-byte command, same kernel/ADT/root/touch/shim, `sweetgpu=0`, `sweetcpufreq=0`); independent structural verification passed with vendor_boot SHA `08b83a8a00bc09443c3c095d183cca352390e56487aef33e2ca38780cf6e3c9f`, payload SHA `9cf9ec1fb589ad4aa8cc6b58b4c887ef34cd7c6c56f0987c3c3fdcd2fc94c732`, and no device operations. The previously prepared 60 Hz candidate remains host-verified with vendor_boot SHA `4d91a8144a006610372be4d0bd6ca9349fcd8571267d79fa5f9be2f93d54e32b`. These candidates still use CPU framebuffer only; fresh boot, persistent-log attribution, bounded framebuffer stats and user A/B are required before any performance claim. Device boot remains pending a candidate-specific authorization.
+
+- 2026-11-12 America/Chicago: host audit identified the next two bounded performance paths. The existing A660 G1 backend already has firmware upload/readback, native pre-reset/PDC-RSC, HFI init, queue and FW version ACK, but does not yet enqueue the seven stock-derived startup vote packets; a default-off, one-shot packet/ACK extension is the next GPU host milestone. Separately, the live Venus DT exposes exact EPSS domains at `0x18591000`, `0x18592000`, and `0x18593000`; a future default-off domain0-only cpufreq experiment needs exact DT/range checks, bounded request/readback, and no retry/boost. Neither path has run on the phone.
+
+- 2026-11-12 America/Chicago: added host-only patch `0176-venus-gmu-startup-votes-candidate.patch`. It adds no caller and keeps hardware access disabled; the state machine only consumes the existing seven packet templates, allocates fresh HFI sequence numbers, rings a supplied queue adapter, checks queue-1 ACKs, tolerates bounded stale ACKs, and permanently stops after unknown transport outcomes. `tools/test-venus-gmu-startup-votes.sh` passes with address/undefined sanitizers. Full patch, Python and shell validation passes through 0176; no device operation or runtime GPU result exists.
+
+- 2026-11-12 America/Chicago: prepared paired framebuffer candidates with the same bounded `sweetfb_stats=1` instrumentation: `performance-next/fb-rate-10-stats` and `performance-next/fb-rate-30-stats`. Both preserve the same kernel/ADT/root/touch/shim and all GPU/CPUfreq gates; only the rate and the shared stats setting differ from the restored UI command. Independent verification passes, with no device operation. Vendor_boot SHA-256 values are `a88a2ede3cda0ad5db18325e4c935bf7acc8de541c9a48dee8d2bb467751413e` (10 Hz) and `95519234e723045c648fb01211f9097858ff6e09c4c08b9372957d931bef4c17` (30 Hz).

@@ -5,9 +5,11 @@ recovery/
 # third-party/Apple sources fetched for reading
 research/
 shim/out/
+out-clang-*/
 xnu/out/
 xnu/out-*/
 __pycache__/
+out/
 # build outputs and device logs: CI artifacts, boot images, pulled kernel logs
 logs/
 *.img
@@ -15,3 +17,6 @@ logs/
 *.zip
 /*.bin
 sweet-userland/
+# Mi 11-specific private artifacts
+research/venus-*
+logs/venus-*

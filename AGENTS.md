@@ -1,16 +1,15 @@
-# Working on project-BadApple
+# Mi 11 `venus` port rules
 
-- Read `NOTES.md` before starting; it contains the project goal, hardware facts,
-  current blocker, local artifact locations and the next concrete action.
-- The user switches agents frequently. Update the active handoff in `NOTES.md`
-  after each milestone and before stopping. Record commits, CI run IDs, exact
-  build/boot results and unfinished work. Distinguish observations from guesses.
-- Commit completed changes. Use `gh` for GitHub Actions kernel builds and logs.
-  Local single-file cross-compiles are useful before spending a CI run.
-- Device bring-up uses temporary `fastboot boot` images. Preserve the Android
-  installation and partition backups. The user approved (2026-10-15) using
-  internal UFS for iOS and said Android may be deleted: the iOS root goes
-  into the existing `userdata` partition (no GPT changes). Keep bootloaders,
-  recovery, modem, persist and the backups intact, and confirm each
-  destructive step with the user before running it.
-- Keep device dumps, serial numbers and downloaded Apple artifacts out of git.
+- This tree is a research port. It is not an installable ROM and it must not
+  claim hardware support until a real `venus` device has produced a readback
+  log.
+- Keep `backup/`, `dtb/`, `recovery/`, `research/`, Apple IPSW files, firmware,
+  device serials, Wi-Fi addresses and kernel logs out of git.
+- Use temporary `fastboot boot` images for bring-up. Never flash boot,
+  vendor_boot, dtbo, vbmeta, modem, persist or recovery without a separate
+  explicit user authorization for that exact operation.
+- Treat every address, interrupt, memory range and panel/touch identifier as
+  unknown until it comes from the Mi 11 live device tree or a source that is
+  explicitly tied to `venus`.
+- Run host-side validation before any device operation. Record observations,
+  guesses and blockers separately in `NOTES.md`.

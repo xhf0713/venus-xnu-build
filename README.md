@@ -1,139 +1,88 @@
-# project-BadApple
+# iOS 16 research port for Xiaomi Mi 11 (`venus`)
 
-**Apple's iOS 16 on the Xiaomi Mi 10T 5G / Mi 10T Pro 5G (`apollo`, Snapdragon 865).**
+This tree is a working base for adapting the public `ios-sweet`/`ios-apollo`
+XNU bring-up to the standard Xiaomi Mi 11. The Mi 11 is `venus` with a
+Qualcomm SM8350/Snapdragon 888 and Adreno 660. It is a different board from
+the Mi 10T (`apollo`), Mi 11 Lite 5G (`renoir`) and POCO X5 Pro (`redwood`).
 
-Apple's open-source XNU kernel (xnu-8796), patched for the phone, boots the **unmodified iOS 16.7.16 (20H392) userland of the iPhone X**: launchd, the system daemons, backboardd, SpringBoard and the stock apps. No emulator, no Android underneath.
+The current state is **verified XNU execution on real `venus` hardware reaching
+BSD userland**. On 2026-10-30 the Mi 11 booted a public arm64 SWEET XNU payload
+(0136 binary-patched) through the shim, ran kernel initialisation, mounted the
+HFS+ iOS root from `userdata` and executed PID 1; the boot panics in
+`execve("/sbin/launchd")` with errno 45 because the root image's files are
+still decmpfs-compressed (`unregistered type 4`) and the port has no decoder
+for that stream. The panic log is reproduced in `NOTES.md`.
 
-> Experimental, not a daily-use OS. Apple's security model is mostly switched off, and installing the iOS root **erases Android's `userdata` partition**.
+Getting the payload to the kernel needed the vendor ramdisk: under Boot Header
+v3 ABL only publishes the **vendor_boot** ramdisk as `/chosen` initrd, so
+`tools/mkminimalvendorboot.py` embeds the payload in a minimal stored-DEFLATE
+vendor ramdisk. See `NOTES.md` for the exact artifacts, hashes and the
+`fastboot boot` sequence.
+A real Mi 11 was used to obtain a root DTB readback through the official
+Lineage Recovery. The B-slot recovery-related partitions now contain the
+verified Lineage images; the Android system partition was not written.
 
-## Status (2026-10-28)
+The port must be built in this order:
 
-| | |
-| --- | --- |
-| Boot | Stock bootloader → `fastboot boot` shim → XNU → iOS from `userdata` → **lock screen**, home screen, Control Center, Settings, app switcher, home gesture; **wallpapers and widgets** (app extensions registered, 2026-10-26) |
-| CPU | All 8 cores, clocked up (1804 / 2419 / 2841 MHz) |
-| Touch | Working (Novatek NT36675 over SPI, firmware loaded at every boot) |
-| Buttons | Power, volume up, volume down |
-| Display | iOS drawn by the GPU and copied to the panel (up to 60 frames a second with `sweetfb_hz=60`) |
-| GPU | Adreno 650 up. **Mesa draws with it** (OpenGL ES 3.2, freedreno), and iOS's own renderer (CoreAnimation in backboardd) draws **the whole GUI** on it through the bridge: lock screen, home screen, keyboard, and the blur of Control Center, Spotlight and the App Library (2026-10-26). A backboardd crash on some image uploads has a fix built, not yet tested |
-| Wi-Fi | **Working** (QCA6390, Linux's ath11k built into the kernel, `sweetwifi=12`): iOS's Wi-Fi settings list the networks around, a WPA2 network is joined (from Control Center) and the internet works (2026-10-28). Joining from the Settings list and the signal-strength icon are being fixed |
-| Not yet | Display power, USB networking, battery, Bluetooth, audio, cameras, cellular |
+1. obtain a stock Mi 11 boot image/DTB and read-only device facts;
+2. generate a redacted hardware inventory and fill `devices/venus/profile.json`;
+3. add the `venus` boot shim, memory map, GIC/PSCI topology and UFS root path;
+4. add display/touch/GPU and other drivers one subsystem at a time;
+5. build and run host/QEMU checks;
+6. only then test a diagnostic image on a spare phone. The current phone has
+   already supplied Recovery evidence, but no iOS image has been booted.
 
-The first boot of a fresh root runs iOS data migration once (an hour or more); later boots are quick. Day-to-day progress and the next steps are in [`NOTES.md`](NOTES.md).
+The iOS root and Apple firmware are not included. Do not download or use an
+image labelled “Mi 11 iOS” until it is tied to this `venus` profile and has a
+reproducible source build.
 
-## How it boots
+See [docs/venus-porting-status.md](docs/venus-porting-status.md),
+[docs/venus-gpu-plan.md](docs/venus-gpu-plan.md),
+[devices/venus/profile.json](devices/venus/profile.json),
+[tools/fdt_inventory.py](tools/fdt_inventory.py), and
+[tools/venus_hw_summary.py](tools/venus_hw_summary.py).
 
-```
-Xiaomi bootloader (unlocked)
-  -> fastboot boot shim-boot.img     (temporary; nothing is flashed to boot)
-     -> shim: loads XNU + Apple Device Tree + boot-args
-        -> XNU -> UFS driver -> iOS root (HFS+) in userdata
-           -> launchd -> daemons -> backboardd + SpringBoard
-```
+The freestanding diagnostic shim can be checked on macOS with Homebrew LLVM:
 
-There is no serial port. The kernel draws its console on the bootloader's framebuffer and keeps a 4 MiB log at the end of `userdata`, readable from recovery.
+    ./shim/build-clang.sh
 
-## Build and boot
+This produces `out-clang-venus/shim.elf` and a raw AArch64 `Image`, plus the
+host framebuffer render check. It is not a boot image until a verified `venus`
+DTB and an XNU payload are available.
 
-You need an **unlocked** phone, a Linux PC and a GitHub account (the kernel builds on GitHub's macOS runners). **Everything on `userdata` is lost.** Bootloaders, recovery, modem and persist are never touched.
+For the first device milestone, a verified Lineage `boot_b.img` can be used
+as a temporary Boot Header v3 container. Replace only its kernel and start it
+with `fastboot boot`:
 
-**0. Back up the phone.** From a temporary recovery with adb, pull at least `persist`, `modemst1`, `modemst2`, `fsg`, `fsc`, `boot`, `dtbo` and `vbmeta`, and keep them out of git. Then extract the stock DTB for the shim:
+    python3 tools/mkbootv3.py /path/to/boot_b.img out-clang-venus/Image out-clang-venus/shim-boot.img
+    fastboot boot out-clang-venus/shim-boot.img
 
-```sh
-python3 tools/unpack_bootv2.py backup/boot.img dtb/boot_unpacked
-```
+This is a RAM-only diagnostic boot. It does not flash `boot`, `vendor_boot`,
+`dtbo`, `vbmeta` or any data partition.
 
-**1. Build the kernel and the phone programs** (on GitHub Actions):
+For a plain arm64 SWEET kernel from a verified Venus XNU build, the local
+diagnostic packager requires matching complete boot/vendor_boot v3 templates:
 
-```sh
-python3 tools/validate-repo.py                 # patch-series check, seconds
-gh workflow run xnu.yml                        # the kernel
-gh workflow run userland.yml                   # GPU tests, Mesa, CoreAnimation bridge
-gh run watch KERNEL_RUN_ID --exit-status     # wait for it (gh run list -w xnu.yml shows the ID)
-gh run download KERNEL_RUN_ID -n xnu-kernel -D xnu/out
-gh run download USERLAND_RUN_ID -n sweet-userland -D sweet-userland
-```
+    tools/build-venus-payload.sh kernel.development.sweet /path/to/boot.img /path/to/vendor_boot.img out-venus
 
-**2. Build and flash the iOS root.** `tools/build-ios-root.sh` downloads the iPhone X IPSW's disk images, builds the root, adds the programs and (after asking) flashes it. Details: [`userland/README.md`](userland/README.md).
+That command creates a minimal diagnostic Venus ADT, a `SWEETXNU` payload,
+`shim-boot.img` and `payload-vendor-boot.img`. It explicitly builds the shim
+handoff path. Venus ABL takes this payload from the vendor ramdisk; temporary
+boot alone does not install it. Each device partition write requires separate
+authorization. For an existing iOS installation, preserve its verified ADT
+and injected files when preparing a candidate instead of replacing them with
+the minimal diagnostic tree. Current validation and image boundaries are in
+[the bootstrap notes](docs/venus-bootstrap-host-validation.md).
 
-**3. Get the firmware** (not in git). Touch firmware, from Xiaomi's kernel source:
+The Venus payload builder adds `venus=1` to the kernel command line. Patch
+0135 uses that gate to keep Apollo-only touch, CPU-frequency, GPU, USB and
+Wi-Fi probes out of the first Venus XNU boot; 0136 also skips the unused
+physical-timer mask that currently panics on the Venus trial. Those drivers
+stay disabled until their register maps come from a Venus live-DT readback.
 
-```sh
-mkdir -p research/apollo-fw && cd research/apollo-fw
-curl -LO https://raw.githubusercontent.com/MiCode/Xiaomi_Kernel_OpenSource/apollo-q-oss/firmware/novatek_nt36675_j3s_fw01.bin.ihex
-objcopy -I ihex -O binary novatek_nt36675_j3s_fw01.bin.ihex novatek_nt36675_j3s_fw01.bin
-cd ../..
-```
-
-GPU and Wi-Fi firmware, from the phone (in recovery): `tools/pull-gpu-fw.sh` and `tools/pull-wifi-fw.sh` (into `research/apollo-gpu/` and `research/apollo-wifi/`).
-
-**4. Build the boot image** (needs `aarch64-linux-gnu-gcc` and `mkbootimg`):
-
-```sh
-python3 tools/mkadt.py shim/out/apollo.adt --highmem \
-    --touch-fw research/apollo-fw/novatek_nt36675_j3s_fw01.bin \
-    --gmu-fw research/apollo-gpu/a650_gmu.bin --sqe-fw research/apollo-gpu/a650_sqe.fw \
-    --zap-mdt research/apollo-gpu/a650_zap.mdt --zap-seg research/apollo-gpu/a650_zap.b02 \
-    --wifi-fw research/apollo-wifi
-python3 tools/mkpayload.py xnu/out/kernel.development.sweet shim/out/apollo.adt shim/out/payload.bin \
-    --cmdline 'debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 sweetfb_noconsole=1'
-shim/build.sh ../shim/out/payload.bin          # -> shim/out/shim-boot.img
-```
-
-For the GPU-drawn GUI add `sweetfb_hz=60 sweetgpu=22 sweetgpukeep=1 sweetinject=/usr/local/lib/libsweet-ca.dylib:backboardd` to `--cmdline` (the bridge library must be on the root), and for the Wi-Fi test `sweetwifi=11`.
-
-**5. Boot:**
-
-```sh
-fastboot boot shim/out/shim-boot.img
-```
-
-**6. Read the kernel log:**
-
-```sh
-fastboot boot recovery/recovery.img            # temporary recovery with adb
-tools/sweet-log-pull.sh logs/boot.txt
-adb reboot bootloader
-```
-
-`tools/sweet-crash.py` turns crash reports in the log into function names.
-
-## Useful boot-args
-
-| Boot-arg | Effect |
-| --- | --- |
-| `cpus=N` | Cores to start (`cpus=1` is the safe fallback) |
-| `sweetfb_noconsole=1` | Don't draw kernel text over the GUI |
-| `sweetfb_hz=N` | How often the screen is updated (default 10; 60 for smooth animation) |
-| `ufslogsecs=1` | Flush the log every second (for hangs) |
-| `sweettouch=0`, `sweetkeys=0` | Turn off touch or buttons |
-| `sweetcpufreq=N` | Cap the CPU clock at N MHz (0 = leave as the bootloader set it) |
-| `sweetgpu=22 sweetgpukeep=1` | Bring up the GPU and keep it on for programs |
-| `sweetnull=A,B,...` | Copy what these programs print into the kernel log |
-| `sweetinject=/usr/local/lib/libsweet-ca.dylib:backboardd` | Load the CoreAnimation bridge (GPU drawing) into the window server |
-| `sweetgl=0` | Keep CoreAnimation's software renderer |
-| `sweetwifi=N` | Wi-Fi bring-up steps 1..12 (QCA6390: power, PCIe link, SMMU, firmware boot, QRTR, firmware handshake, board data + M3, calibration; 11 = Linux's ath11k driver brings the radio up, scans, and goes down again; 12 = the driver stays up as `en0` for iOS's Wi-Fi); needs `mkadt.py --wifi-fw research/apollo-wifi` from step 4 |
-| `sweetwifimac=aa:bb:cc:dd:ee:ff` | the radio's MAC address for `sweetwifi=11/12` (without it, a random locally administered one per boot) |
-
-The other boot-args are described in their drivers' sources in `xnu/patches/` and in `NOTES.md`.
-
-## Repository
-
-| Path | What |
-| --- | --- |
-| `shim/` | Boot shim, packed as an Android boot image |
-| `xnu/patches/` | The kernel patches (0001–0134), applied in order by CI |
-| `wifi/` | HackiOS's Linux layer for the Wi-Fi driver; CI builds Linux's ath11k on it and links it into the kernel |
-| `userland/` | Programs and libraries for the phone: GPU tests, Mesa, the CoreAnimation bridge |
-| `tools/` | Device tree builder, payload packer, iOS root builder, log and crash tools |
-| `NOTES.md` | Engineering log and current handoff |
-
-`sweet` / `SWEET` is the kernel's internal machine-config name; it shows up in file, tool and boot-arg names.
-
-Not in git: partition backups, device trees, recovery images, firmware, Apple's files and logs (device serials, calibration data, copyrighted files).
-
-## Credits
-
-Apple's open-source releases (xnu, IOHIDFamily, libpthread, hfs), [BearSSL](https://bearssl.org), [blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build), [ipsw](https://github.com/blacktop/ipsw), [Mesa](https://mesa3d.org), [HackiOS](https://github.com/oosexgang/hackios-xnu-kernel) (the Mesa and CoreAnimation approach, the Wi-Fi layer) and its [Xiaomi Mi 10 port](https://github.com/JopangJovan/hackios-xnu-kernel-umi) (the QCA6390 bring-up), Linux's ath11k driver and FreeBSD's LinuxKPI (fetched when CI builds the kernel, not kept here), Xiaomi's published kernel source and [OrangeFox Recovery](https://orangefox.download). iOS itself is Apple's and is not distributed here.
-
-MIT License, see [`LICENSE`](LICENSE).
+If a v3 bootloader keeps the generic ramdisk separate from `vendor_boot`,
+`tools/mkbootv2.py` can build a self-contained v2 test image with the kernel,
+ramdisk, and Venus DTB embedded in one file.
+See also [docs/venus-root-plan.md](docs/venus-root-plan.md) for the root-image
+build that the dyld/shared-cache stage needs, and the exact artifacts used for
+the verified XNU run.
