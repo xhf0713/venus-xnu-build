@@ -145,3 +145,11 @@ passed repository validation and reached kernel link with 0176 included. The
 workflow then failed in the existing ath11k `ctfconvert` pass while resolving
 `srng_key`; artifact upload also hit the repository storage quota. The new G1
 source itself compiled successfully in that run.
+
+The authorized framebuffer A/B sequence has now completed on the real device.
+Both 10 Hz and 30 Hz stats candidates booted, passed exact command attribution,
+Recovery vendor-prefix readback, userdata double-tail readback and 30 FBST
+windows. Settings, scrolling and back worked at both rates, while the user
+reported severe lag and no obvious 30 Hz improvement. The known UI
+`vendor_boot_b` image and shim were restored afterward. This remains a CPU
+framebuffer result; GPU, CPUfreq and renderer execution are still unverified.
