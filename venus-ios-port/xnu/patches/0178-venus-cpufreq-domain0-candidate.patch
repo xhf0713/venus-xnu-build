@@ -137,7 +137,7 @@
 +#endif
 --- /dev/null
 +++ b/bsd/dev/venus_cpufreq.c
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,194 @@
 +/* Venus EPSS domain-0 one-shot request candidate (0178).
 + * Default off. This code writes one policy index only after the same boot's
 + * ADT proves the exact qcom,cpufreq-hw-epss resource and CPU0/1 domain.
@@ -156,6 +156,7 @@
 +
 +#ifndef VENUS_CPUFREQ_HOST_TEST
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void delay(int);
 +#endif
 +
 +static bool
