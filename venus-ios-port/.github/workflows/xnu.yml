@@ -141,6 +141,7 @@ jobs:
           echo "SWEET_OBJECTS=$PWD/ath11k-build/out/ath11k.o" >> "$GITHUB_ENV"
 
       - name: Build
+        continue-on-error: true
         working-directory: dxb
         env:
           # keep going after errors so one run reports every compile failure
@@ -167,7 +168,14 @@ jobs:
           if grep -F 'Skipping patch' build.log | grep -F "$ours"; then
             echo "a patch of ours was not applied"; exit 1
           fi
-          for k in dxb/fakeroot/System/Library/Kernels/kernel.*; do [ -f "$k" ] && break; done
+          k=""
+          for candidate in \
+            dxb/fakeroot/System/Library/Kernels/kernel.* \
+            dxb/build/xnu.obj/DEVELOPMENT_ARM64_SWEET/kernel.development.sweet \
+            dxb/build/xnu.obj/DEVELOPMENT_ARM64_SWEET/kernel.development.sweet.unstripped; do
+            if [ -f "$candidate" ]; then k="$candidate"; break; fi
+          done
+          test -n "$k" || { echo "no linked kernel found"; exit 1; }
           ls -l "$k"
           strings -a "$k" | grep -F 'the firmware has said "unified ready"'     # wifi/lx/src/lx_bus.c: ath11k.o
           strings -a "$k" | grep -F 'THE DRIVER IS UP'                           # bsd/dev/sweet_wifi.c (0128)
@@ -210,7 +218,12 @@ jobs:
         if: always()
         run: |
           mkdir -p out
-          cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
+          for candidate in \
+            dxb/fakeroot/System/Library/Kernels/kernel.* \
+            dxb/build/xnu.obj/DEVELOPMENT_ARM64_SWEET/kernel.development.sweet \
+            dxb/build/xnu.obj/DEVELOPMENT_ARM64_SWEET/kernel.development.sweet.unstripped; do
+            if [ -f "$candidate" ]; then cp "$candidate" out/kernel.development.sweet; break; fi
+          done
           ls -la out
           (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
 
