@@ -162,3 +162,7 @@ queue-1 ACK, and turns unknown enqueue, doorbell, ACK or remote errors into a
 sticky terminal failure. The worker reports `VENUS GMU177: startup-votes=7/7
 complete=1` before G1 acceptance. A new kernel CI artifact is required before
 preparing a device image; the existing 0175 G1 image must not be reused.
+
+## Host-only EPSS candidate (2026-11-13)
+
+Patch 0178 is a separate, default-off domain0 experiment. It validates the same boot ADT's exact Venus EPSS resource and CPU0/1 domain before mapping, scans the bounded LUT without selecting boost or unknown alternate-source rows, performs one request and one bounded readback, and stops permanently on any mismatch. `mkadt.py --venus` now carries the exact provider shape and CPU0-7 domain cells needed for this pre-MMIO check; it does not carry LUT contents or claim a frequency. The sanitizer-backed host test covers the disabled path, DT mismatch, LUT filtering and one-write failure boundary. No device, CI or frequency result exists.

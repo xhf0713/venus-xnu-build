@@ -34,22 +34,26 @@
  };
  /* REQUIRED creation: struct vg2_p2 session = {0}; valid nonaliasing storage.
   * Every bind attempt consumes that object, including disabled/failed attempts.
-@@ -138,7 +144,7 @@
-  * Context/evidence/firmware/aliases remain pinned; context off kernel stack. */
- enum vg2_result vg2_p2_bind(struct vg2_p2 *, bool explicitly_enabled,
+@@ -140,6 +146,10 @@
      struct venus_blob firmware, uint32_t log_iova, uint32_t hfi_iova,
--    const struct vg2_runtime_evidence *, const struct vg2_io *, uint32_t first_sequence,
-+    const struct vgv_plan *, const struct vg2_runtime_evidence *, const struct vg2_io *, uint32_t first_sequence,
+     const struct vg2_runtime_evidence *, const struct vg2_io *, uint32_t first_sequence,
      uint32_t stage_timeout_us);
++enum vg2_result vg2_p2_bind_with_votes(struct vg2_p2 *, bool explicitly_enabled,
++    struct venus_blob firmware, uint32_t log_iova, uint32_t hfi_iova,
++    const struct vgv_plan *, const struct vg2_runtime_evidence *, const struct vg2_io *, uint32_t first_sequence,
++    uint32_t stage_timeout_us);
  /* No caller-supplied now: samples the mandatory monotonic clock internally.
   * Work is sliced; clocks are rechecked before operations/critical publication.
+  * This is cooperative deadline enforcement, not hard wall-time preemption of a
 --- a/bsd/dev/venus_gpu/venus_gmu_p2.c
 +++ b/bsd/dev/venus_gpu/venus_gmu_p2.c
-@@ -100,7 +100,8 @@
+@@ -99,8 +99,9 @@
+     c->deadline_us=c->last_time_us+budget; /* no addition overflow */
      c->state=state;return VG2_AGAIN;
  }
- enum vg2_result vg2_p2_bind(struct vg2_p2 *c,bool enabled,struct venus_blob firmware,
+-enum vg2_result vg2_p2_bind(struct vg2_p2 *c,bool enabled,struct venus_blob firmware,
 -    uint32_t log,uint32_t hfi,const struct vg2_runtime_evidence *e,const struct vg2_io *io,
++enum vg2_result vg2_p2_bind_with_votes(struct vg2_p2 *c,bool enabled,struct venus_blob firmware,
 +    uint32_t log,uint32_t hfi,const struct vgv_plan *startup_votes,
 +    const struct vg2_runtime_evidence *e,const struct vg2_io *io,
      uint32_t sequence,uint32_t timeout)
@@ -60,18 +64,30 @@
      if(!io->monotonic_us(io->context,&now)||now>UINT64_MAX-(uint64_t)timeout*3u)
          return finish_bind(c,fail(c,VG2_CLOCK));
 -    c->firmware=firmware;c->evidence=e;c->io=*io;
-+    if(startup_votes&&startup_votes->packet_count!=VGV_PACKET_COUNT)
++    if(startup_votes&&(startup_votes->packet_count!=VGV_PACKET_COUNT||sequence>4095u-VGV_PACKET_COUNT))
 +        return finish_bind(c,fail(c,VG2_FORMAT));
 +    c->firmware=firmware;c->startup_vote_plan=startup_votes;c->startup_votes_enabled=startup_votes!=NULL;
 +    c->evidence=e;c->io=*io;
      c->hfi.visibility=(struct vg2_visibility){c,clean,invalidate,to_peer,from_peer};
      c->sequence.next=sequence;c->last_time_us=now;c->stage_timeout_us=timeout;
      c->deadline_us=now+timeout;c->total_deadline_us=now+(uint64_t)timeout*3u;
-@@ -261,6 +265,68 @@
-     c->upload_offset=at;
+@@ -140,6 +144,12 @@
+     c->retain_owned_pages=true;c->resources_bound=true;c->state=VG2_P2_BOUND;
+     return finish_bind(c,VG2_AGAIN);
+ }
++enum vg2_result vg2_p2_bind(struct vg2_p2 *c,bool enabled,struct venus_blob firmware,
++    uint32_t log,uint32_t hfi,const struct vg2_runtime_evidence *e,const struct vg2_io *io,
++    uint32_t sequence,uint32_t timeout)
++{
++    return vg2_p2_bind_with_votes(c,enabled,firmware,log,hfi,NULL,e,io,sequence,timeout);
++}
+ static enum vg2_result prepare_memory(struct vg2_p2 *c)
+ {
+     uint32_t v;
+@@ -262,6 +272,68 @@
      if(at==record->size){++c->upload_record;c->upload_offset=0;}
      return VG2_AGAIN;
-+}
+ }
 +static enum vg2_result startup_enqueue(void *context,const uint32_t *packet,size_t words)
 +{
 +    struct vg2_p2 *c=context;
@@ -133,10 +149,11 @@
 +    c->startup_votes_acked=c->startup_votes.acked_packets;
 +    if(result==VG1_OK)c->startup_votes_complete=true;
 +    return startup_result(result);
- }
++}
  static enum vg2_result step_locked(struct vg2_p2 *c)
  {
-@@ -329,6 +395,10 @@
+     if(c->state==VG2_P2_FAILED)return c->failure;
+@@ -329,6 +401,10 @@
          c->request_header=packet[0];
          if(!write32(c,REG_DOORBELL,1)){r=io_failure(c);break;}
          r=new_stage(c,VG2_P2_WAIT_ACK);break;}
@@ -147,7 +164,7 @@
      case VG2_P2_WAIT_ACK:{
          uint32_t packet[19];size_t count;struct vg2_hfi_fw_ack ack;
          if(!read32(c,REG_FW_INIT,&value)){r=io_failure(c);break;}
-@@ -343,7 +413,10 @@
+@@ -343,7 +419,10 @@
          if(!c->io.faults_unchanged(c->io.context,c->active_token)){r=VG2_POLICY;break;}
          if(check_time(c)!=VG2_OK){r=io_failure(c);break;}
          c->ack_header=packet[0];c->ack_request_header=packet[1];c->ack_version=ack.remote_version;
@@ -224,10 +241,14 @@
      /* Identity labels do not grant access. Source references, exclusive165
       * namespace claim and real163/167 execution leases do that below. */
      if(owner.last_us>UINT64_MAX-1000000u)return VG2_CLOCK;
-@@ -973,6 +988,7 @@
+@@ -972,7 +987,9 @@
+         r=bind_power();if(r==VG2_OK){owner.stage=V169_PREPARE;return VG2_AGAIN;}
      }else if(r==VG2_OK&&owner.stage==V169_BIND_P2){
-         uint32_t sequence=(uint32_t)(owner.identity.run_nonce%4095u)+1u;
-         r=vg2_p2_bind(&owner.p2,true,owner.firmware,V169_LOG_IOVA,V169_HFI_IOVA,
+-        uint32_t sequence=(uint32_t)(owner.identity.run_nonce%4095u)+1u;
++        uint32_t sequence_span=owner.startup_vote_plan_ready?4088u:4095u;
++        uint32_t sequence=(uint32_t)(owner.identity.run_nonce%sequence_span)+1u;
+-        r=vg2_p2_bind(&owner.p2,true,owner.firmware,V169_LOG_IOVA,V169_HFI_IOVA,
++        r=vg2_p2_bind_with_votes(&owner.p2,true,owner.firmware,V169_LOG_IOVA,V169_HFI_IOVA,
 +            owner.startup_vote_plan_ready?&owner.startup_vote_plan:NULL,
              &owner.evidence,&p2_io,sequence,1000000u);
          if(r==VG2_AGAIN)owner.stage=V169_P2;

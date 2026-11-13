@@ -1,0 +1,339 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -58,6 +58,7 @@
+ extern void venus_gmu_readonly_init(void);
+ extern void venus_gmu_worker_init(void);
+ extern void venus_bootstrap_init(void);
++extern void venus_cpufreq_init(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_cpufreq_init(void);
+ extern void sweet_gpu_init(void);
+@@ -741,6 +742,8 @@
+ 	if (venus) {
+ 		printf("SWEET VENUS: Apollo-specific drivers disabled (venus=1)\n");
+ 		venus_bootstrap_init();
++		/* Explicit, one-shot EPSS domain0 candidate; remains off by default. */
++		venus_cpufreq_init();
+ 		/* Independent, opt-in ST producer; never calls Apollo touch. */
+ 		venus_touch_init();
+ 		/* Default-off, SoC-register-only keys diagnosis; no legacy keys. */
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -127,6 +127,7 @@
+ bsd/dev/venus_gpu/venus_gmu_native_source.c	standard
+ bsd/dev/venus_gpu/venus_gmu_platform.c	standard
+ bsd/dev/venus_gpu/venus_gmu_provider.c	standard
+ bsd/dev/venus_gpu/venus_gmu_worker.c	standard
++bsd/dev/venus_cpufreq.c	standard
+ bsd/dev/venus_gpu/venus_gpu_service.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies.c	standard
+--- /dev/null
++++ b/bsd/dev/venus_cpufreq.h
+@@ -0,0 +1,111 @@
++#ifndef VENUS_CPUFREQ_H
++#define VENUS_CPUFREQ_H
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define VCF_DOMAIN0_PA UINT64_C(0x18591000)
++#define VCF_DOMAIN_BYTES UINT32_C(0x1000)
++#define VCF_LUT_OFFSET UINT32_C(0x100)
++#define VCF_LUT_ROW_BYTES UINT32_C(4)
++#define VCF_LUT_MAX UINT32_C(40)
++#define VCF_PERF_STATE UINT32_C(0x320)
++#define VCF_DOMAIN_STATE UINT32_C(0x20)
++
++/* Input is a copy of the same boot's DT resource and the complete bounded LUT.
++ * No address or frequency is inferred when a field is absent or ambiguous. */
++struct vcf_dt_shape {
++    uint64_t reg_pa[3];
++    uint32_t reg_size[3];
++    uint32_t lut_row_bytes;
++    uint32_t freq_domain_cells;
++    uint32_t cpu0_domain[3];
++    uint32_t cpu1_domain[3];
++    uint64_t cpu0_mpidr;
++    uint64_t cpu1_mpidr;
++    bool compatible_epss;
++    bool skip_enable_check;
++};
++struct vcf_plan {
++    uint32_t lut_index;
++    uint32_t raw_row;
++    uint32_t core_count;
++    uint32_t known_khz;
++};
++enum vcf_result {
++    VCF_OK = 0,
++    VCF_ARGUMENT,
++    VCF_DT_MISMATCH,
++    VCF_LUT_INVALID,
++    VCF_NO_SAFE_LEVEL,
++    VCF_LIMIT
++};
++
++static inline bool
++vcf_dt_exact(const struct vcf_dt_shape *dt)
++{
++    if (!dt || !dt->compatible_epss || !dt->skip_enable_check || dt->lut_row_bytes != VCF_LUT_ROW_BYTES ||
++        dt->freq_domain_cells != 2u || dt->cpu0_mpidr != 0u || dt->cpu1_mpidr != UINT64_C(0x100)) {
++        return false;
++    }
++    if (dt->reg_pa[0] != VCF_DOMAIN0_PA || dt->reg_size[0] != VCF_DOMAIN_BYTES ||
++        dt->reg_pa[1] != UINT64_C(0x18592000) || dt->reg_size[1] != VCF_DOMAIN_BYTES ||
++        dt->reg_pa[2] != UINT64_C(0x18593000) || dt->reg_size[2] != VCF_DOMAIN_BYTES) {
++        return false;
++    }
++    for (unsigned i = 0; i < 3u; i++) {
++        if (dt->cpu0_domain[i] != dt->cpu1_domain[i]) {
++            return false;
++        }
++    }
++    return dt->cpu0_domain[0] == 3u && dt->cpu0_domain[1] == 0u && dt->cpu0_domain[2] == 4u;
++}
++
++static inline bool
++vcf_decode_known_khz(uint32_t raw, uint32_t *out)
++{
++    if (!out || raw == 0u) return false;
++    uint32_t source = raw >> 30;
++    if (source == 0u) return false; /* alternate source is deliberately unknown */
++    uint32_t multiplier = raw & UINT32_C(0xff);
++    if (multiplier == 0u || multiplier > 0xffu || multiplier > UINT32_MAX / 19200u) return false;
++    *out = multiplier * 19200u;
++    return true;
++}
++
++/* Select the highest known, non-boost level. `limit_mhz` is 0 for no cap. */
++static inline enum vcf_result
++vcf_plan(const struct vcf_dt_shape *dt, const uint32_t *lut, size_t lut_count,
++    uint32_t limit_mhz, struct vcf_plan *out)
++{
++    if (!out || !lut || !vcf_dt_exact(dt) || lut_count == 0u || lut_count > VCF_LUT_MAX) return VCF_ARGUMENT;
++    *out = (struct vcf_plan){0};
++    const uint32_t base_core_count = (lut[0] >> 16) & 7u;
++    bool terminated = false, found = false;
++    for (size_t i = 0; i < lut_count; i++) {
++        uint32_t raw = lut[i];
++        if (terminated) {
++            if (raw != 0u && raw != lut[i - 1u]) return VCF_LUT_INVALID;
++            continue;
++        }
++        if (raw == 0u || (i > 0u && raw == lut[i - 1u])) {
++            terminated = true;
++            continue;
++        }
++        uint32_t known_khz = 0;
++        if (((raw >> 16) & 7u) == base_core_count && vcf_decode_known_khz(raw, &known_khz) &&
++            (limit_mhz == 0u || known_khz / 1000u <= limit_mhz)) {
++            if (!found || known_khz > out->known_khz || (known_khz == out->known_khz && i > out->lut_index)) {
++                *out = (struct vcf_plan){(uint32_t)i, raw, base_core_count, known_khz};
++                found = true;
++            }
++        }
++    }
++    if (!terminated && lut_count == VCF_LUT_MAX) {
++        /* A complete table is valid without a zero/repeated sentinel. */
++    }
++    if (!found) return limit_mhz ? VCF_LIMIT : VCF_NO_SAFE_LEVEL;
++    return VCF_OK;
++}
++
++#endif
+--- /dev/null
++++ b/bsd/dev/venus_cpufreq.c
+@@ -0,0 +1,193 @@
++/* Venus EPSS domain-0 one-shot request candidate (0178).
++ * Default off. This code writes one policy index only after the same boot's
++ * ADT proves the exact qcom,cpufreq-hw-epss resource and CPU0/1 domain.
++ * No domain1/2 access, boost selection, retry, PMIC, clock or IRQ operation.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(VENUS_CPUFREQ_HOST_TEST)
++#ifdef VENUS_CPUFREQ_HOST_TEST
++#include "venus_cpufreq_test_shim.h"
++#else
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#endif
++#include "venus_cpufreq.h"
++
++#ifndef VENUS_CPUFREQ_HOST_TEST
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++#endif
++
++static bool
++vcf_prop(DTEntry node, const char *name, const void **value, unsigned int *size)
++{
++#ifdef VENUS_CPUFREQ_HOST_TEST
++    return venus_cpufreq_test_prop(node, name, value, size);
++#else
++    return SecureDTGetProperty(node, name, value, size) == kSuccess;
++#endif
++}
++
++static bool
++vcf_string(DTEntry node, const char *name, const char *expected)
++{
++    const void *raw = NULL; unsigned int size = 0;
++    size_t need = 0; while (expected[need]) ++need;
++    return vcf_prop(node, name, &raw, &size) && raw && size == need + 1u &&
++        ((const char *)raw)[need] == '\0' && __builtin_memcmp(raw, expected, need) == 0;
++}
++
++static bool
++vcf_u32s(DTEntry node, const char *name, uint32_t *out, unsigned count)
++{
++    const void *raw = NULL; unsigned int size = 0;
++    if (!out || !count || !vcf_prop(node, name, &raw, &size) || !raw || size != count * sizeof(uint32_t)) return false;
++    const uint32_t *v = raw;
++    for (unsigned i = 0; i < count; ++i) out[i] = v[i];
++    return true;
++}
++
++static bool
++vcf_regs(DTEntry node, struct vcf_dt_shape *dt)
++{
++    const void *raw = NULL; unsigned int size = 0;
++    if (!dt || !vcf_prop(node, "reg", &raw, &size) || !raw) return false;
++    /* SecureDT retains this board's 64-bit reg-cell representation. Accept
++     * only the exact six address/size pairs; no truncation or fallback. */
++    if (size != 6u * sizeof(uintptr_t)) return false;
++    const uintptr_t *v = raw;
++    for (unsigned i = 0; i < 3u; ++i) {
++        dt->reg_pa[i] = (uint64_t)v[2u * i];
++        dt->reg_size[i] = (uint32_t)v[2u * i + 1u];
++    }
++    return true;
++}
++
++static bool
++vcf_cpu(DTEntry node, uint64_t expected_mpidr, uint32_t domain[3])
++{
++    const void *raw = NULL; unsigned int size = 0;
++    if (!vcf_prop(node, "reg", &raw, &size) || !raw) return false;
++    uint64_t mpidr = 0;
++    if (size == sizeof(uint32_t)) {
++        mpidr = *(const uint32_t *)raw;
++    } else if (size == 2u * sizeof(uint32_t)) {
++        const uint32_t *cells = raw;
++        mpidr = ((uint64_t)cells[0] << 32) | cells[1];
++    } else {
++        return false;
++    }
++    return mpidr == expected_mpidr && vcf_u32s(node, "qcom,freq-domain", domain, 3u);
++}
++
++static bool
++vcf_dt_read(struct vcf_dt_shape *dt)
++{
++    if (!dt) return false;
++    *dt = (struct vcf_dt_shape){0};
++    DTEntry node = NULL, cpu0 = NULL, cpu1 = NULL;
++    if (SecureDTLookupEntry(NULL, "/soc/qcom,cpufreq-hw", &node) != kSuccess ||
++        (SecureDTLookupEntry(NULL, "/cpus/cpu@0", &cpu0) != kSuccess &&
++         SecureDTLookupEntry(NULL, "/cpus/cpu0", &cpu0) != kSuccess) ||
++        (SecureDTLookupEntry(NULL, "/cpus/cpu@100", &cpu1) != kSuccess &&
++         SecureDTLookupEntry(NULL, "/cpus/cpu1", &cpu1) != kSuccess)) return false;
++    dt->compatible_epss = vcf_string(node, "compatible", "qcom,cpufreq-hw-epss");
++    const void *skip_value = NULL; unsigned int skip_size = 0;
++    dt->skip_enable_check = vcf_prop(node, "qcom,skip-enable-check", &skip_value, &skip_size) &&
++        skip_size == 0u;
++    uint32_t row = 0, cells = 0;
++    if (!vcf_regs(node, dt) || !vcf_u32s(node, "qcom,lut-row-size", &row, 1u) ||
++        !vcf_u32s(node, "#freq-domain-cells", &cells, 1u)) return false;
++    dt->lut_row_bytes = row; dt->freq_domain_cells = cells;
++    dt->cpu0_mpidr = 0u; dt->cpu1_mpidr = UINT64_C(0x100);
++    return vcf_cpu(cpu0, 0u, dt->cpu0_domain) && vcf_cpu(cpu1, UINT64_C(0x100), dt->cpu1_domain);
++}
++
++static uint32_t
++vcf_rd(vm_offset_t base, uint32_t off)
++{
++#ifdef VENUS_CPUFREQ_HOST_TEST
++    return venus_cpufreq_test_read(base, off);
++#else
++    uint32_t value = *(volatile const uint32_t *)(base + off);
++    __asm__ volatile("dmb oshld" ::: "memory");
++    return value;
++#endif
++}
++
++static void
++vcf_wr(vm_offset_t base, uint32_t off, uint32_t value)
++{
++#ifdef VENUS_CPUFREQ_HOST_TEST
++    venus_cpufreq_test_write(base, off, value);
++#else
++    __asm__ volatile("dmb oshst" ::: "memory");
++    *(volatile uint32_t *)(base + off) = value;
++    __asm__ volatile("dsb osh" ::: "memory");
++#endif
++}
++
++static bool vcf_attempted, vcf_failed;
++#ifdef VENUS_CPUFREQ_HOST_TEST
++void venus_cpufreq_test_reset_driver_state(void) { vcf_attempted = false; vcf_failed = false; }
++#endif
++
++static bool
++vcf_run_once(void)
++{
++    struct vcf_dt_shape dt;
++    if (!vcf_dt_read(&dt) || !vcf_dt_exact(&dt)) {
++        printf("VENUS CPUFREQ178: DT mismatch; no MMIO\n");
++        return false;
++    }
++#ifdef VENUS_CPUFREQ_HOST_TEST
++    vm_offset_t base = venus_cpufreq_test_map(VCF_DOMAIN0_PA, VCF_DOMAIN_BYTES);
++#else
++    vm_offset_t base = ml_io_map((vm_offset_t)VCF_DOMAIN0_PA, VCF_DOMAIN_BYTES);
++#endif
++    if (!base) {
++        printf("VENUS CPUFREQ178: domain0 map failed; no write\n");
++        return false;
++    }
++    uint32_t lut[VCF_LUT_MAX];
++    for (unsigned i = 0; i < VCF_LUT_MAX; ++i) lut[i] = vcf_rd(base, VCF_LUT_OFFSET + i * VCF_LUT_ROW_BYTES);
++    struct vcf_plan plan;
++    enum vcf_result result = vcf_plan(&dt, lut, VCF_LUT_MAX, 0u, &plan);
++    if (result != VCF_OK) {
++        printf("VENUS CPUFREQ178: LUT rejected result=%u; no write\n", result);
++        return false;
++    }
++    printf("VENUS CPUFREQ178: domain0 levels scanned=40 selected=%u raw=%#x known_khz=%u core_count=%u\n",
++        plan.lut_index, plan.raw_row, plan.known_khz, plan.core_count);
++    vcf_wr(base, VCF_PERF_STATE, plan.lut_index); /* exactly one write */
++#ifdef VENUS_CPUFREQ_HOST_TEST
++    venus_cpufreq_test_delay_us(1000u);
++#else
++    delay(1000); /* one bounded settle interval; never retried */
++#endif
++    uint32_t request = vcf_rd(base, VCF_PERF_STATE), state = vcf_rd(base, VCF_DOMAIN_STATE);
++    if (request != plan.lut_index || state == 0u || state == UINT32_MAX) {
++        printf("VENUS CPUFREQ178: readback failed selected=%u request=%u state=%#x terminal=1\n",
++            plan.lut_index, request, state);
++        return false;
++    }
++    printf("VENUS CPUFREQ178: readback=ok request=%u state_indicator=%u no_actual_hz_claim=1\n",
++        request, state & 0xffu);
++    return true;
++}
++
++void
++venus_cpufreq_init(void)
++{
++    uint32_t venus = 0, enabled = 0;
++#ifdef VENUS_CPUFREQ_HOST_TEST
++    venus = venus_cpufreq_test_arg("venus"); enabled = venus_cpufreq_test_arg("venuscpufreq");
++#else
++    (void)PE_parse_boot_argn("venus", &venus, sizeof(venus));
++    (void)PE_parse_boot_argn("venuscpufreq", &enabled, sizeof(enabled));
++#endif
++    if (venus != 1u || enabled != 1u || vcf_attempted || vcf_failed) return;
++    vcf_attempted = true;
++    if (!vcf_run_once()) vcf_failed = true;
++}
++#endif

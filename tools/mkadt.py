@@ -248,7 +248,7 @@ def build(seed=None, qemu=False, highmem=False, venus=False, touch_fw=None, gmu_
         else:
             cpu_compatible = cstr('qcom,kryo470') + cstr('ARM,v8')
             cpu_clock = 2304000000 if core >= 6 else 1804800000
-        cpu_nodes.append(node(f'cpu{core}', [
+        cpu_props = [
             ph(),
             ('device_type', cstr('cpu')),
             ('compatible', cpu_compatible),
@@ -267,9 +267,29 @@ def build(seed=None, qemu=False, highmem=False, venus=False, touch_fw=None, gmu_
             ('memory-frequency', u32(1866000000)),
             ('peripheral-frequency', u32(timebase)),
             ('fixed-frequency', u32(timebase)),
-        ]))
+        ]
+        if venus:
+            # Exact live Venus EPSS provider cells: provider 3, domain 0/1/2,
+            # and the two-cell row width 4. The driver still validates the
+            # complete provider node before any MMIO.
+            cpu_props.append(('qcom,freq-domain', u32(3, 0 if core < 4 else 1 if core < 7 else 2, 4)))
+        cpu_nodes.append(node(f'cpu{core}', cpu_props))
     cpus = node('cpus', [ph(), ('#address-cells', u32(1)),
                          ('#size-cells', u32(0))], cpu_nodes)
+
+    # Minimal exact Venus EPSS provider metadata. This is copied from the
+    # captured live Venus DT; the driver uses it only as a same-boot shape
+    # check before mapping domain 0. No LUT contents or policy are invented.
+    soc = node('soc', [ph(), ('#address-cells', u32(2)), ('#size-cells', u32(2))], [
+        node('qcom,cpufreq-hw', [
+            ph(),
+            ('compatible', cstr('qcom,cpufreq-hw-epss')),
+            ('reg', u64(0x18591000, 0x1000, 0x18592000, 0x1000, 0x18593000, 0x1000)),
+            ('qcom,lut-row-size', u32(4)),
+            ('qcom,skip-enable-check', b''),
+            ('#freq-domain-cells', u32(2)),
+        ])
+    ]) if venus else None
 
     gic = node('gic', [
         ph(),
@@ -370,6 +390,10 @@ def build(seed=None, qemu=False, highmem=False, venus=False, touch_fw=None, gmu_
     else:
         compatible = (cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,sweet') +
                       cstr('xiaomi,apollo') + cstr('qcom,sm8250') + cstr('AppleARM'))
+    root_children = [chosen, defaults, cpus, arm_io, fbcon, buttons, pram]
+    if soc is not None:
+        root_children.append(soc)
+    root_children += product + ([] if qemu else [ufs])
     return node('device-tree', [
         ph(),
         ('compatible', compatible),
@@ -379,7 +403,7 @@ def build(seed=None, qemu=False, highmem=False, venus=False, touch_fw=None, gmu_
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + ([] if qemu else [ufs]) +
+    ], root_children +
        ([node('sweet-touch', [ph(), ('firmware', touch_fw)])] if touch_fw else []) +
        ([node('sweet-gpu', [ph(), ('gmu-firmware', gmu_fw)] + list(gpu_extra))] if gmu_fw else []) +
        ([node('sweet-wifi', [ph()] + list(wifi))] if wifi else []) +
