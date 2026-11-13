@@ -227,6 +227,19 @@ jobs:
           ls -la out
           (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
 
+      - name: Publish linked kernel fallback
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f out/kernel.development.sweet ]; then
+            tag="ci-kernel-${GITHUB_RUN_ID}"
+            gh release create "$tag" out/kernel.development.sweet \
+              --repo "$GITHUB_REPOSITORY" --prerelease \
+              --title "CI linked kernel ${GITHUB_RUN_ID}" \
+              --notes "Temporary linked kernel fallback; ctfconvert may remain nonfatal."
+          fi
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
