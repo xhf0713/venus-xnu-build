@@ -19,12 +19,8 @@
  		/* Default-off, SoC-register-only keys diagnosis; no legacy keys. */
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -111,4 +111,5 @@
- bsd/dev/venus_touch.c			standard
- bsd/dev/venus_keys.c			standard
- bsd/dev/venus_gpu_resources.c		standard
+@@ -127,0 +128,1 @@
 +bsd/dev/venus_cpufreq.c	standard
- bsd/dev/venus_fts_events.c		standard
 --- /dev/null
 +++ b/bsd/dev/venus_cpufreq.h
 @@ -0,0 +1,111 @@
