@@ -153,3 +153,12 @@ windows. Settings, scrolling and back worked at both rates, while the user
 reported severe lag and no obvious 30 Hz improvement. The known UI
 `vendor_boot_b` image and shim were restored afterward. This remains a CPU
 framebuffer result; GPU, CPUfreq and renderer execution are still unverified.
+
+The next A660 step is patch 0177, which adds the explicit `venusgmuvotes=1`
+gate, builds the seven startup vote packets from the same live cmd-db report
+before any P2 MMIO, and runs them inside the existing P2 lease after the fresh
+FW version ACK. Every packet shares the FW query sequence, requires a matching
+queue-1 ACK, and turns unknown enqueue, doorbell, ACK or remote errors into a
+sticky terminal failure. The worker reports `VENUS GMU177: startup-votes=7/7
+complete=1` before G1 acceptance. A new kernel CI artifact is required before
+preparing a device image; the existing 0175 G1 image must not be reused.
