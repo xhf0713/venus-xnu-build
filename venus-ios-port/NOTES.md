@@ -2,6 +2,131 @@
 
 ## Current state
 
+- 2026-11-12 America/Chicago (2026-11-13T01:18:55Z): a fresh read-only
+  Fastboot query found serial `7bede822`, `product=venus`, slot `b`,
+  `unlocked=yes`, `is-userspace=no`, `slot-unbootable:b=no`, and the expected
+  `vendor_boot_b=0x6000000` / `boot_b=0xC000000` sizes. No write, boot, reboot,
+  set_active, or Recovery operation was issued. The exact output and SHA are
+  saved under `backup/bootstrap174-20261108/fastboot-readonly-20261112/`.
+  This is a transport/identity observation only; it does not provide the
+  missing A78 or current-UI runtime log.
+
+- 2026-11-08 later user feedback supersedes the transient black screen:
+  "等了一会进桌面了,但是还是很卡". Preserve this running desktop. Do not
+  perform the conditional Recovery rollback or ask for Fastboot re-entry on
+  the earlier black-screen premise. Desktop visibility is user-reported;
+  exact boot duration, fresh persistent logs and runtime kernel UUID remain
+  unverified. User subsequently confirms "都能操作，只是反应慢": point,
+  scroll and back work by user report; performance is NOT accepted. The
+  actual 596-byte candidate selects two A55s, CPU framebuffer
+  at nominal10Hz copy scheduling and all six GMU gates0. This is not A660
+  acceleration or A78/X1/full8-core acceptance. Host-only next A78 pair and
+  G1 candidates are being prepared separately; neither has device-write
+  authorization and none may reuse the consumed175 write/boot intents.
+  Those next candidates are now sealed under
+  backup/bootstrap174-20261108/performance-next/: A78 vendor SHA
+  eaf5190c2ce3ae856b713ad588be56aaab7c3536e15a591dceafba7c243ed6e3,
+  604B command, physical0/0x400, venusxcall1; G1 vendor SHA
+  7e71f0515d94ab3bcadd5e85a33c540dd6e524ef17566247f0c0b256bc93b4b8,
+  596B command, same2A55 and sixGMU gates1 with exact frozen source nodes.
+  Both retain the same175 kernel/shim/touch/10Hz, pass strict independent
+  artifact checks, and have all files rehashed at source and backup. No
+  device command was performed while preparing them. G1 cannot accelerate
+  the UI by itself; it only targets FW_INIT and a new HFI version ACK.
+  planned-a78-trial.json records a proposed bounded four-write B-vendor
+  sequence: official Recovery/read current log, A78 trial, Recovery/read
+  trial log, then return to the current known UI image. It is NOT authorized
+  and does not include GPU, X1 or all8 deployment. The A78 trial includes
+  a bounded xcall observation change; it is not a strict single-variable
+  performance A/B or proof of faster real-time CPU clocks.
+  The generic performance-next/capture-recovery.py is prepared for fresh
+  A78/G1 trials and only accepts those two sealed candidates, real action
+  receipts and exact604/596B commands.42 local/mock checks pass; no device
+  I/O was used. A new host-readback/gmu175_protocol.py retains the pinned
+  171 handshake checks and strictly accepts the added175 capability report;
+  79 synthetic-only checks pass, source hashes match the actual175 CI tree.
+  Neither parser creates runtime/owner acceptance. ready-for-review.json
+  records all source pins and the proposed plan SHA
+  94edf86b525d32577324b41bc0b57b51813e1e911d749138df34b46a0c1d29c1.
+  Current desktop is untouched during all of this preparation. New
+  performance-trial device authorization remains absent.
+
+- 2026-11-08 19:38 America/Chicago: user reports the 0175 trial screen is
+  black. This is failed screen acceptance, with kernel/iOS execution still
+  unknown pending logs. Neither Fastboot nor ADB is currently visible.
+  The already-authorized Recovery rollback has not started because it
+  requires physical Fastboot re-entry. User has been instructed to hold
+  power about12seconds, then power+volume-down. Do not resend the consumed
+  candidate flash or temporary boot; perform only the bound conditional
+  rollback once the same Venus target is back in Fastboot, then root
+  Recovery read-only hash and persistent-log capture.
+
+- 2026-11-08 19:30 America/Chicago: user replied "继续吧" to the exact
+  candidate vendor_boot_b / temporary boot / conditional Recovery rollback
+  authorization question. Fresh sealed-file and device preflight passed.
+  One vendor_boot_b write of e9c030c214c9fb2b7ba4b80e57c3bfadfd5062804941f746d7433274b963a478
+  returned Sending/Writing OKAY. One bootloader refresh reloaded the vendor
+  ramdisk; no set_active was performed. One temporary shim-boot175.img boot
+  returned Sending/Booting OKAY at 2026-11-09T01:30:37.942561Z.
+  Initial post-boot USB listings have neither Fastboot nor ADB. This candidate
+  leaves USB drivers off; runtime/UI acceptance is still pending user screen
+  feedback and a fresh persistent-log readback. Preserve all original receipts
+  under backup/bootstrap174-20261108/trial175-20261108-approval1/ and never
+  replay those consumed primary write/boot intents.
+  By 19:34:59 Chicago, three USB checks and an IORegistry snapshot still show
+  no phone Fastboot/ADB/USB enumeration. No screen response has been received;
+  iOS runtime remains UNKNOWN, not a recorded boot failure. Conditional
+  Recovery rollback is already authorized but NOT STARTED; it needs the
+  phone to return to Fastboot if the user observes a stuck/error screen.
+  Do not request that same rollback permission again. The new read-only
+  capture-recovery.py has19 host-only/mock tests passing and no device I/O;
+  it can capture fresh Recovery identity, vendor hash and two matching tail
+  reads once root Recovery ADB is available. See current-state.json in the
+  trial directory for consumed/remaining actions and the physical handoff.
+
+- 2026-11-08: 0174 now blocks all Venus calls into the legacy Apollo USB
+  and DPU probes. UFS-ready diagnostics copy boot-console metadata only;
+  USB enumeration remains unavailable. 0171's seven GMU gates and final
+  worker bytes are unchanged. 0175 removes the pre-MMU framebuffer marker
+  and enables the old early console/mappings only for the exact six-field
+  Apollo Boot_Video layout; Venus and unknown layouts remain disabled.
+  Explicit disable is sticky even before the first configuration.
+  Host ASan/UBSan passes include 228 metadata cases, 1,728 USB gates,
+  25 DPU gates, 23 MMU scenarios plus 3 null checks, 40 early-console C
+  scenarios and 30 assembly metadata scenarios. The stale touch runner
+  is repaired; geometry/FTS/67 transport/223 RPMh contracts pass.
+  Shim MMU maps only 1,125 visible Venus framebuffer pages Normal-NC,
+  leaving neighboring protected reservations Device. Target shim build
+  is 208,896 B with no C ABS64 relocations or unresolved symbols.
+  Full 0174 source replay and three real BSD ARM64 objects pass; 0175
+  real C/genassym/assembly checks are sealed separately. Full CI
+  42544318157 passed in xhf0713/venus-xnu-build at ff43377509979b5323268ea138238cc4535a1c9f.
+  Kernel SHA a0cfa92c43174dd4bd68d6e0a474aeeb1e63e2388d1b72278862b1c8379872b7,
+  UUID 827f4964-aa62-3e2d-a8e5-3ac8875e0c8b. Subsequent shim review fixed
+  an unconditional segment-error return, rounded copy/BSS boundaries and
+  missing handoff-only mode; 34 loader contract scenarios pass. Packaging
+  now emits the vendor payload and matching shim boot, preserves boot
+  ramdisk, refuses cpio beyond64MiB and selects md0 for optional ROOT_IMAGE.
+  Official matching20261028boot/vendor templates have verified API hashes.
+  Candidate vendor-boot175-ui.img SHA
+  e9c030c214c9fb2b7ba4b80e57c3bfadfd5062804941f746d7433274b963a478
+  is24,834,048B. Its original3191568B ADT is preserved, sixGMU gates are0,
+  and the596B command retains2A55/10Hz/prior touch settings. Strict independent
+  verification passes;13files/246438281B are rehashed at source and backup,
+  manifest27ec63bb999cc8d74fa759b12abcb9ff4f63e0cb6558a70609510a6fbcc79836.
+  Full CI source and buildtree plus the image/rollback receipts are preserved.
+  Independent owner review also passes all sealed file hashes, actual ELF/Image
+  bytes/BSS, preserved official DTB and strict verifier rerun. Its report is
+  backup/bootstrap174-20261108/candidate-owner-review.json. Shim/tools are
+  published at 2d11b72d16ff50e96c436f329fd1cdda358eb839 on the isolated
+  codex/venus-bootstrap175-20261108 branch; the XNU patches remain identical
+  to the successful ff43377 CI. Current readonly19:27Chicago query still shows
+  Venus bootloader fastboot, B slot, unlocked, retry count4.
+  At that preparation checkpoint no device authorization or operation existed;
+  the newer trial entry above records the subsequently authorized actions. See
+  docs/venus-bootstrap-host-validation.md and ignored
+  backup/bootstrap174-20261108/ for the exact validation boundaries.
+
 - 2026-11-04: patch `0172-venus-gpu-capability-service.patch` adds a
   capability-driven A660 broker. It consumes a copy of the same-boot 0169
   ACK result, checks the A660 descriptor and four GMU VMA ranges, and exposes

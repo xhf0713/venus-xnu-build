@@ -1,5 +1,24 @@
 # `venus` porting status
 
+## Latest checkpoint (2026-11-08)
+
+Full kernel CI through 0175 passed in run
+[42544318157](https://github.com/xhf0713/venus-xnu-build/actions/runs/42544318157),
+commit `ff43377509979b5323268ea138238cc4535a1c9f`. The corrected handoff shim
+and a byte-verified original ADT were used for one authorized B-slot trial.
+After initially reporting a black screen, the user reported that the desktop
+appeared after waiting and that point, continuous scroll and back all work,
+with slow response still present. That later observation supersedes the
+black-screen rollback trigger; the running desktop is being preserved.
+
+This trial still selects two A55s, the CPU framebuffer with nominal 10 Hz
+copy scheduling and disabled GPU/GMU gates. No new measured FPS, speedup,
+runtime kernel UUID or persistent-log attribution has been obtained. A78/X1,
+eight-core and A660 execution acceptance remain pending. Separately sealed
+175 A78-pair and G1 candidates have passed host verification; neither has a
+new device authorization or runtime result. The next proposed device work
+is current-log capture followed by an A78-pair trial and fresh readback.
+
 ## What has been established
 
 The standard Xiaomi Mi 11 is a Qualcomm SM8350 board with an Adreno 660 and
@@ -31,7 +50,7 @@ unverified.
 | Parse memory/GIC/PSCI/UFS map | done for Recovery DTB | redacted `fdt_inventory.py` output and `venus_hw_summary.py` |
 | GPU/GMU/SMMU inventory | Recovery DTB plus KGSL runtime registration done | KGSL, GMU, GPUCC, SMMU registers/IRQs, GPU carve-out and `Adreno660v2` sysfs readback |
 | Host shim checks | done for the diagnostic artifact | Homebrew LLVM cross-build, zero C `ABS64` relocations, zero unresolved symbols, and host framebuffer render |
-| XNU build for `venus` | CI through0171 passed full build, every-patch checks and Linux validate in run41341951875, commit5d189b03 | latest completed hardware sample is0155 dual10xcall;0158 A78 was booted once and still awaits physical/log readback |
+| XNU build for `venus` | CI through0175 passed full build, every-patch and host validation in run42544318157, commitff43377 | one175 trial reached a user-reported interactive desktop; fresh runtime logs and performance acceptance remain pending |
 | Diagnostic shim temporary boot | passed | `fastboot boot` returned `OKAY`; user photo shows shim loader and read-only UFS/GPT probe |
 | XNU temporary boot | **done 2026-10-30**: public arm64 SWEET kernel + binary `0136` patch boots on venus to BSD userland (`execve("/sbin/launchd")`) | screen photos transcribed in `NOTES.md` |
 | iOS root and services | journaled HFSX mount and natural keychain database creation verified on 2026-11-01 UTC after restoring the original Keychains uid | matched persistent-log readback and raw catalog metadata; the earlier migration traps are absent in this captured run |
@@ -72,8 +91,11 @@ read-only GPU/GMU inventory, followed by a firmware handshake and one fenced
 2D command. CPU framebuffer output remains the fallback throughout these
 stages.
 
-The next device step is the pending0158 A78 readback, followed by the reviewed
-X1/all8 route. A separately prepared0171 G1 test will then require actual fresh
-FW_INIT and a new HFI version ACK; source integration or a successful build
-does not establish GPU execution. The earlier root reconstruction/runbook is
+The next proposed device sequence preserves the current175 desktop until
+new authorization: capture its persistent log, test the separately sealed175
+A78 pair, obtain fresh readback and user interaction evidence, then return to
+the known UI configuration. The old158 A78 trial still has no accepted log;
+it cannot satisfy the X1/all8 prerequisite. A separate175 G1 candidate still
+requires fresh FW_INIT and a new HFI version ACK. It enables no renderer or
+UI acceleration. The earlier root reconstruction/runbook is
 [venus-root-plan.md](venus-root-plan.md).

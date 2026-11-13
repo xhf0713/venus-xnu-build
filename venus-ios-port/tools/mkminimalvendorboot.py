@@ -23,6 +23,7 @@ from pathlib import Path
 MAGIC = b"VNDRBOOT"
 PAGE = 4096
 HEADER_SIZE = 2112
+MAX_RAW_CPIO = 0x04000000  # shim/loader.c's inflater output limit
 RAMDISK_SIZE_OFF = 24
 HEADER_SIZE_OFF = 2096
 DTB_SIZE_OFF = 2100
@@ -84,6 +85,8 @@ def main() -> int:
 
     entry = newc_entry(b"sweetxnu", payload, base_offset=0)
     raw = entry + newc_trailer(len(entry))
+    if len(raw) > MAX_RAW_CPIO:
+        raise SystemExit(f"vendor cpio {len(raw)} exceeds the shim's {MAX_RAW_CPIO}-byte inflater limit")
     packed = gzip.compress(raw, compresslevel=0, mtime=0)
     if gzip.decompress(packed) != raw:
         raise SystemExit("stored gzip round trip failed")

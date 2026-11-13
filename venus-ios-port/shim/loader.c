@@ -277,7 +277,9 @@ const char *loader_boot(uintptr_t dtb)
 		return "no SWEETXNU payload";
 	con_hex("FOUND", (uintptr_t)p);
 	uint64_t payload_size = rd_end - (uintptr_t)p;
-	if (p->version != 1 || p->nsegs == 0 || p->nsegs > 64 ||
+	if (payload_size < sizeof(*p) ||
+	    p->version != 1 || p->nsegs == 0 || p->nsegs > 64 ||
+	    p->nsegs > (payload_size - sizeof(*p)) / sizeof(struct payload_seg) ||
 	    (p->adt_off & 7) || p->adt_size == 0 ||
 	    p->adt_off > payload_size ||
 	    p->adt_size > payload_size - p->adt_off)
@@ -298,12 +300,18 @@ const char *loader_boot(uintptr_t dtb)
 	    p->kernel_end > p->virt_base + p->mem_size)
 		return "bad payload memory";
 
+	/* Validate every descriptor before the first destination write. copy64
+	 * rounds up to a word; both its source padding and destination must fit. */
 	for (uint32_t i = 0; i < p->nsegs; i++) {
 		const struct payload_seg *s = &p->segs[i];
-		if (s->vmaddr < p->virt_base ||
-		    s->vmsize < s->file_size ||
+		uint64_t copy_size = (s->file_size + 7) & ~7ULL;
+		if (((s->vmaddr | s->vmsize | s->file_off |
+		    (s->vmaddr + pa_of_va_base)) & 7) ||
+		    s->file_size > UINT64_MAX - 7 ||
+		    s->vmaddr < p->virt_base ||
+		    copy_size > s->vmsize ||
 		    s->file_off > payload_size ||
-		    s->file_size > payload_size - s->file_off ||
+		    copy_size > payload_size - s->file_off ||
 		    s->vmaddr + s->vmsize < s->vmaddr ||
 		    s->vmaddr + s->vmsize > p->virt_base + p->mem_size)
 		{
@@ -311,8 +319,11 @@ const char *loader_boot(uintptr_t dtb)
 			con_hex2("BADSEG2", "vsz=", (uint32_t)s->vmsize, "fsz=", (uint32_t)s->file_size);
 			con_hex2("BADSEG3", "foff=", (uint32_t)s->file_off, "psz=", (uint32_t)payload_size);
 			con_hex2("BADSEG4", "vbase=", (uint32_t)p->virt_base, "msz=", (uint32_t)p->mem_size);
-		}
 			return "bad payload segment";
+		}
+	}
+	for (uint32_t i = 0; i < p->nsegs; i++) {
+		const struct payload_seg *s = &p->segs[i];
 		uintptr_t dst = s->vmaddr + pa_of_va_base;
 		copy64(dst, (uintptr_t)p + s->file_off, s->file_size);
 		if (s->vmsize > s->file_size)

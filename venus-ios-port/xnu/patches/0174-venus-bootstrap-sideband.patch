@@ -1,0 +1,124 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -127,6 +127,7 @@
+ bsd/dev/venus_gpu/venus_gmu_native_source.c	standard
+ bsd/dev/venus_gpu/venus_gmu_platform.c	standard
+ bsd/dev/venus_gpu/venus_gmu_provider.c	standard
+ bsd/dev/venus_gpu/venus_gmu_worker.c	standard
+ bsd/dev/venus_gpu/venus_gpu_service.c	standard
++bsd/dev/venus_bootstrap.c	standard
+ bsd/dev/venus_gpu/venus_gmu_dependencies.c	standard
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -57,6 +57,7 @@
+ extern void venus_gpu_resources_init(void);
+ extern void venus_gmu_readonly_init(void);
+ extern void venus_gmu_worker_init(void);
++extern void venus_bootstrap_init(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_cpufreq_init(void);
+ extern void sweet_gpu_init(void);
+@@ -739,6 +740,7 @@
+ 	PE_parse_boot_argn("venus", &venus, sizeof(venus));
+ 	if (venus) {
+ 		printf("SWEET VENUS: Apollo-specific drivers disabled (venus=1)\n");
++		venus_bootstrap_init();
+ 		/* Independent, opt-in ST producer; never calls Apollo touch. */
+ 		venus_touch_init();
+ 		/* Default-off, SoC-register-only keys diagnosis; no legacy keys. */
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -79,6 +79,13 @@
+ 	int enabled = 1;
+ 	uint32_t gdscr, cbcr[sizeof(usb_cbcr) / sizeof(usb_cbcr[0])];
+ 	bool clocks_on = true;
++	uint32_t venus = 0;
++
++	/* Apollo GCC/PHY offsets and gadget DMA are not valid on Venus. */
++	(void)PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	if (venus) {
++		return;
++	}
+ 
+ 	/* sweetusb=0 off, 1 (default) report state only, 2 also start the USB device */
+ 	PE_parse_boot_argn("sweetusb", &enabled, sizeof(enabled));
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -298,9 +298,14 @@
+ 		uint32_t base;
+ 	} pipes[] = { { "VIG0", 0x4000 }, { "VIG1", 0x6000 }, { "VIG2", 0x8000 }, { "VIG3", 0xa000 },
+ 		      { "DMA0", 0x24000 }, { "DMA1", 0x26000 }, { "DMA2", 0x28000 }, { "DMA3", 0x2a000 } };
+-	uint32_t level = 1, frames[4];
++	uint32_t level = 1, frames[4], venus = 0;
+ 	volatile uint32_t *mdp;
+ 
++	/* This register layout is Apollo-only, including its read-only probe. */
++	PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	if (venus != 0) {
++		return;
++	}
+ 	PE_parse_boot_argn("sweetfb_probe", &level, sizeof(level));
+ 	if (level == 0) {
+ 		return;
+--- /dev/null
++++ b/bsd/dev/venus_bootstrap.c
+@@ -0,0 +1,59 @@
++/* 0174: boot-console metadata only. No MMIO, framebuffer access or driver
++ * startup is authorized by these diagnostics. The GMU worker keeps 0171's
++ * existing seven gates and authenticated same-boot capability reporting. */
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(V174_HOST_TEST)
++#ifdef V174_HOST_TEST
++#include "v174_test_shim.h"
++#else
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <pexpert/pexpert.h>
++#endif
++
++static bool
++video_layout_valid(const PE_Video *video)
++{
++    const unsigned long limit = ~0UL;
++    if (!video->v_baseAddr || !video->v_width || !video->v_height ||
++        video->v_depth != 32 || video->v_width > limit / 4 ||
++        video->v_rowBytes < video->v_width * 4 || video->v_rowBytes % 4 ||
++        video->v_height > limit / video->v_rowBytes) {
++        return false;
++    }
++    return video->v_baseAddr <= limit - video->v_rowBytes * video->v_height;
++}
++
++void venus_bootstrap_init(void);
++void
++venus_bootstrap_init(void)
++{
++    uint32_t venus = 0, usb = 0, fb = 0;
++    (void)PE_parse_boot_argn("venus", &venus, sizeof(venus));
++    if (!venus) {
++        return;
++    }
++    (void)PE_parse_boot_argn("venususb", &usb, sizeof(usb));
++    (void)PE_parse_boot_argn("venusfb", &fb, sizeof(fb));
++    if (!usb && !fb) {
++        return;
++    }
++    printf("VENUS BOOT174: stage=ufs-ready metadata-only=1\n");
++    if (usb) {
++        printf("VENUS USB174: requested=%u unavailable=native-clock-phy-owner mmio=0 gadget=0\n", usb);
++    }
++    if (fb == 1u) {
++        PE_Video video = {0};
++        int status = PE_current_console(&video);
++        if (status != 0) {
++            printf("VENUS FB174: boot-console-status=%d metadata-only=1\n", status);
++            return;
++        }
++        printf("VENUS FB174: boot-console base=0x%lx width=%lu height=%lu stride=%lu depth=%lu layout=%s metadata-only=1\n",
++            video.v_baseAddr, video.v_width, video.v_height,
++            video.v_rowBytes, video.v_depth,
++            video_layout_valid(&video) ? "valid" : "invalid");
++    } else if (fb) {
++        printf("VENUS FB174: requested=%u disabled=requires-one metadata-only=1\n", fb);
++    }
++}
++#endif

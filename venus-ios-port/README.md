@@ -60,17 +60,19 @@ with `fastboot boot`:
 This is a RAM-only diagnostic boot. It does not flash `boot`, `vendor_boot`,
 `dtbo`, `vbmeta` or any data partition.
 
-The Venus ADT path is ready for the first XNU Mach-O artifact. Once a plain
-arm64 SWEET kernel is available from the XNU build, package it with:
+For a plain arm64 SWEET kernel from a verified Venus XNU build, the local
+diagnostic packager requires matching complete boot/vendor_boot v3 templates:
 
-    tools/build-venus-payload.sh kernel.development.sweet /path/to/boot_b.img out-venus
+    tools/build-venus-payload.sh kernel.development.sweet /path/to/boot.img /path/to/vendor_boot.img out-venus
 
-That command creates a Venus ADT, a `SWEETXNU` payload and a new temporary
-boot image. The repository still does not contain an XNU binary or an iOS
-root image. For bring-up only, a public `kernel.development.sweet` artifact
-can be kept under `/tmp/xiaomi-ios-research`; it predates local safety patch
-0135–0136 and is not evidence of Venus support until the phone supplies a
-framebuffer or USB readback.
+That command creates a minimal diagnostic Venus ADT, a `SWEETXNU` payload,
+`shim-boot.img` and `payload-vendor-boot.img`. It explicitly builds the shim
+handoff path. Venus ABL takes this payload from the vendor ramdisk; temporary
+boot alone does not install it. Each device partition write requires separate
+authorization. For an existing iOS installation, preserve its verified ADT
+and injected files when preparing a candidate instead of replacing them with
+the minimal diagnostic tree. Current validation and image boundaries are in
+[the bootstrap notes](docs/venus-bootstrap-host-validation.md).
 
 The Venus payload builder adds `venus=1` to the kernel command line. Patch
 0135 uses that gate to keep Apollo-only touch, CPU-frequency, GPU, USB and

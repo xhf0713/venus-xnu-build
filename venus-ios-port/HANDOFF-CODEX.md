@@ -1,5 +1,10 @@
 # 交接文档：Xiaomi Mi 11 (venus / SM8350) 的 iOS 16 (XNU-8796) 移植
 
+> 2026-11-08 续作：0175 完整内核 CI 42544318157、候选独立核验及副本复核均已通过；
+> 尚未执行设备操作，等待新的具体分区授权。最新入口为
+> `docs/venus-bootstrap-host-validation.md`。下文旧日期的三参数打包命令和
+> `/tmp` 镜像路径是历史记录；当前 builder 要求 boot/vendor_boot 两份完整模板。
+
 > 给接手的 Codex：读完这份就能接着干。所有路径、命令、坑都是实测过的。
 > 工作目录：`/Users/xhf/Documents/ChatGPT/小米手机刷机IOS/venus-ios-port/`
 > 迁移环境：macOS 主机（无 Linux 机器），手机 = Xiaomi Mi 11 (venus, SM8350/Snapdragon 888)。
