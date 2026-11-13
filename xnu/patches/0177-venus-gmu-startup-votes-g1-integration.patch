@@ -1,0 +1,263 @@
+--- a/bsd/dev/venus_gpu/venus_gmu_p2.h
++++ b/bsd/dev/venus_gpu/venus_gmu_p2.h
+@@ -1,6 +1,7 @@
+ #ifndef VENUS_GMU_P2_H
+ #define VENUS_GMU_P2_H
+ #include "venus_gmu_contract.h"
++#include "venus_gmu_startup_votes.h"
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -12,6 +13,7 @@
+ enum vg2_p2_state { VG2_P2_OFF, VG2_P2_BOUND, VG2_P2_CLEAR_MEMORY, VG2_P2_BUILD_HFI,
+     VG2_P2_UPLOAD_FW, VG2_P2_CLEAN_FW, VG2_P2_PRE_RESET_SETUP, VG2_P2_RELEASE_RESET, VG2_P2_WAIT_FW,
+     VG2_P2_NATIVE_POST_FW, VG2_P2_WAIT_HFI, VG2_P2_SEND_QUERY, VG2_P2_WAIT_ACK,
++    VG2_P2_STARTUP_VOTES,
+     VG2_P2_ACK_OBSERVED, VG2_P2_FAILED };
+ struct vg2_fw_observation {
+     uint8_t boot_id[16]; uint64_t ownership_epoch, observed_at_us;
+@@ -115,6 +117,8 @@
+     struct venus_blob firmware;
+     struct vg2_io io;
+     struct vg2_hfi hfi;
++    const struct vgv_plan *startup_vote_plan;
++    struct vg1_vote_session startup_votes;
+     struct vg2_hfi_sequence sequence;
+     struct vg2_hfi_pending pending;
+     struct vg2_fw_observation fresh_fw;
+@@ -130,6 +134,8 @@
+     bool resources_bound, mmio_attempted, reset_release_attempted, reset_released;
+     bool pre_reset_attempted, pre_reset_verified;
+     bool fresh_fw_init_observed, fresh_hfi_status_observed, retain_owned_pages;
++    bool startup_votes_enabled, startup_votes_bound, startup_votes_complete;
++    uint32_t startup_votes_acked;
+ };
+ /* REQUIRED creation: struct vg2_p2 session = {0}; valid nonaliasing storage.
+  * Every bind attempt consumes that object, including disabled/failed attempts.
+@@ -138,7 +144,7 @@
+  * Context/evidence/firmware/aliases remain pinned; context off kernel stack. */
+ enum vg2_result vg2_p2_bind(struct vg2_p2 *, bool explicitly_enabled,
+     struct venus_blob firmware, uint32_t log_iova, uint32_t hfi_iova,
+-    const struct vg2_runtime_evidence *, const struct vg2_io *, uint32_t first_sequence,
++    const struct vgv_plan *, const struct vg2_runtime_evidence *, const struct vg2_io *, uint32_t first_sequence,
+     uint32_t stage_timeout_us);
+ /* No caller-supplied now: samples the mandatory monotonic clock internally.
+  * Work is sliced; clocks are rechecked before operations/critical publication.
+--- a/bsd/dev/venus_gpu/venus_gmu_p2.c
++++ b/bsd/dev/venus_gpu/venus_gmu_p2.c
+@@ -100,7 +100,8 @@
+     c->state=state;return VG2_AGAIN;
+ }
+ enum vg2_result vg2_p2_bind(struct vg2_p2 *c,bool enabled,struct venus_blob firmware,
+-    uint32_t log,uint32_t hfi,const struct vg2_runtime_evidence *e,const struct vg2_io *io,
++    uint32_t log,uint32_t hfi,const struct vgv_plan *startup_votes,
++    const struct vg2_runtime_evidence *e,const struct vg2_io *io,
+     uint32_t sequence,uint32_t timeout)
+ {
+     if(!c)return VG2_ARGUMENT;
+@@ -119,7 +120,10 @@
+     uint64_t now;
+     if(!io->monotonic_us(io->context,&now)||now>UINT64_MAX-(uint64_t)timeout*3u)
+         return finish_bind(c,fail(c,VG2_CLOCK));
+-    c->firmware=firmware;c->evidence=e;c->io=*io;
++    if(startup_votes&&startup_votes->packet_count!=VGV_PACKET_COUNT)
++        return finish_bind(c,fail(c,VG2_FORMAT));
++    c->firmware=firmware;c->startup_vote_plan=startup_votes;c->startup_votes_enabled=startup_votes!=NULL;
++    c->evidence=e;c->io=*io;
+     c->hfi.visibility=(struct vg2_visibility){c,clean,invalidate,to_peer,from_peer};
+     c->sequence.next=sequence;c->last_time_us=now;c->stage_timeout_us=timeout;
+     c->deadline_us=now+timeout;c->total_deadline_us=now+(uint64_t)timeout*3u;
+@@ -261,6 +265,68 @@
+     c->upload_offset=at;
+     if(at==record->size){++c->upload_record;c->upload_offset=0;}
+     return VG2_AGAIN;
++}
++static enum vg2_result startup_enqueue(void *context,const uint32_t *packet,size_t words)
++{
++    struct vg2_p2 *c=context;
++    if(!access_ready(c))return io_failure(c);
++    return vg2_hfi_enqueue(&c->hfi,packet,words);
++}
++static enum vg2_result startup_doorbell(void *context)
++{
++    struct vg2_p2 *c=context;
++    if(!write32(c,REG_DOORBELL,1u)||!to_peer(c))return io_failure(c);
++    return VG2_OK;
++}
++static enum vg2_result startup_dequeue(void *context,uint32_t queue,uint32_t *packet,
++    size_t capacity,size_t *words)
++{
++    struct vg2_p2 *c=context;
++    if(!access_ready(c))return io_failure(c);
++    return vg2_hfi_dequeue(&c->hfi,queue,packet,capacity,words);
++}
++static bool startup_faults(void *context)
++{
++    struct vg2_p2 *c=context;
++    return access_ready(c)&&c->io.faults_unchanged(c->io.context,c->active_token);
++}
++static bool startup_clock(void *context,uint64_t *out)
++{
++    struct vg2_p2 *c=context;
++    return c->io.monotonic_us(c->io.context,out);
++}
++static enum vg2_result startup_result(enum vg1_vote_result result)
++{
++    switch(result){
++    case VG1_OK:return VG2_OK;
++    case VG1_AGAIN:return VG2_AGAIN;
++    case VG1_TIMEOUT:return VG2_TIMEOUT;
++    case VG1_IO:return VG2_IO;
++    case VG1_POLICY:return VG2_POLICY;
++    case VG1_FORMAT:return VG2_FORMAT;
++    case VG1_REMOTE_ERROR:return VG2_REMOTE_ERROR;
++    case VG1_STALE:return VG2_STALE;
++    case VG1_ARGUMENT:case VG1_STATE:case VG1_LIMIT:default:return VG2_STATE;
++    }
++}
++static enum vg2_result startup_votes_step(struct vg2_p2 *c)
++{
++    struct vg1_vote_io io={c,startup_enqueue,startup_doorbell,startup_dequeue,startup_faults,startup_clock};
++    enum vg1_vote_result result;
++    if(!c->startup_votes_bound){
++        uint64_t remaining=deadline(c)-c->last_time_us;
++        uint32_t timeout=remaining>VG1_VOTE_TIMEOUT_US?VG1_VOTE_TIMEOUT_US:(uint32_t)remaining;
++        if(!timeout)return VG2_TIMEOUT;
++        result=vg1_vote_bind(&c->startup_votes,true,c->startup_vote_plan,&io,
++            c->sequence.next,timeout);
++        if(result!=VG1_OK)return startup_result(result);
++        c->startup_votes_bound=true;
++    }
++    result=vg1_vote_step(&c->startup_votes);
++    c->sequence.next=c->startup_votes.sequence.next;
++    c->startup_votes_acked=c->startup_votes.acked_packets;
++    if(result==VG1_OK)c->startup_votes_complete=true;
++    return startup_result(result);
+ }
+ static enum vg2_result step_locked(struct vg2_p2 *c)
+ {
+@@ -329,6 +395,10 @@
+         c->request_header=packet[0];
+         if(!write32(c,REG_DOORBELL,1)){r=io_failure(c);break;}
+         r=new_stage(c,VG2_P2_WAIT_ACK);break;}
++    case VG2_P2_STARTUP_VOTES:
++        r=startup_votes_step(c);
++        if(r==VG2_OK){c->state=VG2_P2_ACK_OBSERVED;}
++        break;
+     case VG2_P2_WAIT_ACK:{
+         uint32_t packet[19];size_t count;struct vg2_hfi_fw_ack ack;
+         if(!read32(c,REG_FW_INIT,&value)){r=io_failure(c);break;}
+@@ -343,7 +413,10 @@
+         if(!c->io.faults_unchanged(c->io.context,c->active_token)){r=VG2_POLICY;break;}
+         if(check_time(c)!=VG2_OK){r=io_failure(c);break;}
+         c->ack_header=packet[0];c->ack_request_header=packet[1];c->ack_version=ack.remote_version;
+-        c->pending.active=false;c->state=VG2_P2_ACK_OBSERVED;r=VG2_OK;break;}
++        c->pending.active=false;
++        if(c->startup_vote_plan){c->state=VG2_P2_STARTUP_VOTES;r=VG2_AGAIN;}
++        else {c->state=VG2_P2_ACK_OBSERVED;r=VG2_OK;}
++        break;}
+     default:r=VG2_STATE;break;
+     }
+     return r==VG2_OK||r==VG2_AGAIN?r:fail(c,r);
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.h
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.h
+@@ -18,6 +18,8 @@
+     uint64_t sampled_at_us, ownership_epoch, run_nonce, post_sampled_at_us;
+     uint32_t dt_source_chipid, scopes, writes, confirmed_reset, ack_version;
+     bool mappings_retained, firmware_init_observed, fresh_version_ack;
++    uint32_t startup_votes_acked;
++    bool startup_votes_complete;
+ };
+ /* Default off, one-shot source validation and callable bounded stages. No
+  * automatic boot caller/worker, device operation or teardown. Exact driver
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.c
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.c
+@@ -74,6 +74,8 @@
+     const struct v168_firmware_ref *firmware_ref;
+     struct venus_blob firmware;
+     struct vg2_memory_plan plan;
++    struct vgv_plan startup_vote_plan;
++    bool startup_vote_plan_ready;
+     const struct vgr_live_ref *live;
+     const struct vgr_report *resources;
+     const struct v163_root_ref *root;
+@@ -122,7 +124,7 @@
+ static bool gates(bool enabled)
+ {
+     static const char *const names[]={"venus","venusgmu","venusgpuobs","venusgmutransports",
+-        "venusgmudependencies","venusgmubootstrap","venusgmummu"};
++        "venusgmudependencies","venusgmubootstrap","venusgmummu","venusgmuvotes"};
+     if(!enabled)return false;
+     for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++){
+         unsigned value=0;(void)PE_parse_boot_argn(names[i],&value,sizeof(value));if(value!=1u)return false;
+@@ -702,6 +704,9 @@
+         owner.p2.fresh_fw_init_observed&&pa==WORD(0x1f986)&&value==1u)return raw_write(token,pa,value,end);
+     if(state==VG2_P2_SEND_QUERY&&owner.p2.fresh_hfi_status_observed&&owner.p2.pending.active&&
+         owner.p2.request_header&&pa==WORD(0x1f994)&&value==1u)return raw_write(token,pa,value,end);
++    if(state==VG2_P2_STARTUP_VOTES&&owner.p2.fresh_hfi_status_observed&&
++        owner.p2.reset_released&&!owner.confirmed_reset&&pa==WORD(0x1f994)&&value==1u)
++        return raw_write(token,pa,value,end);
+     return false;
+ }
+ static bool p2_faults(void *context,const void *token)
+@@ -883,6 +888,15 @@
+     e->pdc_rsc_plan_reviewed=e->pre_reset.native_config_reviewed;
+     struct vg2_hfi hfi={0};return vg2_validate_runtime(&owner.plan,e,&hfi);
+ }
++static enum vg2_result startup_vote_plan_build(void)
++{
++    if(!owner.resources)return VG2_MISSING;
++    struct vgv_input input={owner.resources,venus_gmu_votes_native_profile(),NULL,2u};
++    struct vgv_error error={0};
++    enum vgv_result r=venus_gmu_votes_build(&input,&owner.startup_vote_plan,&error);
++    if(r!=VGV_OK)return VG2_FORMAT;
++    owner.startup_vote_plan_ready=true;return VG2_OK;
++}
+ static enum vg2_result sources_ready(void)
+ {
+     enum vg2_result r=tick(owner.wait_deadline);if(r!=VG2_OK)return r;
+@@ -896,6 +910,7 @@
+     r=tick(owner.wait_deadline);if(r!=VG2_OK)return r;
+     owner.identity.epoch=owner.last_us;owner.identity.run_nonce=owner.last_us;
+     owner.identity.p2_session=&owner.p2;owner.live=live;owner.resources=report;
++    r=startup_vote_plan_build();if(r!=VG2_OK)return r;
+     /* Identity labels do not grant access. Source references, exclusive165
+      * namespace claim and real163/167 execution leases do that below. */
+     if(owner.last_us>UINT64_MAX-1000000u)return VG2_CLOCK;
+@@ -973,6 +988,7 @@
+     }else if(r==VG2_OK&&owner.stage==V169_BIND_P2){
+         uint32_t sequence=(uint32_t)(owner.identity.run_nonce%4095u)+1u;
+         r=vg2_p2_bind(&owner.p2,true,owner.firmware,V169_LOG_IOVA,V169_HFI_IOVA,
++            owner.startup_vote_plan_ready?&owner.startup_vote_plan:NULL,
+             &owner.evidence,&p2_io,sequence,1000000u);
+         if(r==VG2_AGAIN)owner.stage=V169_P2;
+     }
+@@ -1018,7 +1034,8 @@
+     *out=(struct v169_result){owner.stage,r,owner.power.state,owner.p2.state,owner.last_us,
+         owner.identity.epoch,owner.identity.run_nonce,owner.post_sampled,owner.native?owner.native->dt_chipid:0u,
+         owner.token_count,owner.writes,owner.confirmed_reset,owner.p2.ack_version,
+-        owner.memory_owner!=NULL,owner.p2.fresh_fw_init_observed,owner.stage==V169_ACK_OBSERVED};
++        owner.memory_owner!=NULL,owner.p2.fresh_fw_init_observed,owner.stage==V169_ACK_OBSERVED,
++        owner.p2.startup_votes_acked,owner.p2.startup_votes_complete};
+     __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return VG2_OK;
+ }
+ 
+--- a/bsd/dev/venus_gpu/venus_gmu_worker.c
++++ b/bsd/dev/venus_gpu/venus_gmu_worker.c
+@@ -30,7 +30,7 @@
+ static bool enabled(void)
+ {
+     static const char *const required[]={"venus","venusgmu","venusgpuobs",
+-        "venusgmutransports","venusgmudependencies","venusgmubootstrap","venusgmummu"};
++        "venusgmutransports","venusgmudependencies","venusgmubootstrap","venusgmummu","venusgmuvotes"};
+     for(unsigned i=0;i<sizeof(required)/sizeof(required[0]);i++){
+         unsigned value=0;
+         (void)PE_parse_boot_argn(required[i],&value,sizeof(value));
+@@ -117,6 +117,7 @@
+     if(r->post_sampled_at_us)printf("VENUS GMU171: confirmed-reset=%u post-source-us=%llu\n",
+         r->confirmed_reset,r->post_sampled_at_us);
+     if(r->fresh_version_ack)printf("VENUS GMU171: ack-version=0x%08x\n",r->ack_version);
++    printf("VENUS GMU177: startup-votes=%u/7 complete=%u\n",r->startup_votes_acked,r->startup_votes_complete);
+ #ifndef V171_HOST_TEST
+     /* Build an ABI-neutral capability snapshot only after the worker has
+      * observed the real result. This is read-only: it publishes no IOService,

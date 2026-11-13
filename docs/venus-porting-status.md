@@ -139,3 +139,26 @@ and pass the same independent image verification. Their statistics are
 bounded to the existing 300-second FBST window.
 The exact A/B order and readback requirements are recorded in
 `backup/bootstrap174-20261108/performance-next/FB-AB-README.md`.
+
+CI run [43364358708](https://github.com/xhf0713/venus-xnu-build/actions/runs/43364358708)
+passed repository validation and reached kernel link with 0176 included. The
+workflow then failed in the existing ath11k `ctfconvert` pass while resolving
+`srng_key`; artifact upload also hit the repository storage quota. The new G1
+source itself compiled successfully in that run.
+
+The authorized framebuffer A/B sequence has now completed on the real device.
+Both 10 Hz and 30 Hz stats candidates booted, passed exact command attribution,
+Recovery vendor-prefix readback, userdata double-tail readback and 30 FBST
+windows. Settings, scrolling and back worked at both rates, while the user
+reported severe lag and no obvious 30 Hz improvement. The known UI
+`vendor_boot_b` image and shim were restored afterward. This remains a CPU
+framebuffer result; GPU, CPUfreq and renderer execution are still unverified.
+
+The next A660 step is patch 0177, which adds the explicit `venusgmuvotes=1`
+gate, builds the seven startup vote packets from the same live cmd-db report
+before any P2 MMIO, and runs them inside the existing P2 lease after the fresh
+FW version ACK. Every packet shares the FW query sequence, requires a matching
+queue-1 ACK, and turns unknown enqueue, doorbell, ACK or remote errors into a
+sticky terminal failure. The worker reports `VENUS GMU177: startup-votes=7/7
+complete=1` before G1 acceptance. A new kernel CI artifact is required before
+preparing a device image; the existing 0175 G1 image must not be reused.
