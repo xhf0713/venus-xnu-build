@@ -11,6 +11,7 @@ struct fake {
 	bool ack_ready, faults_ok;
 	enum vg2_result enqueue_result, doorbell_result, dequeue_result;
 	uint32_t remote_status;
+	uint32_t ack_id, ack_words, ack_payload;
 };
 
 static bool tick(void *context, uint64_t *out)
@@ -60,11 +61,13 @@ static enum vg2_result dequeue(void *context, uint32_t queue, uint32_t *packet,
 		*words = 4;
 		return VG2_OK;
 	}
-	packet[0] = 1u | (4u << 8) | (VG2_HFI_ACK_TYPE << 16);
+	uint32_t id = f->ack_id ? f->ack_id : 1u;
+	uint32_t n = f->ack_words ? f->ack_words : 4u;
+	packet[0] = id | (n << 8) | (VG2_HFI_ACK_TYPE << 16);
 	packet[1] = host[0];
 	packet[2] = f->remote_status;
-	packet[3] = 1;
-	*words = 4;
+	if (n >= 4u) packet[3] = f->ack_words ? f->ack_payload : 1u;
+	*words = n;
 	f->ack_ready = false;
 	return VG2_OK;
 }
@@ -158,6 +161,19 @@ int main(void)
 	assert(vg1_vote_bind(&disabled, false, &p, &callbacks, 1u, 100u) == VG1_OK);
 	assert(disabled.state == VG1_VOTE_OFF && vg1_vote_step(&disabled) == VG1_OK);
 	complete_session();
+	{
+		/* Real A660 HFI_F2H_MSG_ACK (id=126) 3-word and 4-word zero-payload ACKs */
+		struct vgv_plan p2 = plan();
+		for (uint32_t nw = 3u; nw <= 4u; ++nw) {
+			struct fake f2 = {.faults_ok = true, .ack_id = 126u, .ack_words = nw, .ack_payload = 0u};
+			struct vg1_vote_session s2 = {0};
+			struct vg1_vote_io cb2 = io(&f2);
+			assert(vg1_vote_bind(&s2, true, &p2, &cb2, 1u, 100u) == VG1_OK);
+			for (unsigned i = 0; i < 64u && s2.state != VG1_VOTE_DONE; ++i)
+				assert(vg1_vote_step(&s2) == VG1_AGAIN || s2.state == VG1_VOTE_DONE);
+			assert(s2.state == VG1_VOTE_DONE && s2.acked_packets == VGV_PACKET_COUNT);
+		}
+	}
 	stale_ack_then_recover();
 	terminal_failures();
 	puts("PASS Venus G1 startup votes: 7 ordered packets, ACK sequencing, stale ACK tolerance, terminal unknown-result stops");

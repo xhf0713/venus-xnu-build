@@ -1,0 +1,78 @@
+--- a/bsd/dev/venus_gpu/venus_gmu_startup_votes.h
++++ b/bsd/dev/venus_gpu/venus_gmu_startup_votes.h
+@@ -29,6 +29,7 @@
+     uint64_t deadline_us, last_us;
+     uint32_t packet_index, stale_acks, sent_packets, acked_packets;
+     uint32_t pending_header, pending_words;
++    uint32_t last_ack_words, last_ack_header, last_ack_ret_header, last_ack_error;
+ };
+ enum vg1_vote_result vg1_vote_bind(struct vg1_vote_session *, bool enabled,
+     const struct vgv_plan *, const struct vg1_vote_io *, uint32_t first_sequence,
+--- a/bsd/dev/venus_gpu/venus_gmu_startup_votes.c
++++ b/bsd/dev/venus_gpu/venus_gmu_startup_votes.c
+@@ -10,10 +10,12 @@
+ }
+ static bool ack_shape(const uint32_t *p, size_t n)
+ {
+-    if (!p || n != 4u) return false;
++    if (!p || n < 3u || n > 19u) return false;
+     uint32_t h = p[0];
+-    return (h & 0xffu) == 1u && ((h >> 8) & 0xffu) == n &&
+-        ((h >> 16) & 0xfu) == VG2_HFI_ACK_TYPE && p[3] != 0u;
++    /* Real A660 HFI_F2H_MSG_ACK uses id=126 (opaque outer id, matching
++     * vg2_hfi_fwver_ack) and 0..16 payload words (n=3 or p[3]==0 for votes). */
++    return ((h >> 8) & 0xffu) == n &&
++        ((h >> 16) & 0xfu) == VG2_HFI_ACK_TYPE;
+ }
+ enum vg1_vote_result vg1_vote_bind(struct vg1_vote_session *s, bool enabled,
+     const struct vgv_plan *plan, const struct vg1_vote_io *io,
+@@ -65,6 +67,10 @@
+         VG2_HFI_MAX_WORDS, &words);
+     if (r == VG2_EMPTY) return VG1_AGAIN;
+     if (r != VG2_OK) return fail(s, VG1_IO);
++    s->last_ack_words = (uint32_t)words;
++    s->last_ack_header = words > 0u ? packet[0] : 0u;
++    s->last_ack_ret_header = words > 1u ? packet[1] : 0u;
++    s->last_ack_error = words > 2u ? packet[2] : 0u;
+     if (!ack_shape(packet, words)) return fail(s, VG1_FORMAT);
+     if (packet[1] != s->pending_header) {
+         if (++s->stale_acks <= VG1_VOTE_MAX_STALE_ACKS) return VG1_AGAIN;
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.h
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.h
+@@ -37,6 +37,8 @@
+     uint32_t diag_irq_step, diag_irq_typer, diag_irq_en, diag_irq_act;
+     uint32_t diag_irq_hfi, diag_irq_ao, diag_irq_hmask, diag_irq_amask;
+     uint32_t diag_p2_op_err;
++    uint32_t diag_vote_idx, diag_vote_req, diag_vote_ack_n;
++    uint32_t diag_vote_ack_hdr, diag_vote_ack_ret, diag_vote_ack_err;
+ };
+ /* Default off, one-shot source validation and callable bounded stages. No
+  * automatic boot caller/worker, device operation or teardown. Exact driver
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.c
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.c
+@@ -1089,6 +1089,12 @@
+     out->diag_fail_mask=owner.power.diag_fail_mask;
+     out->diag_post_fail_idx=owner.post_fail_idx;
+     out->diag_post_fail_val=owner.post_fail_val;
++    out->diag_vote_idx=owner.p2.startup_votes.packet_index;
++    out->diag_vote_req=owner.p2.startup_votes.pending_header;
++    out->diag_vote_ack_n=owner.p2.startup_votes.last_ack_words;
++    out->diag_vote_ack_hdr=owner.p2.startup_votes.last_ack_header;
++    out->diag_vote_ack_ret=owner.p2.startup_votes.last_ack_ret_header;
++    out->diag_vote_ack_err=owner.p2.startup_votes.last_ack_error;
+ #ifndef V169_HOST_TEST
+     {
+         struct v167_diag d167={0};
+--- a/bsd/dev/venus_gpu/venus_gmu_worker.c
++++ b/bsd/dev/venus_gpu/venus_gmu_worker.c
+@@ -142,6 +142,10 @@
+         r->diag_irq_step,r->diag_irq_typer,r->diag_irq_en,r->diag_irq_act,
+         r->diag_irq_hfi,r->diag_irq_ao,r->diag_irq_hmask,r->diag_irq_amask,
+         r->diag_p2_op_err);
++    printf("VENUS GMU196: votes idx=%u req=0x%x ack=%u/0x%x/0x%x/0x%x fwver=0x%08x\n",
++        r->diag_vote_idx,r->diag_vote_req,r->diag_vote_ack_n,
++        r->diag_vote_ack_hdr,r->diag_vote_ack_ret,r->diag_vote_ack_err,
++        r->ack_version);
+ #ifndef V171_HOST_TEST
+     /* Build an ABI-neutral capability snapshot only after the worker has
+      * observed the real result. This is read-only: it publishes no IOService,
