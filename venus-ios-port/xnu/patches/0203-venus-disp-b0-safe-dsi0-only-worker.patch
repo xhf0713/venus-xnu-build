@@ -1,0 +1,185 @@
+--- a/bsd/dev/venus_disp.c
++++ b/bsd/dev/venus_disp.c
+@@ -2,11 +2,10 @@
+  * venus_disp.c - SM8350 (Xiaomi Mi 11 / venus) display DPU/DSI diagnostics.
+  *
+  * Step B0 (venusdisp=1): strictly read-only live register probe of the
+- * bootloader-initialized MDSS DPU (0x0ae00000) and DSI0/1 (0x0ae94000/6000)
+- * pipelines. Zero MMIO writes. Default OFF (venusdisp=0).
+- *
+- * All base addresses and block offsets come directly from the captured Mi 11
+- * live DTB (/soc/qcom,mdss_mdp@ae00000 and /soc/qcom,mdss_dsi_ctrl{0,1}).
++ * bootloader-initialized MDSS DPU (0x0ae00000) and DSI0 (0x0ae94000)
++ * pipelines. Runs on a delayed kernel thread AFTER sweet_log_start() so logs
++ * flush cleanly. Never touches unclocked DSI1 (0x0ae96000) or INTF2 unless
++ * explicitly enabled by DISP_INTF_SEL. Default OFF (venusdisp=0).
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -17,18 +16,23 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <mach/vm_types.h>
++#include <kern/thread.h>
++#include <kern/clock.h>
+ #include <pexpert/pexpert.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern void ml_io_unmap(vm_offset_t addr, vm_size_t size);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern kern_return_t thread_terminate(thread_t);
+ extern void delay(int usec);
+ 
+ #define VENUS_MDSS_PA           0x0ae00000UL
+ #define VENUS_MDSS_SIZE         0x00084000UL    /* 16 KiB aligned */
+ #define VENUS_MDP_OFF           0x00001000UL
+ 
+-#define VENUS_DSI_PA            0x0ae94000UL    /* 16 KiB aligned; covers DSI0 (+0x0) and DSI1 (+0x2000) */
+-#define VENUS_DSI_SIZE          0x00004000UL
++#define VENUS_DSI0_PA           0x0ae94000UL    /* 16 KiB aligned; DSI0 at +0x0 */
++#define VENUS_DSI0_SIZE         0x00004000UL
+ 
+ static inline uint32_t
+ vdisp_rd(vm_offset_t base, uint32_t off)
+@@ -36,23 +40,23 @@
+ 	return *(volatile uint32_t *)(base + off);
+ }
+ 
+-void venus_disp_init(void);
+-
+-void
+-venus_disp_init(void)
++static void
++venus_disp_worker(void *arg, wait_result_t wr)
+ {
+-	uint32_t venus = 0, mode = 0;
++	uint32_t mode = (uint32_t)(uintptr_t)arg;
+ 	vm_offset_t mdss = 0, dsi = 0;
+ 
+-	(void)PE_parse_boot_argn("venus", &venus, sizeof(venus));
+-	(void)PE_parse_boot_argn("venusdisp", &mode, sizeof(mode));
+-	if (venus != 1u || mode == 0u) {
+-		return;
++	(void)wr;
++	/* Wait 6 seconds so sweet_log_start() and root mount settle first. */
++	for (int i = 0; i < 60; i++) {
++		delay(100000);
+ 	}
+ 
++	printf("VENUS DISP B0: starting read-only probe mode=%u\n", mode);
+ 	mdss = ml_io_map(VENUS_MDSS_PA, VENUS_MDSS_SIZE);
+ 	if (!mdss) {
+ 		printf("VENUS DISP B0: failed to map MDSS 0x%lx\n", VENUS_MDSS_PA);
++		thread_terminate(current_thread());
+ 		return;
+ 	}
+ 
+@@ -63,6 +67,13 @@
+ 	printf("VENUS DISP B0: mdss_ver=0x%x mdss_isr=0x%x mdp_ver=0x%x intf_sel=0x%x\n",
+ 	    mdss_ver, mdss_isr, mdp_ver, intf_sel);
+ 
++	/* Read SSPP clock status registers first (MDP+0x2b0/2b8/2c0/2c8) */
++	printf("VENUS DISP B0: clk_stat=0x%x/0x%x/0x%x/0x%x\n",
++	    vdisp_rd(mdss, VENUS_MDP_OFF + 0x2b0),
++	    vdisp_rd(mdss, VENUS_MDP_OFF + 0x2b8),
++	    vdisp_rd(mdss, VENUS_MDP_OFF + 0x2c0),
++	    vdisp_rd(mdss, VENUS_MDP_OFF + 0x2c8));
++
+ 	/* Probe all 8 SSPPs (4 VIG + 4 DMA) from Mi 11 live DTB */
+ 	static const struct {
+ 		const char *name;
+@@ -105,18 +116,10 @@
+ 		}
+ 	}
+ 
+-	/* Probe INTF_1 (DSI0) and INTF_2 (DSI1) + TEAR blocks + 50ms live frame/line sample */
+-	static const struct {
+-		unsigned id;
+-		uint32_t intf_off;
+-		uint32_t tear_off;
+-	} intfs[] = {
+-		{ 1, 0x36000, 0x36800 },
+-		{ 2, 0x37000, 0x37800 },
+-	};
+-	for (unsigned i = 0; i < 2; i++) {
+-		uint32_t ib = VENUS_MDP_OFF + intfs[i].intf_off;
+-		uint32_t tb = VENUS_MDP_OFF + intfs[i].tear_off;
++	/* Probe ONLY INTF_1 (DSI0) + TEAR_1 (never touch unclocked INTF_2/DSI1 unless intf_sel bit set) */
++	{
++		uint32_t ib = VENUS_MDP_OFF + 0x36000u;
++		uint32_t tb = VENUS_MDP_OFF + 0x36800u;
+ 		uint32_t ten   = vdisp_rd(mdss, ib + 0x00);
+ 		uint32_t pfmt  = vdisp_rd(mdss, ib + 0x30);
+ 		uint32_t fcnt0 = vdisp_rd(mdss, ib + 0x44);
+@@ -131,33 +134,50 @@
+ 		uint32_t fcnt1 = vdisp_rd(mdss, ib + 0x44);
+ 		uint32_t lcnt1 = vdisp_rd(mdss, ib + 0x48);
+ 		uint32_t tl1   = vdisp_rd(mdss, tb + 0x18);
+-		printf("VENUS DISP B0: INTF%u en=0x%x pfmt=0x%x fcnt=%u->%u lcnt=0x%x->0x%x\n",
+-		    intfs[i].id, ten, pfmt, fcnt0, fcnt1, lcnt0, lcnt1);
+-		printf("VENUS DISP B0: TEAR%u en=0x%x vsync=0x%x h=0x%x wr=0x%x vinit=0x%x line=0x%x->0x%x\n",
+-		    intfs[i].id, te_en, vsync, sc_ht, wr_c, vinit, tl0, tl1);
++		printf("VENUS DISP B0: INTF1 en=0x%x pfmt=0x%x fcnt=%u->%u lcnt=0x%x->0x%x\n",
++		    ten, pfmt, fcnt0, fcnt1, lcnt0, lcnt1);
++		printf("VENUS DISP B0: TEAR1 en=0x%x vsync=0x%x h=0x%x wr=0x%x vinit=0x%x line=0x%x->0x%x\n",
++		    te_en, vsync, sc_ht, wr_c, vinit, tl0, tl1);
+ 	}
+ 
+ 	ml_io_unmap(mdss, VENUS_MDSS_SIZE);
+ 
+-	/* Probe DSI0 (0x0ae94000) and DSI1 (0x0ae96000) */
+-	dsi = ml_io_map(VENUS_DSI_PA, VENUS_DSI_SIZE);
+-	if (!dsi) {
+-		printf("VENUS DISP B0: failed to map DSI 0x%lx\n", VENUS_DSI_PA);
++	/* Probe ONLY DSI0 (0x0ae94000) when mode >= 2 or intf_sel shows DSI0 active (bits [15:8] == 1) */
++	if (mode >= 2u || ((intf_sel >> 8) & 0xffu) == 1u) {
++		dsi = ml_io_map(VENUS_DSI0_PA, VENUS_DSI0_SIZE);
++		if (dsi) {
++			uint32_t ver   = vdisp_rd(dsi, 0x000);
++			uint32_t ctrl  = vdisp_rd(dsi, 0x004);
++			uint32_t stat  = vdisp_rd(dsi, 0x008);
++			uint32_t dma_c = vdisp_rd(dsi, 0x03c);
++			uint32_t mdp_c = vdisp_rd(dsi, 0x068);
++			uint32_t clk_c = vdisp_rd(dsi, 0x11c);
++			uint32_t clk_s = vdisp_rd(dsi, 0x120);
++			printf("VENUS DISP B0: DSI0 ver=0x%x ctrl=0x%x stat=0x%x dma=0x%x mdp=0x%x clkc=0x%x clks=0x%x\n",
++			    ver, ctrl, stat, dma_c, mdp_c, clk_c, clk_s);
++			ml_io_unmap(dsi, VENUS_DSI0_SIZE);
++		}
++	}
++	printf("VENUS DISP B0: probe complete\n");
++	thread_terminate(current_thread());
++}
++
++void venus_disp_init(void);
++
++void
++venus_disp_init(void)
++{
++	uint32_t venus = 0, mode = 0;
++	thread_t th = THREAD_NULL;
++
++	(void)PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	(void)PE_parse_boot_argn("venusdisp", &mode, sizeof(mode));
++	if (venus != 1u || mode == 0u) {
+ 		return;
+ 	}
+-	for (unsigned i = 0; i < 2; i++) {
+-		uint32_t b = i * 0x2000u;
+-		uint32_t ver   = vdisp_rd(dsi, b + 0x000);
+-		uint32_t ctrl  = vdisp_rd(dsi, b + 0x004);
+-		uint32_t stat  = vdisp_rd(dsi, b + 0x008);
+-		uint32_t dma_c = vdisp_rd(dsi, b + 0x03c);
+-		uint32_t mdp_c = vdisp_rd(dsi, b + 0x068);
+-		uint32_t clk_c = vdisp_rd(dsi, b + 0x11c);
+-		uint32_t clk_s = vdisp_rd(dsi, b + 0x120);
+-		printf("VENUS DISP B0: DSI%u ver=0x%x ctrl=0x%x stat=0x%x dma=0x%x mdp=0x%x clkc=0x%x clks=0x%x\n",
+-		    i, ver, ctrl, stat, dma_c, mdp_c, clk_c, clk_s);
++	if (kernel_thread_start(venus_disp_worker, (void *)(uintptr_t)mode, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
+ 	}
+-	ml_io_unmap(dsi, VENUS_DSI_SIZE);
+ }
+ 
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
