@@ -1,0 +1,131 @@
+From: venus-ios-port <venus@local>
+Subject: [PATCH 0191] venus: mask CB_FSR.FORMAT in v165_fault_query/complete_evidence and add IRQ/P2 diag
+
+Real Mi 11 (venus, SM8350) G1-0190 readback (console.txt SHA-256 ced71883...)
+proved:
+- stage=map (v165 QSMMU-v500) PASSED 100% on real hardware:
+  VENUS GMU186: smmu ph=7 rsn=0 wr=46 cb=0 smr=0
+- Transitioned to stage=irq (last_stage=8) and immediately returned VG2_IO
+  with write-attempts unchanged (14) inside root_acquire() -> v165_fault_query():
+  v165_fault_query() (venus_gmu_smmu_xnu.c) and complete_evidence()
+  (venus_gmu_platform.c) still tested raw v.context_fsr != 0, which rejects the
+  read-only AArch64 FORMAT=0b10 (0x400) status bits proved in G1-0188/0189.
+
+Fix both sites to mask out FSR_FORMAT (3u << 9) so zero-fault AArch64 CB0 FSR
+(0x400) is recognized as clean while any fault bit still fails closed. Also add
+bounded read-only VENUS GMU191 diagnostics for irq_capture() and P2 state so
+stage=irq / stage=bind-p2 / stage=p2 outcomes are directly observable.
+
+diff --git a/bsd/dev/venus_gpu/venus_gmu_smmu_xnu.c b/bsd/dev/venus_gpu/venus_gmu_smmu_xnu.c
+--- a/bsd/dev/venus_gpu/venus_gmu_smmu_xnu.c
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu_xnu.c
+@@ -412,7 +412,7 @@ enum vg2_result v165_fault_query(const struct v165_scope *s,
+         !read32(NULL,s,V165_SMMU_PA+0x800u+e->smr*4u,&v.smr,end)||
+         !read32(NULL,s,V165_SMMU_PA+0xc00u+e->smr*4u,&v.s2cr,end))return terminal(VG2_IO);
+     r=guard(s,end);if(r!=VG2_OK)return terminal(r);
+-    if(v.global_fsr||v.global_status||v.context_fsr||v.context_status||
++    if(v.global_fsr||v.global_status||(v.context_fsr&~(3u<<9))||v.context_status||
+         v.sctlr!=e->expected_sctlr||v.smr!=e->expected_smr||v.s2cr!=e->expected_s2cr)
+         return terminal(VG2_IO);
+     v.sampled_at_us=owned.last_us;*out=v;return VG2_OK;
+diff --git a/bsd/dev/venus_gpu/venus_gmu_platform.h b/bsd/dev/venus_gpu/venus_gmu_platform.h
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.h
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.h
+@@ -34,6 +34,9 @@ struct v169_result {
+     uint32_t diag_smmu_phase, diag_smmu_reason, diag_smmu_writes, diag_smmu_cb, diag_smmu_smr;
+     uint32_t diag_smmu_id0, diag_smmu_id1, diag_smmu_id2, diag_smmu_cr0;
+     uint64_t diag_smmu_pa, diag_smmu_want, diag_smmu_got;
++    uint32_t diag_irq_step, diag_irq_typer, diag_irq_en, diag_irq_act;
++    uint32_t diag_irq_hfi, diag_irq_ao, diag_irq_hmask, diag_irq_amask;
++    uint32_t diag_p2_op_err;
+ };
+ /* Default off, one-shot source validation and callable bounded stages. No
+  * automatic boot caller/worker, device operation or teardown. Exact driver
+diff --git a/bsd/dev/venus_gpu/venus_gmu_platform.c b/bsd/dev/venus_gpu/venus_gmu_platform.c
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.c
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.c
+@@ -97,6 +97,8 @@ static struct {
+     struct v169_window windows[9];
+     uint32_t last_stage,last_power_state,last_p2_state;
+     uint32_t post_fail_idx,post_fail_val;
++    uint32_t irq_diag_step,irq_diag_typer,irq_diag_en,irq_diag_act;
++    uint32_t irq_diag_hfi,irq_diag_ao,irq_diag_hmask,irq_diag_amask;
+ } owner;
+ static struct v169_token token_slots[V169_SCOPE_COUNT];
+ static bool same(const void *aa,const void *bb,size_t n)
+@@ -606,24 +608,33 @@ static enum vg2_result irq_capture(struct v169_token *t,bool initial,uint64_t en
+ {
+     if(transport_guard(t,end)!=VG2_OK||!t->holds96||!owner.mapping_ready||
+         owner.native->hfi_intid!=336u||owner.native->ao_intid!=337u)return VG2_MISSING;
+-    uint32_t typer,enable,active,hfi,ao,hmask,amask;
++    uint32_t typer=0,enable=0,active=0,hfi=0,ao=0,hmask=0,amask=0;
++    owner.irq_diag_step=1u;
+     if(!raw_read(t,owner.native->gicd.base+4u,&typer,end)||typer==UINT32_MAX||
+         ((typer&31u)+1u)*32u<=337u||
+         !raw_read(t,owner.native->gicd.base+0x128u,&enable,end)||
+         !raw_read(t,owner.native->gicd.base+0x328u,&active,end))return VG2_IO;
++    owner.irq_diag_typer=typer;owner.irq_diag_en=enable;owner.irq_diag_act=active;owner.irq_diag_step=2u;
+     if(enable==UINT32_MAX||active==UINT32_MAX||((enable|active)&0x00030000u))return VG2_MISSING;
+     /* No security group inference from NS RAZ, no distributor writes. */
+     if(!raw_read(t,HFI_INFO_PA,&hfi,end)||!raw_read(t,AO_STATUS_PA,&ao,end))return VG2_IO;
++    owner.irq_diag_hfi=hfi;owner.irq_diag_ao=ao;owner.irq_diag_step=3u;
+     if((hfi&~7u)||(ao&~0x12u))return VG2_POLICY;
+     if(initial){
+         if(owner.irq_owned)return VG2_STATE;
++        owner.irq_diag_step=4u;
+         if(!raw_write(t,HFI_MASK_PA,UINT32_MAX,end)||!raw_write(t,AO_MASK_PA,UINT32_MAX,end))return VG2_IO;
+     }
++    owner.irq_diag_step=5u;
+     if(!raw_read(t,HFI_MASK_PA,&hmask,end)||!raw_read(t,AO_MASK_PA,&amask,end)||
+-        hmask!=UINT32_MAX||amask!=UINT32_MAX)return VG2_IO;
++        hmask!=UINT32_MAX||amask!=UINT32_MAX){
++        owner.irq_diag_hmask=hmask;owner.irq_diag_amask=amask;return VG2_IO;
++    }
++    owner.irq_diag_hmask=hmask;owner.irq_diag_amask=amask;owner.irq_diag_step=6u;
+     if(!raw_read(t,HFI_INFO_PA,&hfi,end)||!raw_read(t,AO_STATUS_PA,&ao,end)||
+-        (hfi&~7u)||(ao&~0x12u))return VG2_POLICY;
++        (hfi&~7u)||(ao&~0x12u)){owner.irq_diag_hfi=hfi;owner.irq_diag_ao=ao;return VG2_POLICY;}
+     enum vg2_result r=tick(end);if(r!=VG2_OK)return r;
++    owner.irq_diag_step=7u;
+     owner.irq.identity=owner.identity;owner.irq.retained_owner_ref=&owner.irq;
+     owner.irq.observed_at_us=owner.last_us;owner.irq.hfi_mask=hmask;owner.irq.ao_mask=amask;
+     owner.irq.hfi_faults=hfi&~7u;owner.irq.ao_faults=ao&~0x12u;
+@@ -886,7 +897,7 @@ static enum vg2_result complete_evidence(struct v169_token *t,uint64_t end)
+     e->decoded_page_table_pa=m->decoded_page_table_pa;e->owned_page_table=m->owned_page_table;
+     e->ttbr_decoding_verified=m->ttbr_decoding_verified;e->translation_attributes_verified=m->translation_attributes_verified;
+     e->fault_baseline_clean=m->fault_baseline_clean&&owner.faults.owner==owner.memory_owner&&
+-        !owner.faults.global_fsr&&!owner.faults.context_fsr&&!owner.faults.global_status&&!owner.faults.context_status;
++        !owner.faults.global_fsr&&!(owner.faults.context_fsr&~(3u<<9))&&!owner.faults.global_status&&!owner.faults.context_status;
+     e->owned_ram_count=m->owned_ram_count;for(size_t i=0;i<m->owned_ram_count;i++)e->owned_ram[i]=m->owned_ram[i];
+     e->page_count=m->page_count;for(size_t i=0;i<m->page_count;i++)e->pages[i]=m->pages[i];
+     /* Independent actual-source observations under the same current lease. */
+@@ -1119,6 +1130,15 @@ enum vg2_result v169_result_query(const struct v169_platform_ref *ref,struct v16
+         out->diag_smmu_pa=d165.pa;
+         out->diag_smmu_want=d165.want;
+         out->diag_smmu_got=d165.got;
++        out->diag_irq_step=owner.irq_diag_step;
++        out->diag_irq_typer=owner.irq_diag_typer;
++        out->diag_irq_en=owner.irq_diag_en;
++        out->diag_irq_act=owner.irq_diag_act;
++        out->diag_irq_hfi=owner.irq_diag_hfi;
++        out->diag_irq_ao=owner.irq_diag_ao;
++        out->diag_irq_hmask=owner.irq_diag_hmask;
++        out->diag_irq_amask=owner.irq_diag_amask;
++        out->diag_p2_op_err=(uint32_t)owner.p2.operation_error;
+     }
+ #endif
+     __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return VG2_OK;
+diff --git a/bsd/dev/venus_gpu/venus_gmu_worker.c b/bsd/dev/venus_gpu/venus_gmu_worker.c
+--- a/bsd/dev/venus_gpu/venus_gmu_worker.c
++++ b/bsd/dev/venus_gpu/venus_gmu_worker.c
+@@ -138,6 +138,10 @@ static void report(const struct v169_result *r,enum vg2_result worker_result,unsi
+         r->diag_smmu_phase,r->diag_smmu_reason,r->diag_smmu_writes,r->diag_smmu_cb,r->diag_smmu_smr,
+         r->diag_smmu_id0,r->diag_smmu_id1,r->diag_smmu_id2,r->diag_smmu_cr0,
+         (unsigned long long)r->diag_smmu_pa,(unsigned long long)r->diag_smmu_want,(unsigned long long)r->diag_smmu_got);
++    printf("VENUS GMU191: irq step=%u typer=0x%x en=0x%x act=0x%x hfi=0x%x ao=0x%x hmask=0x%x amask=0x%x p2err=%u\n",
++        r->diag_irq_step,r->diag_irq_typer,r->diag_irq_en,r->diag_irq_act,
++        r->diag_irq_hfi,r->diag_irq_ao,r->diag_irq_hmask,r->diag_irq_amask,
++        r->diag_p2_op_err);
+ #ifndef V171_HOST_TEST
+     /* Build an ABI-neutral capability snapshot only after the worker has
+      * observed the real result. This is read-only: it publishes no IOService,
