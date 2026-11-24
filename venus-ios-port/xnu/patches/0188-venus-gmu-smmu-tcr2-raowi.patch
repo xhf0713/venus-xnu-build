@@ -1,0 +1,55 @@
+From: venus-ios-port <venus@local>
+Subject: [PATCH 0188] venus: handle SM8350 QSMMU-v500 CB_TCR2 TBI0/TBI1 RAO/WI bits
+
+Real Mi 11 (venus, SM8350, QSMMU-v500 at 0x03da0000) G1-0187 readback
+(VENUS GMU186: smmu ph=5 rsn=5 wr=34 cb=0 smr=0 id=0x4c017e06/0x30000007/0x5511
+cr0=0x280406 pa=0x3db0010 want=0x38011 got=0x38071) proved:
+- Patch 0187 cleared all of phase 4 (initialize_namespace) including sCR0
+  (write 31), plus phase 5 GR1 CBA2R (write 32) and CBAR (write 33).
+- Writing CB0 TCR2 (0x03db0010) = 0x00038011 (SEP=7, AS=1, PASize=1) stuck for
+  every requested bit and read back 0x00038071 = 0x00038011 | 0x00000060.
+- Bits 6:5 (0x60 = TBI0 | TBI1, corresponding to TCR_EL1 bits 37..38) are
+  RAO/WI (hardwired 1) on SM8350 QSMMU-v500; GMU IOVAs are 32-bit so top-byte
+  ignore has no adverse effect on translation.
+
+Verify all bits outside TCR2_QSMMU_RAOWI match exactly and no requested bit was
+dropped, then pin expected_tcr2 to the hardware-accepted readback for
+final_readback().
+
+diff --git a/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c b/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c
+--- a/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c
+@@ -16,6 +16,7 @@
+ #define CR0_CLIENTPD 1u
+ #define CR0_EXIDS 8u
+ #define CR0_QSMMU_RAZWI ((1u<<4)|(1u<<11)|(1u<<12))
++#define TCR2_QSMMU_RAOWI ((1u<<5)|(1u<<6))
+ #define R_SMR(i) (0x800u+4u*(i))
+ #define R_S2CR(i) (0xc00u+4u*(i))
+ #define C_SCTLR 0x00u
+@@ -225,6 +226,7 @@ static bool configure_context(struct v165_engine *e)
+ {
+     const struct v165_geometry *g=&e->before[0].geometry;
+     uint64_t cb=cb_address(g,e->cb,0);
++    uint32_t tcr2_got=0;
+     e->expected_cbar=(1u<<16)|(0xfu<<12)|(3u<<8);
+     e->expected_cba2r=1;
+     e->expected_tcr2=size_encoding(g->ipa_bits)|(1u<<4)|(7u<<15);
+@@ -234,7 +236,16 @@ static bool configure_context(struct v165_engine *e)
+     e->expected_sctlr=(3u<<22)|(1u<<12)|(1u<<5)|(1u<<2)|(1u<<1)|1u;
+     if(!set(e,gr1_address(g,0x800u+e->cb*4u),e->expected_cba2r)||
+         !set(e,gr1_address(g,e->cb*4u),e->expected_cbar)||
+-        !set(e,cb+C_TCR2,e->expected_tcr2)||!set(e,cb+C_TCR,e->expected_tcr)||
++        !wr(e,cb+C_TCR2,e->expected_tcr2)||!rd(e,cb+C_TCR2,&tcr2_got))return false;
++    /* SM8350 QSMMU-v500 hardwires CB_TCR2 TBI0(5)/TBI1(6) (0x60) RAO/WI;
++     * verify all other bits match and no requested bit was cleared, then pin
++     * expected_tcr2 to the hardware-accepted readback for final_readback(). */
++    if((tcr2_got&~TCR2_QSMMU_RAOWI)!=(e->expected_tcr2&~TCR2_QSMMU_RAOWI)||
++        (tcr2_got&e->expected_tcr2)!=e->expected_tcr2){
++        diag_note(e,5u,cb+C_TCR2,e->expected_tcr2,tcr2_got);fail(e,VG2_IO);return false;
++    }
++    e->expected_tcr2=tcr2_got;
++    if(!set(e,cb+C_TCR,e->expected_tcr)||
+         !setq(e,cb+C_TTBR0,e->ttbr0)||!setq(e,cb+C_TTBR1,e->ttbr1)||
+         !set(e,cb+C_MAIR0,0xf404ff44u)||!set(e,cb+C_MAIR1,0xe4u)||
+         !set(e,cb+C_ACTLR,V165_ACTLR))return false;
