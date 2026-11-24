@@ -1,0 +1,168 @@
+diff --git a/bsd/dev/venus_disp.c b/bsd/dev/venus_disp.c
+index 8575734..8f67429 100644
+--- a/bsd/dev/venus_disp.c
++++ b/bsd/dev/venus_disp.c
+@@ -1,11 +1,20 @@
+ /*
+  * venus_disp.c - SM8350 (Xiaomi Mi 11 / venus) display DPU/DSI diagnostics.
+  *
+- * Step B0 (venusdisp=1: DISP_CC + MDSS/MDP/clocked-SSPP/CTL/INTF1/TEAR1;
+- * venusdisp=2: also DSI0): strictly read-only live register probe running on a
+- * delayed kernel thread with tsleep() checkpoints. Every SSPP read is gated on
+- * its exact Mi 11 live DTB qcom,sde-sspp-clk-status bit so unclocked pipes
+- * (e.g. VIG2/3, DMA0-3 when only VIG0+VIG1 drive cont_splash) are never read.
++ * Step B0 (venusdisp=1: DISP_CC + MDSS/MDP/clocked-SSPP/CTL/INTF1+TEAR/DSI0):
++ * strictly read-only live register probe running on a delayed kernel thread
++ * with tsleep() checkpoints.
++ *
++ * Base-address convention (verified against Mi 11 live DTB + upstream Linux
++ * dpu_7_0_sm8350.h):
++ *   - VENUS_MDSS_PA = 0x0ae00000
++ *   - MDP_TOP       = VENUS_MDSS_PA + 0x01000 (clk_status 0x2b0..0x2c8 live here)
++ *   - SSPP VIG0/1   = VENUS_MDSS_PA + 0x05000 / 0x07000 (qcom,sde-sspp-off is rel MDSS!)
++ *   - CTL0..5       = VENUS_MDSS_PA + 0x16000..0x1b000  (qcom,sde-ctl-off is rel MDSS!)
++ *   - INTF_1 (DSI0) = VENUS_MDSS_PA + 0x36000           (dsi_ctrl0 mdp_intf_base = 0xae36000!)
++ *   - INTF_1 TEAR   = INTF_1 + 0x280..0x2b4             (INTF_TEAR_* inside INTF_1)
++ *   - DSI0          = 0x0ae94000                        (16 KiB aligned)
++ *
+  * Default OFF (venusdisp=0).
+  */
+ #include <pexpert/arm64/board_config.h>
+@@ -104,10 +113,13 @@ venus_disp_worker(void *arg, wait_result_t wr)
+ 	    mdss_ver, mdss_isr, mdp_ver, cs0, cs1, cs2, cs3);
+ 	vdisp_sleep_sec(4);
+ 
+-	/* Probe ONLY SSPPs whose exact Mi 11 live DTB clk_status bit is 1! */
++	/*
++	 * Probe ONLY SSPPs whose exact Mi 11 live DTB clk_status bit is 1.
++	 * Offsets in qcom,sde-sspp-off are directly relative to MDSS base 0x0ae00000!
++	 */
+ 	static const struct {
+ 		const char *name;
+-		uint32_t off;
++		uint32_t mdss_off;
+ 		uint32_t clk_reg;
+ 		uint32_t clk_bit;
+ 	} sspps[] = {
+@@ -125,61 +137,70 @@ venus_disp_worker(void *arg, wait_result_t wr)
+ 		if (!(cstat & (1u << sspps[i].clk_bit))) {
+ 			continue;
+ 		}
+-		uint32_t b = VENUS_MDP_OFF + sspps[i].off;
++		uint32_t b = sspps[i].mdss_off;
+ 		uint32_t src_sz   = vdisp_rd(mdss, b + 0x00);
+-		uint32_t img_sz   = vdisp_rd(mdss, b + 0x04);
+ 		uint32_t src_xy   = vdisp_rd(mdss, b + 0x08);
+ 		uint32_t out_sz   = vdisp_rd(mdss, b + 0x0c);
+ 		uint32_t out_xy   = vdisp_rd(mdss, b + 0x10);
+ 		uint32_t addr0    = vdisp_rd(mdss, b + 0x14);
+ 		uint32_t stride0  = vdisp_rd(mdss, b + 0x24);
+ 		uint32_t fmt      = vdisp_rd(mdss, b + 0x30);
++		uint32_t unpack   = vdisp_rd(mdss, b + 0x34);
+ 		uint32_t op_mode  = vdisp_rd(mdss, b + 0x38);
+-		printf("VENUS DISP B0: step=3 %s src=0x%x img=0x%x xy=0x%x out=0x%x oxy=0x%x addr0=0x%x stride=0x%x fmt=0x%x op=0x%x\n",
+-		    sspps[i].name, src_sz, img_sz, src_xy, out_sz, out_xy, addr0, stride0, fmt, op_mode);
++		uint32_t sw_stat  = vdisp_rd(mdss, b + 0x70);
++		printf("VENUS DISP B0: step=3 %s src=0x%x xy=0x%x out=0x%x oxy=0x%x addr0=0x%x stride=0x%x fmt=0x%x unp=0x%x op=0x%x sw=0x%x\n",
++		    sspps[i].name, src_sz, src_xy, out_sz, out_xy, addr0, stride0, fmt, unpack, op_mode, sw_stat);
+ 	}
+ 	vdisp_sleep_sec(4);
+ 
+-	/* Probe all 6 CTL blocks (0x16000..0x1b000, always clocked with MDP core) */
++	/* Probe all 6 CTL blocks (qcom,sde-ctl-off: 0x16000..0x1b000 rel MDSS base 0x0ae00000) */
+ 	for (unsigned i = 0; i < 6; i++) {
+-		uint32_t b = VENUS_MDP_OFF + 0x16000u + i * 0x1000u;
++		uint32_t b = 0x16000u + i * 0x1000u;
++		uint32_t layer0   = vdisp_rd(mdss, b + 0x00);
++		uint32_t layer1   = vdisp_rd(mdss, b + 0x04);
++		uint32_t top      = vdisp_rd(mdss, b + 0x14);
+ 		uint32_t flush    = vdisp_rd(mdss, b + 0x18);
+-		uint32_t top      = vdisp_rd(mdss, b + 0x40);
+-		uint32_t layer0   = vdisp_rd(mdss, b + 0x44);
+-		uint32_t layer1   = vdisp_rd(mdss, b + 0x48);
+ 		uint32_t merge3d  = vdisp_rd(mdss, b + 0xe4);
+ 		uint32_t dsc_act  = vdisp_rd(mdss, b + 0xe8);
+ 		uint32_t intf_act = vdisp_rd(mdss, b + 0xf4);
+-		uint32_t fetch    = vdisp_rd(mdss, b + 0xf8);
+-		if (top || layer0 || layer1 || intf_act || fetch || dsc_act) {
++		uint32_t fetch    = vdisp_rd(mdss, b + 0xfc);
++		if (top || layer0 || layer1 || intf_act || fetch || dsc_act || merge3d) {
+ 			printf("VENUS DISP B0: step=4 CTL%u top=0x%x l0=0x%x l1=0x%x flush=0x%x m3d=0x%x dsc=0x%x intf=0x%x fetch=0x%x\n",
+ 			    i, top, layer0, layer1, flush, merge3d, dsc_act, intf_act, fetch);
+ 		}
+ 	}
+ 	vdisp_sleep_sec(4);
+ 
+-	/* Probe INTF_1 (DSI0) + TEAR_1 */
++	/* Probe INTF_1 (DSI0) + INTF_TEAR_* (0x36000 rel MDSS base = 0x0ae36000) */
+ 	{
+-		uint32_t ib = VENUS_MDP_OFF + 0x36000u;
+-		uint32_t tb = VENUS_MDP_OFF + 0x36800u;
+-		uint32_t ten   = vdisp_rd(mdss, ib + 0x00);
+-		uint32_t pfmt  = vdisp_rd(mdss, ib + 0x30);
+-		uint32_t fcnt0 = vdisp_rd(mdss, ib + 0x44);
+-		uint32_t lcnt0 = vdisp_rd(mdss, ib + 0x48);
+-		uint32_t te_en = vdisp_rd(mdss, tb + 0x00);
+-		uint32_t vsync = vdisp_rd(mdss, tb + 0x04);
+-		uint32_t sc_ht = vdisp_rd(mdss, tb + 0x08);
+-		uint32_t wr_c  = vdisp_rd(mdss, tb + 0x0c);
+-		uint32_t vinit = vdisp_rd(mdss, tb + 0x10);
+-		uint32_t tl0   = vdisp_rd(mdss, tb + 0x18);
++		uint32_t ib = 0x36000u;
++		uint32_t ten    = vdisp_rd(mdss, ib + 0x000);
++		uint32_t trig   = vdisp_rd(mdss, ib + 0x084);
++		uint32_t pfmt   = vdisp_rd(mdss, ib + 0x090);
++		uint32_t flen   = vdisp_rd(mdss, ib + 0x0a8);
++		uint32_t fcnt0  = vdisp_rd(mdss, ib + 0x0ac);
++		uint32_t lcnt0  = vdisp_rd(mdss, ib + 0x0b0);
++		uint32_t istat  = vdisp_rd(mdss, ib + 0x26c);
++		uint32_t vsel   = vdisp_rd(mdss, ib + 0x280);
++		uint32_t te_en  = vdisp_rd(mdss, ib + 0x284);
++		uint32_t vsync  = vdisp_rd(mdss, ib + 0x288);
++		uint32_t sc_ht  = vdisp_rd(mdss, ib + 0x28c);
++		uint32_t wr_c   = vdisp_rd(mdss, ib + 0x290);
++		uint32_t vinit  = vdisp_rd(mdss, ib + 0x294);
++		uint32_t icnt0  = vdisp_rd(mdss, ib + 0x298);
++		uint32_t oline0 = vdisp_rd(mdss, ib + 0x2ac);
++		uint32_t tline0 = vdisp_rd(mdss, ib + 0x2b0);
++		uint32_t aref   = vdisp_rd(mdss, ib + 0x2b4);
+ 		delay(50000);
+-		uint32_t fcnt1 = vdisp_rd(mdss, ib + 0x44);
+-		uint32_t lcnt1 = vdisp_rd(mdss, ib + 0x48);
+-		uint32_t tl1   = vdisp_rd(mdss, tb + 0x18);
+-		printf("VENUS DISP B0: step=5 INTF1 en=0x%x pfmt=0x%x fcnt=%u->%u lcnt=0x%x->0x%x\n",
+-		    ten, pfmt, fcnt0, fcnt1, lcnt0, lcnt1);
+-		printf("VENUS DISP B0: step=5 TEAR1 en=0x%x vsync=0x%x h=0x%x wr=0x%x vinit=0x%x line=0x%x->0x%x\n",
+-		    te_en, vsync, sc_ht, wr_c, vinit, tl0, tl1);
++		uint32_t fcnt1  = vdisp_rd(mdss, ib + 0x0ac);
++		uint32_t lcnt1  = vdisp_rd(mdss, ib + 0x0b0);
++		uint32_t icnt1  = vdisp_rd(mdss, ib + 0x298);
++		uint32_t oline1 = vdisp_rd(mdss, ib + 0x2ac);
++		uint32_t tline1 = vdisp_rd(mdss, ib + 0x2b0);
++		printf("VENUS DISP B0: step=5 INTF1 en=0x%x trig=0x%x pfmt=0x%x flen=0x%x stat=0x%x fcnt=%u->%u lcnt=0x%x->0x%x\n",
++		    ten, trig, pfmt, flen, istat, fcnt0, fcnt1, lcnt0, lcnt1);
++		printf("VENUS DISP B0: step=5 TEAR1 vsel=0x%x en=0x%x vsync=0x%x h=0x%x wr=0x%x vinit=0x%x aref=0x%x icnt=0x%x->0x%x ol=0x%x->0x%x tl=0x%x->0x%x\n",
++		    vsel, te_en, vsync, sc_ht, wr_c, vinit, aref, icnt0, icnt1, oline0, oline1, tline0, tline1);
+ 	}
+ 	ml_io_unmap(mdss, VENUS_MDSS_SIZE);
+ 	vdisp_sleep_sec(4);
+@@ -189,13 +210,15 @@ venus_disp_worker(void *arg, wait_result_t wr)
+ 		if (dsi) {
+ 			uint32_t ver   = vdisp_rd(dsi, 0x000);
+ 			uint32_t ctrl  = vdisp_rd(dsi, 0x004);
+-			uint32_t stat  = vdisp_rd(dsi, 0x008);
++			uint32_t fstat = vdisp_rd(dsi, 0x008);
+ 			uint32_t dma_c = vdisp_rd(dsi, 0x03c);
+-			uint32_t mdp_c = vdisp_rd(dsi, 0x068);
++			uint32_t mdp_c = vdisp_rd(dsi, 0x040);
++			uint32_t dcs_c = vdisp_rd(dsi, 0x068);
++			uint32_t intr  = vdisp_rd(dsi, 0x110);
+ 			uint32_t clk_c = vdisp_rd(dsi, 0x11c);
+ 			uint32_t clk_s = vdisp_rd(dsi, 0x120);
+-			printf("VENUS DISP B0: step=6 DSI0 ver=0x%x ctrl=0x%x stat=0x%x dma=0x%x mdp=0x%x clkc=0x%x clks=0x%x\n",
+-			    ver, ctrl, stat, dma_c, mdp_c, clk_c, clk_s);
++			printf("VENUS DISP B0: step=6 DSI0 ver=0x%x ctrl=0x%x fstat=0x%x dma=0x%x mdp=0x%x dcs=0x%x intr=0x%x clkc=0x%x clks=0x%x\n",
++			    ver, ctrl, fstat, dma_c, mdp_c, dcs_c, intr, clk_c, clk_s);
+ 			ml_io_unmap(dsi, VENUS_DSI0_SIZE);
+ 		}
+ 	}
