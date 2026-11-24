@@ -1,0 +1,308 @@
+--- a/iokit/Kernel/arm/hid/SweetTouchGeometry.h
++++ b/iokit/Kernel/arm/hid/SweetTouchGeometry.h
+@@ -22,6 +22,7 @@
+ 	int32_t logical_w, logical_h;
+ 	int32_t off_x, off_y;
+ 	int32_t edge_x, edge_y;
++	int32_t fit_band, fit_h; /* Venus 1125x2436 -> 1440x3200 scaled fit (0 = off) */
+ };
+ 
+ struct sweet_touch_point {
+@@ -32,8 +33,8 @@
+ 
+ /* Failure leaves *geometry unchanged; callers must check the result. */
+ static inline int
+-sweet_touch_geometry_init(struct sweet_touch_geometry *geometry,
+-    uint64_t panel_w, uint64_t panel_h, int native)
++sweet_touch_geometry_init_ex(struct sweet_touch_geometry *geometry,
++    uint64_t panel_w, uint64_t panel_h, int native, int venus_fit)
+ {
+ 	struct sweet_touch_geometry value;
+ 
+@@ -45,13 +46,25 @@
+ 	value.panel_h = (int32_t)panel_h;
+ 	value.logical_w = value.panel_w;
+ 	value.logical_h = value.panel_h;
+-	if (!native && value.panel_w <= SWEET_TOUCH_CANVAS_W &&
+-	    value.panel_h <= SWEET_TOUCH_CANVAS_H) {
++	value.fit_band = 0;
++	value.fit_h = 0;
++	if (!native && venus_fit == 1 && value.panel_w == 1440 && value.panel_h == 3200) {
++		/* Exact 32/25 upscale of 1125x2436 onto 1440x3200: 1440x3118 with 41 px bands. */
+ 		value.logical_w = SWEET_TOUCH_CANVAS_W;
+ 		value.logical_h = SWEET_TOUCH_CANVAS_H;
++		value.off_x = 0;
++		value.off_y = 0;
++		value.fit_h = (SWEET_TOUCH_CANVAS_H * 32) / 25;
++		value.fit_band = (value.panel_h - value.fit_h) / 2;
++	} else {
++		if (!native && value.panel_w <= SWEET_TOUCH_CANVAS_W &&
++		    value.panel_h <= SWEET_TOUCH_CANVAS_H) {
++			value.logical_w = SWEET_TOUCH_CANVAS_W;
++			value.logical_h = SWEET_TOUCH_CANVAS_H;
++		}
++		value.off_x = (value.logical_w - value.panel_w) / 2;
++		value.off_y = (value.logical_h - value.panel_h) / 2;
+ 	}
+-	value.off_x = (value.logical_w - value.panel_w) / 2;
+-	value.off_y = (value.logical_h - value.panel_h) / 2;
+ 	/*
+ 	 * Preserve Apollo's 48 px policy; scale in panel coordinates on other
+ 	 * sizes (64 px for Venus). This is a software threshold, not a measured
+@@ -71,30 +84,57 @@
+ 	return 1;
+ }
+ 
++static inline int
++sweet_touch_geometry_init(struct sweet_touch_geometry *geometry,
++    uint64_t panel_w, uint64_t panel_h, int native)
++{
++	return sweet_touch_geometry_init_ex(geometry, panel_w, panel_h, native, 0);
++}
++
+ /* Coordinates at or beyond an axis limit map to its last physical pixel. */
+ static inline int
+ sweet_touch_geometry_point(const struct sweet_touch_geometry *geometry,
+     int32_t x, int32_t y, struct sweet_touch_point *point)
+ {
+ 	if (!geometry || !point || geometry->panel_w <= 0 ||
+-	    geometry->panel_h <= 0 || geometry->logical_w < geometry->panel_w ||
++	    geometry->panel_h <= 0 || geometry->logical_w <= 0 ||
++	    geometry->logical_h <= 0 || geometry->edge_x < 0 ||
++	    geometry->edge_y < 0 ||
++	    geometry->edge_x > (geometry->panel_w - 1) / 2 ||
++	    geometry->edge_y > (geometry->panel_h - 1) / 2) {
++		return 0;
++	}
++	if (geometry->fit_h > 0) {
++		if (geometry->fit_band < 0 ||
++		    geometry->fit_band > geometry->panel_h - geometry->fit_h) {
++			return 0;
++		}
++	} else if (geometry->logical_w < geometry->panel_w ||
+ 	    geometry->logical_h < geometry->panel_h || geometry->off_x < 0 ||
+ 	    geometry->off_y < 0 ||
+ 	    geometry->off_x > geometry->logical_w - geometry->panel_w ||
+-	    geometry->off_y > geometry->logical_h - geometry->panel_h ||
+-	    geometry->edge_x < 0 || geometry->edge_y < 0 ||
+-	    geometry->edge_x > (geometry->panel_w - 1) / 2 ||
+-	    geometry->edge_y > (geometry->panel_h - 1) / 2) {
++	    geometry->off_y > geometry->logical_h - geometry->panel_h) {
+ 		return 0;
+ 	}
+ 	point->x = x < 0 ? 0 :
+ 	    (x >= geometry->panel_w ? geometry->panel_w - 1 : x);
+ 	point->y = y < 0 ? 0 :
+ 	    (y >= geometry->panel_h ? geometry->panel_h - 1 : y);
+-	point->nx = (int32_t)((((int64_t)point->x + geometry->off_x) << 16) /
+-	    geometry->logical_w);
+-	point->ny = (int32_t)((((int64_t)point->y + geometry->off_y) << 16) /
+-	    geometry->logical_h);
++	if (geometry->fit_h > 0) {
++		int32_t ry = point->y - geometry->fit_band;
++		if (ry < 0) {
++			ry = 0;
++		} else if (ry >= geometry->fit_h) {
++			ry = geometry->fit_h - 1;
++		}
++		point->nx = (int32_t)(((int64_t)point->x << 16) / geometry->panel_w);
++		point->ny = (int32_t)(((int64_t)ry << 16) / geometry->fit_h);
++	} else {
++		point->nx = (int32_t)((((int64_t)point->x + geometry->off_x) << 16) /
++		    geometry->logical_w);
++		point->ny = (int32_t)((((int64_t)point->y + geometry->off_y) << 16) /
++		    geometry->logical_h);
++	}
+ 	point->from_edge = point->x < geometry->edge_x ||
+ 	    point->x > geometry->panel_w - 1 - geometry->edge_x ||
+ 	    point->y < geometry->edge_y ||
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -432,10 +432,11 @@
+ SweetHIDTouch::start(IOService *provider)
+ {
+ 	PE_Video video = {0};
+-	int native = 0, venus = 0;
++	int native = 0, venus = 0, venusFit = 0;
+ 
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ 	PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	PE_parse_boot_argn("sweetfb_venus_fit", &venusFit, sizeof(venusFit));
+ 	PE_current_console(&video);
+ 	/* Preserve the old Apollo fallback only when no console size exists. */
+ 	if (!venus && video.v_width == 0 && video.v_height == 0) {
+@@ -443,7 +444,8 @@
+ 		video.v_height = SWEET_TOUCH_DEFAULT_H;
+ 		IOLog("SWEET HID: no console size; using Apollo touch defaults\n");
+ 	}
+-	if (!sweet_touch_geometry_init(&fGeometry, video.v_width, video.v_height, native)) {
++	if (!sweet_touch_geometry_init_ex(&fGeometry, video.v_width, video.v_height, native,
++	    venus == 1 && venusFit == 1 ? 1 : 0)) {
+ 		IOLog("SWEET HID: invalid touch/display geometry %lux%lu; touch service off\n",
+ 		    video.v_width, video.v_height);
+ 		return false;
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -242,6 +242,12 @@
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 	SweetFBStatsShared fStatsShared;
+ 	SweetFBStatsState  fStats;
++	/* (venus 0180) Opt-in 1125x2436 -> 1440x3200 32/25 upscale (sweetfb_venus_fit=1). */
++	bool          fVenusFit;
++	bool          fVenusBandsCleared;
++	uint32_t      fFitBand, fFitHeight;
++	uint32_t     *fXMap;
++	uint32_t     *fRowBuf;
+ 
+ 	void statsFinish();
+ 
+@@ -376,16 +382,50 @@
+ 		IOLog("SWEET FB: no boot framebuffer\n");
+ 		return false;
+ 	}
+-	int native = 0;
++	int native = 0, venus = 0, venusFit = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
++	PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	PE_parse_boot_argn("sweetfb_venus_fit", &venusFit, sizeof(venusFit));
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+-	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
++	fVenusFit = false;
++	fVenusBandsCleared = false;
++	fFitBand = 0;
++	fFitHeight = 0;
++	fXMap = NULL;
++	fRowBuf = NULL;
++	if (!native && venus == 1 && venusFit == 1 && fWidth == 1440u && fHeight == 3200u) {
++		fXMap = (uint32_t *)IOMallocData(fWidth * sizeof(uint32_t));
++		fRowBuf = (uint32_t *)IOMallocData(fWidth * sizeof(uint32_t));
++		if (fXMap != NULL && fRowBuf != NULL) {
++			for (uint32_t px = 0; px < fWidth; px++) {
++				uint32_t lx = (px * 25u) / 32u;
++				fXMap[px] = lx < SWEET_FB_LOGICAL_W ? lx : SWEET_FB_LOGICAL_W - 1u;
++			}
++			fLogicalW = SWEET_FB_LOGICAL_W;
++			fLogicalH = SWEET_FB_LOGICAL_H;
++			fFitHeight = (fLogicalH * 32u) / 25u;
++			fFitBand = (fHeight - fFitHeight) / 2u;
++			fVenusFit = true;
++			IOLog("SWEET FB: Venus 1125x2436 fit enabled -> %ux%u band=%u\n",
++			    fWidth, fFitHeight, fFitBand);
++		} else {
++			if (fXMap != NULL) {
++				IOFreeData(fXMap, fWidth * sizeof(uint32_t));
++				fXMap = NULL;
++			}
++			if (fRowBuf != NULL) {
++				IOFreeData(fRowBuf, fWidth * sizeof(uint32_t));
++				fRowBuf = NULL;
++			}
++		}
++	}
++	if (!fVenusFit && !native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
+ 		fLogicalW = SWEET_FB_LOGICAL_W;
+ 		fLogicalH = SWEET_FB_LOGICAL_H;
+ 	}
+-	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
+-	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++	fOffX = fVenusFit ? 0 : (int32_t)(fLogicalW - fWidth) / 2;
++	fOffY = fVenusFit ? 0 : (int32_t)(fLogicalH - fHeight) / 2;
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+@@ -822,6 +862,94 @@
+ 		}
+ 		if (dx < 0 || dy < 0) {
+ 			dx = dy = 0;
++		}
++		if (fVenusFit) {
++			if (!fVenusBandsCleared) {
++				fVenusBandsCleared = true;
++				for (uint32_t band = 0; band < 2u; band++) {
++					uint32_t from = band == 0u ? 0u : fFitBand + fFitHeight;
++					uint32_t to = band == 0u ? fFitBand : fHeight;
++					for (uint32_t by = from; by < to; by++) {
++						bzero((void *)(fPixels + (uint64_t)by * fRowBytes), (size_t)fWidth * 4u);
++					}
++				}
++			}
++			if (w > (int32_t)s->width - sx) {
++				w = (int32_t)s->width - sx;
++			}
++			if (h > (int32_t)s->height - sy) {
++				h = (int32_t)s->height - sy;
++			}
++			if (w > (int32_t)fLogicalW - dx) {
++				w = (int32_t)fLogicalW - dx;
++			}
++			if (h > (int32_t)fLogicalH - dy) {
++				h = (int32_t)fLogicalH - dy;
++			}
++			uint64_t last = (w > 0 && h > 0) ?
++			    start + (uint64_t)(sy + h - 1) * row + (uint64_t)(sx + w) * 4u : 0;
++			if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
++			    s->memory == NULL || last > s->memory->getLength()) {
++				src = 0;
++			}
++			if (src != 0 && bpe == 4) {
++				uint64_t copyBegin = measure ? mach_absolute_time() : 0;
++				uint32_t px0 = ((uint32_t)dx * 32u) / 25u;
++				uint32_t px1 = ((uint32_t)(dx + w) * 32u + 24u) / 25u;
++				if (px1 > fWidth) {
++					px1 = fWidth;
++				}
++				uint32_t py0 = fFitBand + ((uint32_t)dy * 32u) / 25u;
++				uint32_t py1 = fFitBand + ((uint32_t)(dy + h) * 32u + 24u) / 25u;
++				if (py1 > fFitBand + fFitHeight) {
++					py1 = fFitBand + fFitHeight;
++				}
++				uint32_t span = px1 > px0 ? px1 - px0 : 0u;
++				uint32_t prevSrcY = UINT32_MAX;
++				for (uint32_t py = py0; py < py1 && span > 0u; py++) {
++					uint32_t ly = ((py - fFitBand) * 25u) / 32u;
++					if (ly < (uint32_t)dy) {
++						ly = (uint32_t)dy;
++					} else if (ly >= (uint32_t)(dy + h)) {
++						ly = (uint32_t)(dy + h - 1);
++					}
++					uint32_t srcY = (uint32_t)sy + (ly - (uint32_t)dy);
++					if (srcY != prevSrcY) {
++						const uint32_t *srow = (const uint32_t *)(src + start + (uint64_t)srcY * row);
++						for (uint32_t i = 0; i < span; i++) {
++							uint32_t lx = fXMap[px0 + i];
++							if (lx < (uint32_t)dx) {
++								lx = (uint32_t)dx;
++							} else if (lx >= (uint32_t)(dx + w)) {
++								lx = (uint32_t)(dx + w - 1);
++							}
++							fRowBuf[i] = srow[(uint32_t)sx + (lx - (uint32_t)dx)];
++						}
++						prevSrcY = srcY;
++					}
++					memcpy((void *)(fPixels + (uint64_t)py * fRowBytes + (uint64_t)px0 * 4u),
++					    fRowBuf, (size_t)span * 4u);
++				}
++				if (measure) {
++					uint64_t copyEnd = mach_absolute_time();
++					if (sweet_fb_stats_interval(copyBegin, copyEnd, fStats.epoch, fStats.deadline)) {
++						sweet_fb_stats_time(fStats.w.copy, copyBegin, copyEnd);
++						sweet_fb_stats_inc(fStats.w.layers);
++						sweet_fb_stats_inc(fStats.w.bytes, (uint64_t)span * (uint64_t)(py1 > py0 ? py1 - py0 : 0u) * 4u);
++						if (!copied) {
++							copied = true;
++							sweet_fb_stats_inc(fStats.w.copiedPresents);
++						}
++					} else {
++						sweet_fb_stats_inc(fStats.w.cut);
++						measure = false;
++					}
++				}
++			} else if (measure) {
++				sweet_fb_stats_inc(fStats.w.invalid);
++			}
++			s->release();
++			continue;
+ 		}
+ 		/* Logical (presented) display coordinates -> panel coordinates. */
+ 		dx -= fOffX;
