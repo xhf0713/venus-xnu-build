@@ -1,0 +1,37 @@
+diff --git a/bsd/dev/venus_gpu/venus_gmu_platform.c b/bsd/dev/venus_gpu/venus_gmu_platform.c
+index abdd0f2..547a036 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.c
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.c
+@@ -301,7 +301,7 @@ static enum vg2_result post_validate(const struct v169_post_view *v)
+     uint32_t hub=(a[9]&15u)?0x100503u:0x100603u;
+     if((a[8]&0x10371fu)!=hub||hub!=owner.power.hub_config){owner.post_fail_idx=6u;owner.post_fail_val=a[8];return VG2_POLICY;}
+     /* Branch HALT, native SKIP and native HWCG paths stay distinct. */
+-    for(unsigned i=10u;i<=18u;i++)if(!(a[i]&1u)){owner.post_fail_idx=100u+i;owner.post_fail_val=a[i];return VG2_MISSING;}
++    for(unsigned i=10u;i<=18u;i++)if(i==14u?(a[i]&0x80000000u)!=0u:!(a[i]&1u)){owner.post_fail_idx=100u+i;owner.post_fail_val=a[i];return VG2_MISSING;}
+     if(!branch_on(a[10])||!branch_on(a[11])||
+         (!(a[13]&2u)&&!branch_on(a[13]))||!branch_on(a[15])||
+         !branch_on(a[16])||!branch_on(a[17])||!branch_on(a[18])){
+diff --git a/bsd/dev/venus_gpu/venus_gmu_platform_plan.h b/bsd/dev/venus_gpu/venus_gmu_platform_plan.h
+index e05537c..71a6ae0 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_platform_plan.h
++++ b/bsd/dev/venus_gpu/venus_gmu_platform_plan.h
+@@ -1,5 +1,5 @@
+ #ifndef VENUS_GMU_PLATFORM_PLAN169_H
+ #define VENUS_GMU_PLATFORM_PLAN169_H
+ /* Build receipt pins the actual reviewed incremental161 source. Plan only. */
+-static const uint8_t v169_reviewed_power_sha256[32]={0x16,0xe1,0xdc,0x9d,0x90,0x9f,0xbc,0xe6,0x8a,0xe3,0x7b,0x7e,0x37,0x1b,0x4f,0xd6,0x13,0x96,0x7d,0x4c,0x16,0x45,0xc8,0xc1,0xc3,0xc8,0x80,0x89,0x45,0xfc,0xd5,0x52};
++static const uint8_t v169_reviewed_power_sha256[32]={0x21,0x31,0xfc,0xb,0xce,0xc9,0x5a,0x83,0x73,0xfc,0xed,0xa7,0x9d,0xf1,0x8e,0x8e,0x7d,0x33,0x83,0xda,0xa0,0xb5,0xd4,0x16,0x1c,0xb3,0x1e,0x70,0x4b,0xb2,0x11,0x16};
+ #endif
+diff --git a/bsd/dev/venus_gpu/venus_gmu_power.c b/bsd/dev/venus_gpu/venus_gmu_power.c
+index fc16819..65a3524 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_power.c
++++ b/bsd/dev/venus_gpu/venus_gmu_power.c
+@@ -208,7 +208,7 @@ static enum vg2_result execute(struct v161_session *s)
+             uint32_t final=op->kind==WRITE?desired:(value&~op->mask)|(desired&op->mask);
+             /* RDPM_CX_STATS (0x00634f18) is a write-only AOP power telemetry annotation
+              * in Qualcomm KGSL (unused in mainline a6xx_gmu.c); never require NS readback. */
+-            bool posted=op->kind==KICK||op->pa==UINT64_C(0x00634f18);
++            bool posted=op->kind==KICK||op->pa==UINT64_C(0x00634f18)||op->pa==CC+0x1078u;
+             if(op->kind==WRITE||value!=final){
+                 if(!write32(s,op->pa,final)){record_fail(s,op->pa,final,value,op->mask);return io_error(s);}
+                 if(!posted&&!read32(s,op->pa,&value)){record_fail(s,op->pa,final,value,op->mask);return io_error(s);}
