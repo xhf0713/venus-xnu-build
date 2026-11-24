@@ -1,0 +1,51 @@
+From: venus-ios-port <venus@local>
+Subject: [PATCH 0190] venus: handle SM8350 QSMMU-v500 CB_SCTLR ASIDPNE RAZ/WI bit
+
+Real Mi 11 (venus, SM8350, QSMMU-v500 at 0x03da0000) G1-0189 readback
+(VENUS GMU186: smmu ph=5 rsn=5 wr=43 cb=0 smr=0 id=0x4c017e06/0x30000007/0x5511
+cr0=0x2c0406 pa=0x3db0000 want=0xc01027 got=0xc00027) proved:
+- CB0 FSR FORMAT=0b10 (0x400) check passed cleanly with zero fault bits.
+- Writing CB0 SCTLR (0x03db0000) = 0x00c01027 stuck for every mandatory bit
+  (M=1, TRE=1, AFE=1, CFRE=1, SHCFG=3) and read back 0x00c00027.
+- The single differing bit 0x00001000 = BIT(12) = ARM_SMMU_SCTLR_S1_ASIDPNE
+  is RAZ/WI on SM8350 QSMMU-v500 (same as sCR0 VMIDPNE/PTM in 0187).
+
+Verify every mandatory CB_SCTLR bit matches and no unrequested bit is set,
+then pin expected_sctlr to the hardware-accepted readback for final_readback().
+
+diff --git a/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c b/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c
+--- a/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c
+@@ -17,6 +17,7 @@
+ #define CR0_EXIDS 8u
+ #define CR0_QSMMU_RAZWI ((1u<<4)|(1u<<11)|(1u<<12))
+ #define TCR2_QSMMU_RAOWI ((1u<<5)|(1u<<6))
++#define SCTLR_QSMMU_RAZWI (1u<<12) /* ARM_SMMU_SCTLR_S1_ASIDPNE */
+ #define R_SMR(i) (0x800u+4u*(i))
+ #define R_S2CR(i) (0xc00u+4u*(i))
+ #define C_SCTLR 0x00u
+@@ -232,7 +233,7 @@ static bool configure_context(struct v165_engine *e)
+ {
+     const struct v165_geometry *g=&e->before[0].geometry;
+     uint64_t cb=cb_address(g,e->cb,0);
+-    uint32_t tcr2_got=0;
++    uint32_t tcr2_got=0,sctlr_got=0;
+     e->expected_cbar=(1u<<16)|(0xfu<<12)|(3u<<8);
+     e->expected_cba2r=1;
+     e->expected_tcr2=size_encoding(g->ipa_bits)|(1u<<4)|(7u<<15);
+@@ -259,7 +260,14 @@ static bool configure_context(struct v165_engine *e)
+      * No NO_ASID_RETENTION property exists in the actual Venus DT. */
+     if(!wr(e,cb+C_TLBIASID,e->asid)||!sync_once(e,cb+C_SYNC,cb+C_STATUS,false)||
+         !fsr_clean(e,cb+C_FSR)||!match(e,V165_SMMU_PA+R_GFSR,0)||
+-        !set(e,cb+C_SCTLR,e->expected_sctlr))return false;
++        !wr(e,cb+C_SCTLR,e->expected_sctlr)||!rd(e,cb+C_SCTLR,&sctlr_got))return false;
++    /* SM8350 QSMMU-v500 leaves CB_SCTLR.ASIDPNE (bit 12) RAZ/WI; verify every
++     * mandatory bit matches and pin expected_sctlr for final_readback(). */
++    if((sctlr_got&~SCTLR_QSMMU_RAZWI)!=(e->expected_sctlr&~SCTLR_QSMMU_RAZWI)||
++        (sctlr_got&~e->expected_sctlr)!=0){
++        diag_note(e,5u,cb+C_SCTLR,e->expected_sctlr,sctlr_got);fail(e,VG2_IO);return false;
++    }
++    e->expected_sctlr=sctlr_got;
+     uint32_t smr=(V165_SID_MASK<<16)|V165_SID;
+     uint32_t s2cr=e->cb|(3u<<8);
+     /* Publish VALID last, matching the actually enabled encoding. */
