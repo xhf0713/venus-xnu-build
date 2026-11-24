@@ -1,0 +1,885 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -128,6 +128,7 @@
+ bsd/dev/venus_gpu/venus_gmu_platform.c	standard
+ bsd/dev/venus_gpu/venus_gmu_provider.c	standard
+ bsd/dev/venus_gpu/venus_gmu_worker.c	standard
++bsd/dev/venus_gpu/venus_gpu_g2.c	standard
+ bsd/dev/venus_gpu/venus_gmu_startup_votes.c	standard
+ bsd/dev/venus_gpu/venus_gpu_service.c	standard
+ bsd/dev/venus_bootstrap.c	standard
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.h
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.h
+@@ -66,6 +66,8 @@
+     uint32_t smmu_faults_ok;
+ };
+ enum vg2_result v169_g2_gx_probe(const struct v169_platform_ref *, struct v197_gx_probe *);
++enum vg2_result v169_g2_gx_enable(const struct v169_platform_ref *, struct v197_gx_probe *);
++enum vg2_result v169_g2_gx_disable(const struct v169_platform_ref *, struct v197_gx_probe *);
+ /* Concrete private post-prepare producer used by164 only after authenticating
+  * its actual observation. No public set-ready/set-capability constructor.
+  * Copies/foreign/stale scope identities fail before peripheral access. */
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.c
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.c
+@@ -1187,6 +1187,14 @@
+ {
+     (void)ref;if(out)*out=(struct v197_gx_probe){0};return VG2_DISABLED;
+ }
++enum vg2_result v169_g2_gx_enable(const struct v169_platform_ref *ref,struct v197_gx_probe *out)
++{
++    (void)ref;if(out)*out=(struct v197_gx_probe){0};return VG2_DISABLED;
++}
++enum vg2_result v169_g2_gx_disable(const struct v169_platform_ref *ref,struct v197_gx_probe *out)
++{
++    (void)ref;if(out)*out=(struct v197_gx_probe){0};return VG2_DISABLED;
++}
+ #else
+ struct v197_hfi_vis_ctx {
+     const struct v169_token *token;
+@@ -1317,4 +1325,134 @@
+     __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);
+     return r;
+ }
++static bool g2_hfi_start_sent;
++enum vg2_result v169_g2_gx_enable(const struct v169_platform_ref *ref,struct v197_gx_probe *out)
++{
++    if(out)*out=(struct v197_gx_probe){0};
++    if(!out||ref!=&platform_ref)return VG2_ARGUMENT;
++    unsigned unlocked=0;
++    if(!__atomic_compare_exchange_n(&owner.api_lock,&unlocked,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return VG2_AGAIN;
++    if(owner.stage!=V169_ACK_OBSERVED||!owner.p2.startup_votes_complete||
++        owner.p2.state!=VG2_P2_ACK_OBSERVED||stopped()!=VG2_OK||
++        owner.active_root||owner.active_child||owner.release_failed){
++        __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return VG2_STATE;
++    }
++    uint64_t now=0;
++    if(!clock_us(NULL,&now)||now>UINT64_MAX-500000u){
++        __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return VG2_CLOCK;
++    }
++    uint64_t end=now+500000u;
++    uint32_t caps=V161_QMP|V161_SHARED_RPMH|V161_CX|V161_CLOCKS|V161_PARENT_PIN|V161_CM3|V161_RDPM_CX|
++        V161_GBIF|V161_IRQ_OWNER|V161_PDC_RSCC;
++    struct v169_token *t=NULL;
++    enum vg2_result r=root_acquire(TOKEN_P2,caps,true,end,&t);
++    if(r!=VG2_OK){__atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return r;}
++
++    (void)raw_read(t,WORD(0x1f8d0u),&out->before_sptprac,end);
++    (void)raw_read(t,WORD(0x1f8ecu),&out->before_rpmh,end);
++    (void)raw_read(t,CC+0x100cu,&out->before_gx_gdsc,end);
++    (void)raw_read(t,CC+0x158cu,&out->before_gx_dom,end);
++    (void)raw_read(t,CC+0x000u,&out->before_pll0_mode,end);
++    (void)raw_read(t,CC+0x004u,&out->before_pll0_l,end);
++
++    if(!g2_hfi_start_sent){
++        struct v197_hfi_vis_ctx vctx={t,end};
++        struct vg2_hfi hfi=owner.p2.hfi;
++        hfi.visibility=(struct vg2_visibility){&vctx,g2_vis_mem,g2_vis_mem,g2_vis_bar,g2_vis_bar};
++        if(!owner.p2.sequence.next||owner.p2.sequence.next>4095u){r=VG2_LIMIT;goto out_rel;}
++        uint32_t req=vg2_hfi_header(10u,1u,0u,owner.p2.sequence.next++);
++        r=vg2_hfi_enqueue(&hfi,&req,1u);
++        if(r!=VG2_OK)goto out_rel;
++        if(!raw_write(t,WORD(0x1f994u),1u,end)){r=VG2_IO;goto out_rel;}
++        out->stage=1u;
++        bool start_acked=false;
++        for(unsigned i=0;i<500u;i++){
++            uint32_t pkt[19];size_t n=0;
++            enum vg2_result dq=vg2_hfi_dequeue(&hfi,1u,pkt,19u,&n);
++            if(dq==VG2_EMPTY){delay(100);continue;}
++            if(dq!=VG2_OK){r=dq;goto out_rel;}
++            out->start_ack_words=(uint32_t)n;
++            out->start_ack_hdr=n>0u?pkt[0]:0u;
++            out->start_ack_ret=n>1u?pkt[1]:0u;
++            out->start_ack_err=n>2u?pkt[2]:0u;
++            if(n>=3u&&((pkt[0]>>8)&0xffu)==n&&((pkt[0]>>16)&0xfu)==VG2_HFI_ACK_TYPE&&pkt[1]==req){
++                if(pkt[2]!=0u){r=VG2_REMOTE_ERROR;goto out_rel;}
++                start_acked=true;break;
++            }
++        }
++        if(!start_acked){r=VG2_TIMEOUT;goto out_rel;}
++        g2_hfi_start_sent=true;
++    }
++
++    if(!raw_write(t,WORD(0x1f994u),1u<<30,end)){r=VG2_IO;goto out_rel;}
++    out->stage=2u;
++    uint32_t intr=0;
++    for(unsigned i=0;i<500u;i++){
++        if(!raw_read(t,WORD(0x1f992u),&intr,end)){r=VG2_IO;goto out_rel;}
++        if(intr&(1u<<31))break;
++        delay(100);
++    }
++    out->oob_intr=intr;
++    (void)raw_write(t,WORD(0x1f991u),1u<<31,end);
++    (void)raw_read(t,WORD(0x1f8d0u),&out->after_sptprac,end);
++    (void)raw_read(t,WORD(0x1f8ecu),&out->after_rpmh,end);
++    (void)raw_read(t,CC+0x100cu,&out->after_gx_gdsc,end);
++    (void)raw_read(t,CC+0x158cu,&out->after_gx_dom,end);
++    (void)raw_read(t,CC+0x000u,&out->after_pll0_mode,end);
++    (void)raw_read(t,CC+0x004u,&out->after_pll0_l,end);
++
++    if(!(intr&(1u<<31))||(out->after_sptprac&0xc0u)!=0u){
++        (void)raw_write(t,WORD(0x1f994u),1u<<31,end);
++        r=VG2_TIMEOUT;goto out_rel;
++    }
++    out->stage=3u;
++    if(!g2_gpu_va)g2_gpu_va=ml_io_map((vm_offset_t)0x03d00000u,0x40000u);
++    if(!g2_gpu_va){
++        (void)raw_write(t,WORD(0x1f994u),1u<<31,end);
++        r=VG2_MISSING;goto out_rel;
++    }
++    out->rbbm_status=g2_core_r32(g2_gpu_va,4u*0x0210u);
++    out->rbbm_int0=g2_core_r32(g2_gpu_va,4u*0x0201u);
++    out->rbbm_clk_cntl=g2_core_r32(g2_gpu_va,4u*0x00aeu);
++    out->cp_rb_base=g2_core_r32(g2_gpu_va,4u*0x0800u);
++    out->gbif_halt_ack=g2_core_r32(g2_gpu_va,4u*0x3c46u);
++    out->smmu_faults_ok=(v165_fault_query(t->mapping,&owner.faults,end)==VG2_OK)?1u:0u;
++    out->stage=4u;
++    r=VG2_OK;
++out_rel:
++    (void)release_token(t);
++    __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);
++    return r;
++}
++enum vg2_result v169_g2_gx_disable(const struct v169_platform_ref *ref,struct v197_gx_probe *out)
++{
++    if(ref!=&platform_ref)return VG2_ARGUMENT;
++    unsigned unlocked=0;
++    if(!__atomic_compare_exchange_n(&owner.api_lock,&unlocked,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return VG2_AGAIN;
++    if(owner.stage!=V169_ACK_OBSERVED||stopped()!=VG2_OK||
++        owner.active_root||owner.active_child||owner.release_failed){
++        __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return VG2_STATE;
++    }
++    uint64_t now=0;
++    if(!clock_us(NULL,&now)||now>UINT64_MAX-200000u){
++        __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return VG2_CLOCK;
++    }
++    uint64_t end=now+200000u;
++    uint32_t caps=V161_QMP|V161_SHARED_RPMH|V161_CX|V161_CLOCKS|V161_PARENT_PIN|V161_CM3|V161_RDPM_CX|
++        V161_GBIF|V161_IRQ_OWNER|V161_PDC_RSCC;
++    struct v169_token *t=NULL;
++    enum vg2_result r=root_acquire(TOKEN_P2,caps,true,end,&t);
++    if(r!=VG2_OK){__atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return r;}
++    (void)raw_write(t,WORD(0x1f994u),1u<<31,end);
++    delay(1000);
++    if(out){
++        (void)raw_read(t,WORD(0x1f8d0u),&out->after_clear_sptprac,end);
++        (void)raw_read(t,CC+0x100cu,&out->after_clear_gx_gdsc,end);
++        out->smmu_faults_ok=(v165_fault_query(t->mapping,&owner.faults,end)==VG2_OK)?1u:0u;
++        out->stage=5u;
++    }
++    (void)release_token(t);
++    __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);
++    return VG2_OK;
++}
+ #endif
+diff --git a/bsd/dev/venus_gpu/venus_gpu_g2.h b/bsd/dev/venus_gpu/venus_gpu_g2.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gpu_g2.h
+@@ -0,0 +1,11 @@
++#ifndef VENUS_GPU_G2_H
++#define VENUS_GPU_G2_H
++#include "venus_gmu_platform.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++void venus_gpu_g2_run(const struct v169_platform_ref *ref, unsigned level);
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/bsd/dev/venus_gpu/venus_gpu_g2.c b/bsd/dev/venus_gpu/venus_gpu_g2.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/venus_gpu/venus_gpu_g2.c
+@@ -0,0 +1,669 @@
++/*
++ * Adreno 660 (venus, SM8350) G2 bring-up: SMMU CB1 + a660_sqe.fw + a660_hw_init
++ * + CP_ME_INIT + a660_zap TrustZone SCM auth + CP_SET_SECURE_MODE 0 + CP_MEM_WRITE.
++ * Runs strictly opt-in (venusgpu >= 2) ONLY after G1 7/7 startup votes pass.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "venus_gpu_g2.h"
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <mach/vm_param.h>
++#include <vm/vm_kern.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
++extern void ml_io_unmap(vm_offset_t, vm_size_t);
++extern uint64_t kvtophys(vm_offset_t);
++
++#ifndef VM_WIMG_WCOMB
++#define VM_WIMG_WCOMB 0x6u
++#endif
++
++/* QSMMU-v500 (venus DT: 0x03da0000, size 0x20000; CB0/SMR0 owned by G1 GMU) */
++#define G2_SMMU_PA            0x03da0000u
++#define G2_SMMU_SIZE          0x20000u
++#define G2_SMMU_SCR0          0x000u
++#define G2_SMMU_IDR0          0x020u
++#define G2_SMMU_IDR1          0x024u
++#define G2_SMMU_SGFSR         0x048u
++#define G2_SMMU_SMR(n)        (0x800u + 4u * (n))
++#define G2_SMMU_S2CR(n)       (0xc00u + 4u * (n))
++#define G2_SMMU_CBA2R(n)      (0x800u + 4u * (n))
++#define G2_SMMU_CB_SCTLR      0x000u
++#define G2_SMMU_CB_ACTLR      0x004u
++#define G2_SMMU_CB_TCR2       0x010u
++#define G2_SMMU_CB_TTBR0      0x020u
++#define G2_SMMU_CB_TTBR1      0x028u
++#define G2_SMMU_CB_TCR        0x030u
++#define G2_SMMU_CB_MAIR0      0x038u
++#define G2_SMMU_CB_MAIR1      0x03cu
++#define G2_SMMU_CB_FSR        0x058u
++#define G2_SMMU_CB_FAR        0x060u
++#define G2_SMMU_CB_FSYNR0     0x068u
++#define G2_SMMU_CB_TLBIASID   0x610u
++#define G2_SMMU_CB_TLBSYNC    0x7f0u
++#define G2_SMMU_CB_TLBSTATUS  0x7f4u
++#define G2_SMMU_FSR_FAULT     0xc00001feu
++#define G2_SMMU_FSR_FORMAT    (3u << 9)
++#define G2_SMMU_S2CR_IDLE     0x20300u
++#define G2_CORE_CB            1u
++#define G2_CORE_SMR           1u
++#define G2_CORE_ASID          2u
++#define G2_CORE_STREAM        0u
++#define G2_CORE_STREAM_MASK   0x401u /* gfx3d_user (0) + gfx3d_lpac (1), disjoint from GMU (5) */
++
++/* Adreno 660 3D core MMIO (venus DT: 0x03d00000, size 0x40000) */
++#define G2_GPU_PA                    0x03d00000u
++#define G2_GPU_SIZE                  0x40000u
++#define G2_W(n)                      (4u * (n))
++#define G2_RBBM_GBIF_CLIENT_QOS      G2_W(0x0011)
++#define G2_RBBM_GBIF_HALT            G2_W(0x0016)
++#define G2_RBBM_GBIF_HALT_ACK        G2_W(0x0017)
++#define G2_RBBM_HANG_INT_CNTL        G2_W(0x001f)
++#define G2_RBBM_CLOCK_CNTL           G2_W(0x00ae)
++#define G2_RBBM_INT_0_STATUS         G2_W(0x0201)
++#define G2_RBBM_STATUS               G2_W(0x0210)
++#define G2_RBBM_PERFCTR_CNTL         G2_W(0x0500)
++#define G2_RBBM_PERFCTR_BUSY_MASKED  G2_W(0x050b)
++#define G2_CP_RB_BASE                G2_W(0x0800)
++#define G2_CP_RB_CNTL                G2_W(0x0802)
++#define G2_CP_RB_RPTR                G2_W(0x0806)
++#define G2_CP_RB_WPTR                G2_W(0x0807)
++#define G2_CP_SQE_CNTL               G2_W(0x0808)
++#define G2_CP_HW_FAULT               G2_W(0x0821)
++#define G2_CP_INTERRUPT_STATUS       G2_W(0x0823)
++#define G2_CP_PROTECT_STATUS         G2_W(0x0824)
++#define G2_CP_SQE_INSTR_BASE         G2_W(0x0830)
++#define G2_CP_CHICKEN_DBG            G2_W(0x0841)
++#define G2_CP_APRIV_CNTL             G2_W(0x0844)
++#define G2_CP_ROQ_THRESHOLDS_1       G2_W(0x08c1)
++#define G2_CP_ROQ_THRESHOLDS_2       G2_W(0x08c2)
++#define G2_CP_MEM_POOL_SIZE          G2_W(0x08c3)
++#define G2_CP_PERFCTR_CP_SEL0        G2_W(0x08d0)
++#define G2_CP_AHB_CNTL               G2_W(0x098d)
++#define G2_CP_LPAC_PROG_FIFO_SIZE    G2_W(0x0b34)
++#define G2_UCHE_MODE_CNTL            G2_W(0x0e01)
++#define G2_UCHE_WRITE_RANGE_MAX      G2_W(0x0e05)
++#define G2_UCHE_WRITE_THRU_BASE      G2_W(0x0e07)
++#define G2_UCHE_TRAP_BASE            G2_W(0x0e09)
++#define G2_UCHE_CACHE_WAYS           G2_W(0x0e17)
++#define G2_UCHE_FILTER_CNTL          G2_W(0x0e18)
++#define G2_UCHE_CLIENT_PF            G2_W(0x0e19)
++#define G2_UCHE_CMDQ_CONFIG          G2_W(0x0e3c)
++#define G2_GBIF_QSB_SIDE0            G2_W(0x3c03)
++#define G2_GBIF_HALT                 G2_W(0x3c45)
++#define G2_GBIF_HALT_ACK             G2_W(0x3c46)
++#define G2_RB_NC_MODE_CNTL           G2_W(0x8e08)
++#define G2_PC_DBG_ECO_CNTL           G2_W(0x9e00)
++#define G2_SP_NC_MODE_CNTL           G2_W(0xae02)
++#define G2_TPL1_NC_MODE_CNTL         G2_W(0xb604)
++#define G2_SECVID_TSB_TRUSTED_BASE   G2_W(0xf800)
++#define G2_SECVID_TSB_TRUSTED_SIZE   G2_W(0xf802)
++#define G2_SECVID_TSB_CNTL           G2_W(0xf803)
++#define G2_GPU_BUSY                  (1u << 23)
++#define G2_RB_CNTL_VALUE             (12u | (2u << 8) | (1u << 27))
++#define G2_APRIV_VALUE               ((1u << 6) | (1u << 5) | (1u << 3) | (1u << 2) | (1u << 1))
++
++/* PM4 opcodes */
++#define G2_CP_WAIT_FOR_IDLE          0x26u
++#define G2_CP_MEM_WRITE              0x3du
++#define G2_CP_ME_INIT                0x48u
++#define G2_CP_SET_SECURE_MODE        0x66u
++
++/* Venus DT ZAP reserved memory (venus_gpu_descriptor.c: 0x8e71a000, size 0x2000) */
++#define G2_ZAP_MEMORY_PA             0x8e71a000u
++#define G2_ZAP_MEMORY_SIZE           0x2000u
++#define G2_PAS_GPU                   13u
++
++/* TrustZone SCM conventions (Linux qcom_scm-smc.c) */
++#define G2_SCM_FAST                  (1ull << 31)
++#define G2_SCM_64                    (1ull << 30)
++#define G2_SCM_SIP                   (2ull << 24)
++#define G2_SCM_CALL(svc, cmd)        (((uint64_t)(svc) << 8) | (cmd))
++#define G2_SCM_IS_CALL_AVAILABLE     G2_SCM_CALL(6, 1)
++#define G2_SCM_PAS_INIT_IMAGE        G2_SCM_CALL(2, 1)
++#define G2_SCM_PAS_MEM_SETUP         G2_SCM_CALL(2, 2)
++#define G2_SCM_PAS_AUTH_AND_RESET    G2_SCM_CALL(2, 5)
++#define G2_SCM_PAS_SHUTDOWN          G2_SCM_CALL(2, 6)
++#define G2_SCM_PAS_IS_SUPPORTED      G2_SCM_CALL(2, 7)
++#define G2_SCM_ONE_VALUE             1u
++#define G2_SCM_VALUE_AND_BUFFER      (2u | (2u << 6))
++#define G2_SCM_THREE_VALUES          3u
++#define G2_SCM_INTERRUPTED           1
++
++/* Core GPU IOVA layout */
++#define G2_RING_VA                   0x01000000u
++#define G2_RING_SIZE                 0x8000u
++#define G2_SQE_VA                    0x01100000u
++#define G2_SCRATCH_VA                0x01200000u
++#define G2_TEST_WORD                 0x600dc0deu
++
++/* AArch64 3-level 4 KiB SMMU PTEs (MAIR0 index 0 = 0x44 Normal-NC) */
++#define G2_PTE_TABLE                 3ull
++#define G2_PTE_PAGE                  3ull
++#define G2_PTE_UNPRIVILEGED          (1ull << 6)
++#define G2_PTE_READ_ONLY             (1ull << 7)
++#define G2_PTE_SHARED                (2ull << 8)
++#define G2_PTE_ACCESSED              (1ull << 10)
++#define G2_PTE_NOT_GLOBAL            (1ull << 11)
++#define G2_PTE_ADDRESS               0x0000fffffffff000ull
++#define G2_PTE_CORE                  (G2_PTE_SHARED | G2_PTE_ACCESSED | G2_PTE_NOT_GLOBAL | G2_PTE_UNPRIVILEGED)
++
++static uint32_t __attribute__((noinline))
++g2_rd(vm_offset_t base, uint32_t off)
++{
++    uint32_t v;
++    vm_offset_t a = base + off;
++    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory");
++    __asm__ volatile("dmb oshld" ::: "memory");
++    return v;
++}
++
++static void __attribute__((noinline))
++g2_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++    vm_offset_t a = base + off;
++    __asm__ volatile("dmb oshst" ::: "memory");
++    __asm__ volatile("str %w0, [%1]" : : "r"(val), "r"(a) : "memory");
++    __asm__ volatile("dsb osh" ::: "memory");
++}
++
++static void
++g2_to_memory(vm_offset_t start, vm_size_t size)
++{
++    for (vm_offset_t line = start & ~(vm_offset_t)63; line < start + size; line += 64)
++        __asm__ volatile("dc civac, %0" : : "r"(line) : "memory");
++    __asm__ volatile("dsb sy" ::: "memory");
++}
++
++#define G2_MAX_TABLES 64u
++struct g2_space {
++    unsigned count;
++    uint64_t *table[G2_MAX_TABLES];
++    uint64_t phys[G2_MAX_TABLES];
++};
++
++static struct g2_space g2_core_space;
++
++static uint64_t *
++g2_new_table(struct g2_space *sp)
++{
++    static vm_offset_t spare;
++    static unsigned spare_left;
++    if (sp->count >= G2_MAX_TABLES)
++        return NULL;
++    if (spare_left == 0) {
++        if (kmem_alloc(kernel_map, &spare, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
++            VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
++            return NULL;
++        spare_left = (unsigned)(PAGE_SIZE / 4096u);
++    }
++    uint64_t *t = (uint64_t *)(spare + PAGE_SIZE - 4096u * spare_left--);
++    uint64_t phys = kvtophys((vm_offset_t)t);
++    sp->phys[sp->count] = phys;
++    sp->table[sp->count++] = t;
++    g2_to_memory((vm_offset_t)t, 4096u);
++    return t;
++}
++
++static uint64_t *
++g2_find_table(struct g2_space *sp, uint64_t phys)
++{
++    for (unsigned i = 0; i < sp->count; ++i)
++        if (sp->phys[i] == phys)
++            return sp->table[i];
++    return NULL;
++}
++
++static uint64_t *
++g2_next_table(struct g2_space *sp, uint64_t *entry)
++{
++    if (*entry & 1ull)
++        return g2_find_table(sp, *entry & G2_PTE_ADDRESS);
++    uint64_t *t = g2_new_table(sp);
++    if (t) {
++        *entry = kvtophys((vm_offset_t)t) | G2_PTE_TABLE;
++        g2_to_memory((vm_offset_t)entry, sizeof(*entry));
++    }
++    return t;
++}
++
++static bool
++g2_map_page(struct g2_space *sp, uint64_t va, uint64_t pa, uint64_t attrs)
++{
++    if ((va >> 39) || (sp->count == 0 && !g2_new_table(sp)))
++        return false;
++    uint64_t *l2 = g2_next_table(sp, &sp->table[0][(va >> 30) & 0x1ffu]);
++    uint64_t *l3 = l2 ? g2_next_table(sp, &l2[(va >> 21) & 0x1ffu]) : NULL;
++    if (!l3)
++        return false;
++    l3[(va >> 12) & 0x1ffu] = pa | attrs | G2_PTE_PAGE;
++    g2_to_memory((vm_offset_t)&l3[(va >> 12) & 0x1ffu], sizeof(uint64_t));
++    return true;
++}
++
++struct g2_block {
++    uint32_t va, size;
++    vm_offset_t mem;
++};
++
++static bool
++g2_block_new(struct g2_space *sp, struct g2_block *b, uint32_t va, uint32_t size, uint64_t attrs)
++{
++    b->va = va;
++    b->size = (size + 4095u) & ~4095u;
++    if (kmem_alloc(kernel_map, &b->mem, round_page(b->size), KMA_KOBJECT | KMA_ZERO | KMA_DATA,
++        VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
++        return false;
++    for (uint32_t o = 0; o < b->size; o += 4096u)
++        if (!g2_map_page(sp, va + o, kvtophys(b->mem + o), attrs))
++            return false;
++    g2_to_memory(b->mem, b->size);
++    return true;
++}
++
++static uint32_t
++g2_parity(uint32_t v)
++{
++    return (0x9669u >> (0xfu & (v ^ (v >> 4) ^ (v >> 8) ^ (v >> 12) ^
++        (v >> 16) ^ (v >> 20) ^ (v >> 24) ^ (v >> 28)))) & 1u;
++}
++
++static void
++g2_pkt7(volatile uint32_t *ring, uint32_t *at, uint32_t op, uint32_t count)
++{
++    ring[(*at)++] = (7u << 28) | count | (g2_parity(count) << 15) |
++        (op << 16) | (g2_parity(op) << 23);
++}
++
++static bool
++g2_smmu_faulted(vm_offset_t smmu, uint32_t cb_off, const char *who)
++{
++    uint32_t fsr = g2_rd(smmu, cb_off + G2_SMMU_CB_FSR);
++    if (!(fsr & G2_SMMU_FSR_FAULT))
++        return false;
++    printf("VENUS G2: SMMU CB1 FAULT (%s): fsr=0x%x far=0x%x:%08x fsynr0=0x%x sgfsr=0x%x\n",
++        who, fsr, g2_rd(smmu, cb_off + G2_SMMU_CB_FAR + 4u),
++        g2_rd(smmu, cb_off + G2_SMMU_CB_FAR),
++        g2_rd(smmu, cb_off + G2_SMMU_CB_FSYNR0),
++        g2_rd(smmu, G2_SMMU_SGFSR));
++    return true;
++}
++
++static void
++g2_smmu_tlb_flush(vm_offset_t smmu, uint32_t cb_off)
++{
++    g2_wr(smmu, cb_off + G2_SMMU_CB_TLBIASID, G2_CORE_ASID);
++    g2_wr(smmu, cb_off + G2_SMMU_CB_TLBSYNC, 0xffffffffu);
++    for (unsigned i = 0; i < 200u && (g2_rd(smmu, cb_off + G2_SMMU_CB_TLBSTATUS) & 1u); ++i)
++        delay(10);
++}
++
++static bool
++g2_ring_run(vm_offset_t gpu, vm_offset_t smmu, uint32_t cb_off, vm_offset_t ring_mem,
++    uint32_t from, uint32_t to, const char *what)
++{
++    g2_to_memory(ring_mem + 4u * from, 4u * (to - from));
++    g2_wr(gpu, G2_CP_RB_WPTR, to);
++    uint32_t rptr = ~0u, status = ~0u;
++    for (unsigned i = 0; i < 20000u && (rptr != to || (status & G2_GPU_BUSY)); ++i) {
++        delay(100);
++        rptr = g2_rd(gpu, G2_CP_RB_RPTR);
++        status = g2_rd(gpu, G2_RBBM_STATUS);
++    }
++    uint32_t fault = g2_rd(gpu, G2_CP_HW_FAULT);
++    uint32_t cpint = g2_rd(gpu, G2_CP_INTERRUPT_STATUS);
++    uint32_t prot = g2_rd(gpu, G2_CP_PROTECT_STATUS);
++    bool smmu_bad = g2_smmu_faulted(smmu, cb_off, what);
++    printf("VENUS G2: ring %s: rptr=%u/%u status=0x%x rbbm_int0=0x%x cp_fault=0x%x cp_int=0x%x prot=0x%x\n",
++        what, rptr, to, status, g2_rd(gpu, G2_RBBM_INT_0_STATUS), fault, cpint, prot);
++    return rptr == to && !(status & G2_GPU_BUSY) && !fault && !smmu_bad;
++}
++
++static int32_t
++g2_scm(const char *what, uint64_t function, uint64_t args,
++    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *answer)
++{
++    uint64_t session = 0;
++    for (int i = 0; i < 100; ++i) {
++        register uint64_t x0 __asm__("x0") = (i == 0) ? function : G2_SCM_INTERRUPTED;
++        register uint64_t x1 __asm__("x1") = args;
++        register uint64_t x2 __asm__("x2") = a0;
++        register uint64_t x3 __asm__("x3") = a1;
++        register uint64_t x4 __asm__("x4") = a2;
++        register uint64_t x5 __asm__("x5") = 0;
++        register uint64_t x6 __asm__("x6") = session;
++        register uint64_t x7 __asm__("x7") = 0;
++        __asm__ volatile("smc #0"
++            : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++            : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++        session = x6;
++        if (x0 != G2_SCM_INTERRUPTED) {
++            if (answer) *answer = x1;
++            printf("VENUS G2: scm %s -> ret=%d ans=0x%llx%s\n",
++                what, (int32_t)x0, (unsigned long long)x1, i ? " (resumed)" : "");
++            return (int32_t)x0;
++        }
++    }
++    printf("VENUS G2: scm %s -> interrupted-limit\n", what);
++    return -1;
++}
++
++static bool
++g2_zap_header_prepare(const uint8_t *mdt, unsigned int size, uint64_t *phys_out)
++{
++    if (!mdt || size < 52u + 2u * 32u || size > PAGE_SIZE ||
++        mdt[0] != 0x7fu || mdt[1] != 'E' || mdt[2] != 'L' || mdt[3] != 'F' || mdt[4] != 1u) {
++        printf("VENUS G2: zap-mdt invalid ELF32 (size=%u)\n", size);
++        return false;
++    }
++    uint32_t segs = mdt[44] | ((uint32_t)mdt[45] << 8);
++    uint32_t hashes = mdt[100] | ((uint32_t)mdt[101] << 8) |
++        ((uint32_t)mdt[102] << 16) | ((uint32_t)mdt[103] << 24);
++    if (segs < 2u || 52u + 32u * segs + hashes != size) {
++        printf("VENUS G2: zap-mdt layout mismatch segs=%u hashes=%u size=%u\n", segs, hashes, size);
++        return false;
++    }
++    vm_offset_t page = 0;
++    if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
++        VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
++        return false;
++    uint64_t pa0 = kvtophys(page);
++    if (size > 4096u && kvtophys(page + 4096u) != pa0 + 4096u) {
++        printf("VENUS G2: zap-mdt page not contiguous\n");
++        return false;
++    }
++    for (unsigned int i = 0; i < size; ++i)
++        ((uint8_t *)page)[i] = mdt[i];
++    g2_to_memory(page, size);
++    *phys_out = pa0;
++    return true;
++}
++
++void
++venus_gpu_g2_run(const struct v169_platform_ref *ref, unsigned level)
++{
++    struct v197_gx_probe gx = {0};
++    enum vg2_result gr = v169_g2_gx_enable(ref, &gx);
++    printf("VENUS G2: gx result=%s stage=%u start_ack=%u/0x%x/0x%x/0x%x oob=0x%x smmu_ok=%u\n",
++        vg2_result_name(gr), gx.stage, gx.start_ack_words, gx.start_ack_hdr,
++        gx.start_ack_ret, gx.start_ack_err, gx.oob_intr, gx.smmu_faults_ok);
++    printf("VENUS G2: gx after sptprac=0x%x gdsc=0x%x pll0=0x%x/0x%x (%u MHz) rbbm_status=0x%x\n",
++        gx.after_sptprac, gx.after_gx_gdsc, gx.after_pll0_mode, gx.after_pll0_l,
++        (gx.after_pll0_l & 0xffffu) * 192u / 10u, gx.rbbm_status);
++    if (gr != VG2_OK || gx.stage < 4u)
++        return;
++
++    vm_offset_t gpu = ml_io_map((vm_offset_t)G2_GPU_PA, G2_GPU_SIZE);
++    vm_offset_t smmu = ml_io_map((vm_offset_t)G2_SMMU_PA, G2_SMMU_SIZE);
++    bool cb1_on = false, core_started = false, zap_loaded = false;
++    uint32_t cb1_off = 0;
++    if (!gpu || !smmu) {
++        printf("VENUS G2: map failed gpu=%p smmu=%p\n", (void *)gpu, (void *)smmu);
++        goto teardown;
++    }
++
++    /* Locate G2 firmware in ADT /venus-gpu-g2-firmware */
++    const uint8_t *sqe = NULL, *zap_mdt = NULL, *zap_b02 = NULL;
++    unsigned int sqe_size = 0, zap_mdt_size = 0, zap_b02_size = 0;
++    {
++        DTEntry node;
++        const void *prop = NULL;
++        if (SecureDTLookupEntry(NULL, "/venus-gpu-g2-firmware", &node) == kSuccess) {
++            if (SecureDTGetProperty(node, "a660-sqe", &prop, &sqe_size) == kSuccess) sqe = prop;
++            prop = NULL;
++            if (SecureDTGetProperty(node, "a660-zap-mdt", &prop, &zap_mdt_size) == kSuccess) zap_mdt = prop;
++            prop = NULL;
++            if (SecureDTGetProperty(node, "a660-zap-b02", &prop, &zap_b02_size) == kSuccess) zap_b02 = prop;
++        }
++    }
++    if (!sqe || sqe_size < 8u || sqe_size > 0x40000u) {
++        printf("VENUS G2: missing /venus-gpu-g2-firmware a660-sqe (size=%u)\n", sqe_size);
++        goto teardown;
++    }
++    uint32_t sqe_ver = sqe[4] | ((uint32_t)sqe[5] << 8) | ((uint32_t)sqe[6] << 16) | ((uint32_t)sqe[7] << 24);
++    printf("VENUS G2: fw sqe=%u bytes (ver=0x%x) zap_mdt=%u zap_b02=%u\n",
++        sqe_size, sqe_ver, zap_mdt_size, zap_b02_size);
++
++    /* Allocate & map core ring, SQE microcode, and scratch page in SMMU CB1 */
++    static struct g2_block ring_blk, sqe_blk, scratch_blk;
++    if (!g2_block_new(&g2_core_space, &ring_blk, G2_RING_VA, G2_RING_SIZE, G2_PTE_CORE) ||
++        !g2_block_new(&g2_core_space, &sqe_blk, G2_SQE_VA, sqe_size - 4u, G2_PTE_CORE | G2_PTE_READ_ONLY) ||
++        !g2_block_new(&g2_core_space, &scratch_blk, G2_SCRATCH_VA, 4096u, G2_PTE_CORE)) {
++        printf("VENUS G2: core block allocation failed\n");
++        goto teardown;
++    }
++    for (unsigned int i = 4u; i < sqe_size; ++i)
++        ((uint8_t *)sqe_blk.mem)[i - 4u] = sqe[i];
++    g2_to_memory(sqe_blk.mem, sqe_blk.size);
++
++    /* Configure SMMU CB1 + SMR1/S2CR1 without touching G1's CB0/SMR0 */
++    uint32_t idr1 = g2_rd(smmu, G2_SMMU_IDR1);
++    uint32_t cr0 = g2_rd(smmu, G2_SMMU_SCR0);
++    uint32_t pg = (idr1 >> 31) ? 0x10000u : 0x1000u;
++    uint32_t npg = 2u << ((idr1 >> 28) & 7u);
++    uint32_t ncb = idr1 & 0xffu;
++    bool exids = (cr0 & 8u) != 0u;
++    if (pg != 0x1000u || npg != 16u || ncb <= G2_CORE_CB) {
++        printf("VENUS G2: unexpected SMMU geometry idr1=0x%x pg=0x%x npg=%u ncb=%u\n", idr1, pg, npg, ncb);
++        goto teardown;
++    }
++    cb1_off = (npg + G2_CORE_CB) * pg;
++    uint64_t ttbr0 = g2_core_space.phys[0] | ((uint64_t)G2_CORE_ASID << 48);
++    g2_wr(smmu, cb1_off + G2_SMMU_CB_SCTLR, 0u);
++    g2_wr(smmu, pg + G2_SMMU_CBA2R(G2_CORE_CB), 1u);
++    g2_wr(smmu, pg + 4u * G2_CORE_CB, (1u << 16) | (0xfu << 12) | (3u << 8));
++    g2_wr(smmu, cb1_off + G2_SMMU_CB_TCR2, 1u | (1u << 4) | (7u << 15));
++    g2_wr(smmu, cb1_off + G2_SMMU_CB_TCR, (1u << 23) | (2u << 12) | (1u << 10) | (1u << 8) | (64u - 39u));
++    g2_wr(smmu, cb1_off + G2_SMMU_CB_TTBR0, (uint32_t)ttbr0);
++    g2_wr(smmu, cb1_off + G2_SMMU_CB_TTBR0 + 4u, (uint32_t)(ttbr0 >> 32));
++    g2_wr(smmu, cb1_off + G2_SMMU_CB_TTBR1, 0u);
++    g2_wr(smmu, cb1_off + G2_SMMU_CB_TTBR1 + 4u, 0u);
++    g2_wr(smmu, cb1_off + G2_SMMU_CB_MAIR0, 0xf404ff44u);
++    g2_wr(smmu, cb1_off + G2_SMMU_CB_MAIR1, 0xe4u);
++    g2_wr(smmu, cb1_off + G2_SMMU_CB_ACTLR, 0x32bu);
++    g2_smmu_tlb_flush(smmu, cb1_off);
++    g2_wr(smmu, cb1_off + G2_SMMU_CB_FSR, G2_SMMU_FSR_FAULT);
++    g2_wr(smmu, cb1_off + G2_SMMU_CB_SCTLR, (3u << 22) | (1u << 8) | (1u << 5) | (1u << 2) | (1u << 1) | 1u);
++    uint32_t s2cr = G2_CORE_CB | (3u << 8) | (exids ? (1u << 10) : 0u);
++    uint32_t smr = (G2_CORE_STREAM_MASK << 16) | G2_CORE_STREAM | (exids ? 0u : (1u << 31));
++    g2_wr(smmu, G2_SMMU_S2CR(G2_CORE_SMR), s2cr);
++    g2_wr(smmu, G2_SMMU_SMR(G2_CORE_SMR), smr);
++    cb1_on = true;
++
++    uint32_t r_smr = g2_rd(smmu, G2_SMMU_SMR(G2_CORE_SMR));
++    uint32_t r_s2cr = g2_rd(smmu, G2_SMMU_S2CR(G2_CORE_SMR));
++    uint32_t r_sctlr = g2_rd(smmu, cb1_off + G2_SMMU_CB_SCTLR);
++    uint32_t r_fsr = g2_rd(smmu, cb1_off + G2_SMMU_CB_FSR);
++    uint32_t r_tt0 = g2_rd(smmu, cb1_off + G2_SMMU_CB_TTBR0);
++    uint32_t r_tt1 = g2_rd(smmu, cb1_off + G2_SMMU_CB_TTBR0 + 4u);
++    printf("VENUS G2: smmu cb1 smr1=0x%x s2cr1=0x%x sctlr=0x%x ttbr0=0x%x:%08x fsr=0x%x sgfsr=0x%x\n",
++        r_smr, r_s2cr, r_sctlr, r_tt1, r_tt0, r_fsr, g2_rd(smmu, G2_SMMU_SGFSR));
++    if (!(r_sctlr & 1u) || (r_fsr & ~G2_SMMU_FSR_FORMAT) != 0u || r_tt0 != (uint32_t)ttbr0 || r_tt1 != (uint32_t)(ttbr0 >> 32)) {
++        printf("VENUS G2: smmu cb1 verification failed\n");
++        goto teardown;
++    }
++
++    /* Adreno 660 hw_init() register sequence (Linux a6xx_gpu.c + a6xx_catalog.c) */
++    static const uint16_t addr_modes[] = {
++        0x0842, 0x0c01, 0x8601, 0x8e05, 0x9e01, 0xbe05,
++        0xa601, 0x9601, 0x0e00, 0xae01, 0xb601, 0xf810
++    };
++    g2_wr(gpu, G2_GBIF_HALT, 0u);
++    (void)g2_rd(gpu, G2_GBIF_HALT);
++    g2_wr(gpu, G2_RBBM_GBIF_HALT, 0u);
++    (void)g2_rd(gpu, G2_RBBM_GBIF_HALT);
++    g2_wr(gpu, G2_SECVID_TSB_CNTL, 0u);
++    g2_wr(gpu, G2_SECVID_TSB_TRUSTED_BASE, 0u);
++    g2_wr(gpu, G2_SECVID_TSB_TRUSTED_BASE + 4u, 0u);
++    g2_wr(gpu, G2_SECVID_TSB_TRUSTED_SIZE, 0u);
++    for (unsigned i = 0; i < sizeof(addr_modes) / sizeof(addr_modes[0]); ++i)
++        g2_wr(gpu, G2_W(addr_modes[i]), 1u);
++    for (unsigned i = 0; i < 4u; ++i)
++        g2_wr(gpu, G2_GBIF_QSB_SIDE0 + 4u * i, 0x00071620u);
++    g2_wr(gpu, G2_RBBM_PERFCTR_BUSY_MASKED, 0xffffffffu);
++    g2_wr(gpu, G2_UCHE_WRITE_RANGE_MAX, 0xffffffc0u);
++    g2_wr(gpu, G2_UCHE_WRITE_RANGE_MAX + 4u, 0x0001ffffu);
++    g2_wr(gpu, G2_UCHE_TRAP_BASE, 0xfffff000u);
++    g2_wr(gpu, G2_UCHE_TRAP_BASE + 4u, 0x0001ffffu);
++    g2_wr(gpu, G2_UCHE_WRITE_THRU_BASE, 0xfffff000u);
++    g2_wr(gpu, G2_UCHE_WRITE_THRU_BASE + 4u, 0x0001ffffu);
++    g2_wr(gpu, G2_UCHE_FILTER_CNTL, 0x804u);
++    g2_wr(gpu, G2_UCHE_CACHE_WAYS, 0x4u);
++    g2_wr(gpu, G2_CP_ROQ_THRESHOLDS_2, 0x02000140u);
++    g2_wr(gpu, G2_CP_ROQ_THRESHOLDS_1, 0x8040362cu);
++    g2_wr(gpu, G2_CP_LPAC_PROG_FIFO_SIZE, 0x00000020u);
++    g2_wr(gpu, G2_CP_MEM_POOL_SIZE, 128u);
++    g2_wr(gpu, G2_PC_DBG_ECO_CNTL, 0x00300200u);
++    g2_wr(gpu, G2_CP_AHB_CNTL, 1u);
++    g2_wr(gpu, G2_RBBM_PERFCTR_CNTL, 1u);
++    g2_wr(gpu, G2_CP_PERFCTR_CP_SEL0, 0u);
++    /* UBWC 4.0, highest_bank_bit=16 (hbb=3) */
++    g2_wr(gpu, G2_RB_NC_MODE_CNTL, (1u << 11) | (1u << 4) | (3u << 1));
++    g2_wr(gpu, G2_TPL1_NC_MODE_CNTL, 3u << 1);
++    g2_wr(gpu, G2_SP_NC_MODE_CNTL, (2u << 4) | (3u << 1));
++    g2_wr(gpu, G2_UCHE_MODE_CNTL, 3u << 21);
++    g2_wr(gpu, G2_RBBM_HANG_INT_CNTL, (1u << 30) | 0x1fffffu);
++    g2_wr(gpu, G2_UCHE_CLIENT_PF, (1u << 7) | 1u);
++    /* Adreno 660 specific (Linux a6xx_gpu.c:1386-1402) */
++    g2_wr(gpu, G2_CP_CHICKEN_DBG, 0x1u);
++    g2_wr(gpu, G2_RBBM_GBIF_CLIENT_QOS, 0x0u);
++    g2_wr(gpu, G2_UCHE_CMDQ_CONFIG, 0x66906u);
++    g2_wr(gpu, G2_CP_APRIV_CNTL, G2_APRIV_VALUE);
++    g2_wr(gpu, G2_CP_SQE_INSTR_BASE, G2_SQE_VA);
++    g2_wr(gpu, G2_CP_SQE_INSTR_BASE + 4u, 0u);
++    g2_wr(gpu, G2_CP_RB_BASE, G2_RING_VA);
++    g2_wr(gpu, G2_CP_RB_BASE + 4u, 0u);
++    g2_wr(gpu, G2_CP_RB_CNTL, G2_RB_CNTL_VALUE);
++
++    /* Start SQE and submit CP_ME_INIT */
++    core_started = true;
++    g2_wr(gpu, G2_CP_SQE_CNTL, 1u);
++    delay(20000);
++    printf("VENUS G2: sqe started status=0x%x int0=0x%x cp_fault=0x%x cp_int=0x%x prot=0x%x rptr=%u\n",
++        g2_rd(gpu, G2_RBBM_STATUS), g2_rd(gpu, G2_RBBM_INT_0_STATUS),
++        g2_rd(gpu, G2_CP_HW_FAULT), g2_rd(gpu, G2_CP_INTERRUPT_STATUS),
++        g2_rd(gpu, G2_CP_PROTECT_STATUS), g2_rd(gpu, G2_CP_RB_RPTR));
++    if (g2_smmu_faulted(smmu, cb1_off, "sqe-start"))
++        goto teardown;
++
++    volatile uint32_t *ring = (volatile uint32_t *)ring_blk.mem;
++    uint32_t at = 0;
++    static const uint32_t me_init[8] = { 0x2fu, 0x3u, 0x20000000u, 0u, 0u, 0u, 0u, 0u };
++    g2_pkt7(ring, &at, G2_CP_ME_INIT, 8u);
++    for (unsigned i = 0; i < 8u; ++i)
++        ring[at++] = me_init[i];
++    if (!g2_ring_run(gpu, smmu, cb1_off, ring_blk.mem, 0u, at, "CP_ME_INIT")) {
++        printf("VENUS G2: CP_ME_INIT FAILED\n");
++        goto teardown;
++    }
++    printf("VENUS G2: PASS CP_ME_INIT (Adreno 660 SQE + CP Ring alive!)\n");
++    if (level < 3u)
++        goto teardown;
++
++    /* Stage 4: a660_zap TrustZone SCM authentication + CP_SET_SECURE_MODE 0 */
++    if (!zap_mdt || !zap_b02 || zap_b02_size == 0u || zap_b02_size > G2_ZAP_MEMORY_SIZE) {
++        printf("VENUS G2: missing zap firmware mdt=%u b02=%u\n", zap_mdt_size, zap_b02_size);
++        goto teardown;
++    }
++    uint64_t how = G2_SCM_FAST | G2_SCM_64 | G2_SCM_SIP, ans = 0;
++    if (g2_scm("avail-64", how | G2_SCM_IS_CALL_AVAILABLE, G2_SCM_ONE_VALUE,
++        G2_SCM_SIP | G2_SCM_IS_CALL_AVAILABLE, 0, 0, &ans) != 0 || ans != 1u) {
++        how = G2_SCM_FAST | G2_SCM_SIP;
++        ans = 0;
++        if (g2_scm("avail-32", how | G2_SCM_IS_CALL_AVAILABLE, G2_SCM_ONE_VALUE,
++            G2_SCM_SIP | G2_SCM_IS_CALL_AVAILABLE, 0, 0, &ans) != 0 || ans != 1u) {
++            printf("VENUS G2: TrustZone SCM query unavailable\n");
++            goto teardown;
++        }
++    }
++    ans = 0;
++    (void)g2_scm("pas-supported-13", how | G2_SCM_PAS_IS_SUPPORTED, G2_SCM_ONE_VALUE, G2_PAS_GPU, 0, 0, &ans);
++
++    uint64_t mdt_pa = 0, zap_ans = ~0ull;
++    if (!g2_zap_header_prepare(zap_mdt, zap_mdt_size, &mdt_pa))
++        goto teardown;
++    int32_t sig = g2_scm("pas-init-image", G2_SCM_64 | G2_SCM_SIP | G2_SCM_PAS_INIT_IMAGE,
++        G2_SCM_VALUE_AND_BUFFER, G2_PAS_GPU, mdt_pa, 0, &zap_ans);
++    if (sig == 0 && zap_ans == 0) {
++        zap_ans = ~0ull;
++        if (g2_scm("pas-mem-setup", G2_SCM_64 | G2_SCM_SIP | G2_SCM_PAS_MEM_SETUP,
++            G2_SCM_THREE_VALUES, G2_PAS_GPU, G2_ZAP_MEMORY_PA, G2_ZAP_MEMORY_SIZE, &zap_ans) != 0 || zap_ans != 0) {
++            printf("VENUS G2: pas-mem-setup failed ans=0x%llx\n", (unsigned long long)zap_ans);
++            goto teardown;
++        }
++        vm_offset_t zap_va = ml_io_map_unmappable((vm_offset_t)G2_ZAP_MEMORY_PA, G2_ZAP_MEMORY_SIZE, VM_WIMG_WCOMB);
++        if (!zap_va) {
++            printf("VENUS G2: zap reserved memory map failed\n");
++            goto teardown;
++        }
++        volatile uint8_t *dst = (volatile uint8_t *)zap_va;
++        for (unsigned int i = 0; i < G2_ZAP_MEMORY_SIZE; ++i)
++            dst[i] = (i < zap_b02_size) ? zap_b02[i] : 0u;
++        __asm__ volatile("dsb sy" ::: "memory");
++        ml_io_unmap(zap_va, G2_ZAP_MEMORY_SIZE);
++        zap_ans = ~0ull;
++        if (g2_scm("pas-auth-reset", G2_SCM_64 | G2_SCM_SIP | G2_SCM_PAS_AUTH_AND_RESET,
++            G2_SCM_ONE_VALUE, G2_PAS_GPU, 0, 0, &zap_ans) != 0 || zap_ans != 0) {
++            printf("VENUS G2: pas-auth-reset failed ans=0x%llx\n", (unsigned long long)zap_ans);
++            goto teardown;
++        }
++        zap_loaded = true;
++        printf("VENUS G2: PASS TrustZone authenticated a660_zap!\n");
++    } else {
++        printf("VENUS G2: pas-init-image ret=%d ans=0x%llx (trying CP_SET_SECURE_MODE)\n",
++            sig, (unsigned long long)zap_ans);
++    }
++
++    uint32_t from = at;
++    g2_pkt7(ring, &at, G2_CP_SET_SECURE_MODE, 1u);
++    ring[at++] = 0u;
++    if (!g2_ring_run(gpu, smmu, cb1_off, ring_blk.mem, from, at, "CP_SET_SECURE_MODE")) {
++        printf("VENUS G2: CP_SET_SECURE_MODE FAILED\n");
++        goto teardown;
++    }
++    printf("VENUS G2: PASS CP_SET_SECURE_MODE 0 (Adreno 660 OUT OF SECURE MODE!)\n");
++
++    /* Stage 5: CP_MEM_WRITE known value + CPU readback proof */
++    from = at;
++    g2_pkt7(ring, &at, G2_CP_MEM_WRITE, 3u);
++    ring[at++] = G2_SCRATCH_VA;
++    ring[at++] = 0u;
++    ring[at++] = G2_TEST_WORD;
++    g2_pkt7(ring, &at, G2_CP_WAIT_FOR_IDLE, 0u);
++    if (!g2_ring_run(gpu, smmu, cb1_off, ring_blk.mem, from, at, "CP_MEM_WRITE")) {
++        printf("VENUS G2: CP_MEM_WRITE FAILED\n");
++        goto teardown;
++    }
++    g2_to_memory(scratch_blk.mem, 64u);
++    uint32_t got_word = *(volatile uint32_t *)scratch_blk.mem;
++    printf("VENUS G2: CP_MEM_WRITE readback=0x%08x expected=0x%08x %s\n",
++        got_word, G2_TEST_WORD, got_word == G2_TEST_WORD ? "PASS_G2_COMPLETE" : "MISMATCH");
++
++teardown:
++    if (core_started && gpu) {
++        g2_wr(gpu, G2_GBIF_HALT, 1u);
++        for (unsigned i = 0; i < 1000u && !(g2_rd(gpu, G2_GBIF_HALT_ACK) & 1u); ++i) delay(10);
++        g2_wr(gpu, G2_GBIF_HALT, 2u);
++        for (unsigned i = 0; i < 1000u && !(g2_rd(gpu, G2_GBIF_HALT_ACK) & 2u); ++i) delay(10);
++        g2_wr(gpu, G2_GBIF_HALT, 0u);
++    }
++    (void)v169_g2_gx_disable(ref, &gx);
++    if (zap_loaded) {
++        uint64_t sd_ans = ~0ull;
++        (void)g2_scm("pas-shutdown", G2_SCM_64 | G2_SCM_SIP | G2_SCM_PAS_SHUTDOWN,
++            G2_SCM_ONE_VALUE, G2_PAS_GPU, 0, 0, &sd_ans);
++    }
++    if (cb1_on && smmu) {
++        g2_wr(smmu, G2_SMMU_SMR(G2_CORE_SMR), 0u);
++        g2_wr(smmu, G2_SMMU_S2CR(G2_CORE_SMR), G2_SMMU_S2CR_IDLE);
++        g2_wr(smmu, cb1_off + G2_SMMU_CB_SCTLR, 0u);
++    }
++    printf("VENUS G2: teardown complete smmu_g1_ok=%u clear=0x%x/0x%x\n",
++        gx.smmu_faults_ok, gx.after_clear_sptprac, gx.after_clear_gx_gdsc);
++}
++#endif
+--- a/bsd/dev/venus_gpu/venus_gmu_worker.c
++++ b/bsd/dev/venus_gpu/venus_gmu_worker.c
+@@ -6,6 +6,7 @@
+ #include "venus_gmu_platform.h"
+ #ifndef V171_HOST_TEST
+ #include "venus_gpu_service.h"
++#include "venus_gpu_g2.h"
+ #endif
+ #ifdef V171_HOST_TEST
+ #include "v171_test_shim.h"
+@@ -226,7 +227,10 @@
+ #ifndef V171_HOST_TEST
+         unsigned g2_level=0;
+         (void)PE_parse_boot_argn("venusgpu",&g2_level,sizeof(g2_level));
+-        if(g2_level>=1u&&result==VG2_OK&&snapshot.stage==V169_ACK_OBSERVED&&
++        if(g2_level>=2u&&result==VG2_OK&&snapshot.stage==V169_ACK_OBSERVED&&
++            snapshot.startup_votes_complete){
++            venus_gpu_g2_run(ref,g2_level);
++        }else if(g2_level==1u&&result==VG2_OK&&snapshot.stage==V169_ACK_OBSERVED&&
+             snapshot.startup_votes_complete){
+             struct v197_gx_probe gx={0};
+             enum vg2_result gr=v169_g2_gx_probe(ref,&gx);
