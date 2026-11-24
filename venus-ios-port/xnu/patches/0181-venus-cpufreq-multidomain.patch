@@ -1,0 +1,133 @@
+--- a/bsd/dev/venus_cpufreq.c
++++ b/bsd/dev/venus_cpufreq.c
+@@ -134,33 +134,57 @@
+ #endif
+ 
+ static bool
+-vcf_run_once(void)
++vcf_check_extra_domain(unsigned domain)
+ {
+-    struct vcf_dt_shape dt;
+-    if (!vcf_dt_read(&dt) || !vcf_dt_exact(&dt)) {
+-        printf("VENUS CPUFREQ178: DT mismatch; no MMIO\n");
++    DTEntry cpu = NULL;
++    uint32_t dom[3] = {0, 0, 0};
++    if (domain == 1u) {
++        if (SecureDTLookupEntry(NULL, "/cpus/cpu@400", &cpu) != kSuccess &&
++            SecureDTLookupEntry(NULL, "/cpus/cpu4", &cpu) != kSuccess) return false;
++        return vcf_cpu(cpu, UINT64_C(0x400), dom) && dom[0] == 3u && dom[1] == 1u && dom[2] == 4u;
++    }
++    if (domain == 2u) {
++        if (SecureDTLookupEntry(NULL, "/cpus/cpu@700", &cpu) != kSuccess &&
++            SecureDTLookupEntry(NULL, "/cpus/cpu7", &cpu) != kSuccess) return false;
++        return vcf_cpu(cpu, UINT64_C(0x700), dom) && dom[0] == 3u && dom[1] == 2u && dom[2] == 4u;
++    }
++    return domain == 0u;
++}
++
++static bool
++vcf_run_domain(const struct vcf_dt_shape *dt, unsigned domain, bool readonly)
++{
++    if (domain >= 3u) return false;
++    if (domain > 0u && !vcf_check_extra_domain(domain)) {
++        printf("VENUS CPUFREQ181: domain%u DT mismatch; no MMIO\n", domain);
+         return false;
+     }
+ #ifdef VENUS_CPUFREQ_HOST_TEST
+-    vm_offset_t base = venus_cpufreq_test_map(VCF_DOMAIN0_PA, VCF_DOMAIN_BYTES);
++    vm_offset_t base = venus_cpufreq_test_map(dt->reg_pa[domain], dt->reg_size[domain]);
+ #else
+-    vm_offset_t base = ml_io_map((vm_offset_t)VCF_DOMAIN0_PA, VCF_DOMAIN_BYTES);
++    vm_offset_t base = ml_io_map((vm_offset_t)dt->reg_pa[domain], dt->reg_size[domain]);
+ #endif
+     if (!base) {
+-        printf("VENUS CPUFREQ178: domain0 map failed; no write\n");
++        printf("VENUS CPUFREQ178: domain%u map failed; no write\n", domain);
+         return false;
+     }
+     uint32_t lut[VCF_LUT_MAX];
+     for (unsigned i = 0; i < VCF_LUT_MAX; ++i) lut[i] = vcf_rd(base, VCF_LUT_OFFSET + i * VCF_LUT_ROW_BYTES);
+     struct vcf_plan plan;
+-    enum vcf_result result = vcf_plan(&dt, lut, VCF_LUT_MAX, 0u, &plan);
++    enum vcf_result result = vcf_plan(dt, lut, VCF_LUT_MAX, 0u, &plan);
+     if (result != VCF_OK) {
+-        printf("VENUS CPUFREQ178: LUT rejected result=%u; no write\n", result);
++        printf("VENUS CPUFREQ178: domain%u LUT rejected result=%u; no write\n", domain, result);
+         return false;
+     }
+-    printf("VENUS CPUFREQ178: domain0 levels scanned=40 selected=%u raw=%#x known_khz=%u core_count=%u\n",
+-        plan.lut_index, plan.raw_row, plan.known_khz, plan.core_count);
+-    vcf_wr(base, VCF_PERF_STATE, plan.lut_index); /* exactly one write */
++    printf("VENUS CPUFREQ178: domain%u levels scanned=40 selected=%u raw=%#x known_khz=%u core_count=%u\n",
++        domain, plan.lut_index, plan.raw_row, plan.known_khz, plan.core_count);
++    if (readonly) {
++        uint32_t cur_req = vcf_rd(base, VCF_PERF_STATE), cur_state = vcf_rd(base, VCF_DOMAIN_STATE);
++        printf("VENUS CPUFREQ181: domain%u readonly=1 cur_req=%u cur_state=%#x cur_ind=%u\n",
++            domain, cur_req, cur_state, cur_state & 0xffu);
++        return true;
++    }
++    vcf_wr(base, VCF_PERF_STATE, plan.lut_index); /* exactly one write per selected domain */
+ #ifdef VENUS_CPUFREQ_HOST_TEST
+     venus_cpufreq_test_delay_us(1000u);
+ #else
+@@ -168,27 +192,52 @@
+ #endif
+     uint32_t request = vcf_rd(base, VCF_PERF_STATE), state = vcf_rd(base, VCF_DOMAIN_STATE);
+     if (request != plan.lut_index || state == 0u || state == UINT32_MAX) {
+-        printf("VENUS CPUFREQ178: readback failed selected=%u request=%u state=%#x terminal=1\n",
+-            plan.lut_index, request, state);
++        printf("VENUS CPUFREQ178: domain%u readback failed selected=%u request=%u state=%#x terminal=1\n",
++            domain, plan.lut_index, request, state);
+         return false;
+     }
+-    printf("VENUS CPUFREQ178: readback=ok request=%u state_indicator=%u no_actual_hz_claim=1\n",
+-        request, state & 0xffu);
++    printf("VENUS CPUFREQ178: domain%u readback=ok request=%u state_indicator=%u no_actual_hz_claim=1\n",
++        domain, request, state & 0xffu);
+     return true;
+ }
+ 
++static bool
++vcf_run_once(uint32_t mask, bool readonly)
++{
++    struct vcf_dt_shape dt;
++    if (!vcf_dt_read(&dt) || !vcf_dt_exact(&dt)) {
++        printf("VENUS CPUFREQ178: DT mismatch; no MMIO\n");
++        return false;
++    }
++    bool all_ok = true;
++    for (unsigned d = 0; d < 3u; ++d) {
++        if ((mask & (1u << d)) == 0u) continue;
++        if (!vcf_run_domain(&dt, d, readonly)) {
++            all_ok = false;
++            if (!readonly) return false;
++        }
++    }
++    return all_ok;
++}
++
+ void
+ venus_cpufreq_init(void)
+ {
+-    uint32_t venus = 0, enabled = 0;
++    uint32_t venus = 0, enabled = 0, mask = 0;
+ #ifdef VENUS_CPUFREQ_HOST_TEST
+-    venus = venus_cpufreq_test_arg("venus"); enabled = venus_cpufreq_test_arg("venuscpufreq");
++    venus = venus_cpufreq_test_arg("venus");
++    enabled = venus_cpufreq_test_arg("venuscpufreq");
++    mask = venus_cpufreq_test_arg("venuscpufreq_mask");
+ #else
+     (void)PE_parse_boot_argn("venus", &venus, sizeof(venus));
+     (void)PE_parse_boot_argn("venuscpufreq", &enabled, sizeof(enabled));
++    (void)PE_parse_boot_argn("venuscpufreq_mask", &mask, sizeof(mask));
+ #endif
+-    if (venus != 1u || enabled != 1u || vcf_attempted || vcf_failed) return;
++    if (venus != 1u || (enabled != 1u && enabled != 2u) || vcf_attempted || vcf_failed) return;
++    bool readonly = (enabled == 2u);
++    if (mask == 0u) mask = readonly ? 7u : 1u;
++    if (mask > 7u) return;
+     vcf_attempted = true;
+-    if (!vcf_run_once()) vcf_failed = true;
++    if (!vcf_run_once(mask, readonly)) vcf_failed = true;
+ }
+ #endif

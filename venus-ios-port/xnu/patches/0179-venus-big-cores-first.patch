@@ -1,0 +1,166 @@
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -2046,6 +2046,44 @@
+ int sched_allow_rt_steal = 1;
+ int sched_backup_cpu_timeout_count = 5; /* The maximum number of 10us delays to wait before using a backup cpu */
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * (venus 0179, adapted from ios-apollo 0177) Non-Apple big.LITTLE CPUs run in
++ * one homogeneous SMP processor set: on SM8350 (venus) cores 0-3 (MPIDR
++ * 0x0..0x300) are Cortex-A55, 4-6 (0x400..0x600) are Cortex-A78, and 7 (0x700)
++ * is Cortex-X1. XNU defaults to lsb_first, which puts backboardd/SpringBoard
++ * and realtime threads onto slow A55 cores first.
++ *
++ * Opt-in only: SweetCPU::startAll populates sweet_little_cpus when venus=1 and
++ * venusbigfirst=1 (0 keeps XNU's default order). Threads at priority >= 31 or
++ * realtime take the highest-numbered idle big core first (X1 -> A78 -> A55);
++ * lower-priority background/utility threads take little cores first.
++ */
++extern uint64_t sweet_little_cpus;
++extern int sweet_fast_pri;
++uint64_t sweet_little_cpus;
++int sweet_fast_pri = BASEPRI_DEFAULT;
++
++static inline bool
++sweet_big_first(int pri)
++{
++	return sweet_little_cpus != 0 && pri >= sweet_fast_pri;
++}
++
++static inline int
++sweet_pick_cpu(cpumap_t map, int pri)
++{
++	if (sweet_little_cpus == 0) {
++		return lsb_first(map);
++	}
++	cpumap_t big = map & ~sweet_little_cpus, little = map & sweet_little_cpus;
++	if (pri >= sweet_fast_pri) {
++		return big != 0 ? bit_first(big) : lsb_first(map);
++	}
++	return little != 0 ? lsb_first(little) : lsb_first(map);
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ int sched_rt_n_backup_processors = SCHED_DEFAULT_BACKUP_PROCESSORS;
+ 
+ int
+@@ -5083,6 +5121,14 @@
+ 				 * idle processor. The platform layer had an opportunity to provide
+ 				 * the "least cost idle" processor above.
+ 				 */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++				if (sweet_big_first(thread->sched_pri) && bit_test(sweet_little_cpus, processor->cpu_id) &&
++				    (pset->cpu_state_map[PROCESSOR_IDLE] & pset->primary_map & pset->recommended_bitmask &
++				    ~sweet_little_cpus) != 0) {
++					processor = PROCESSOR_NULL;
++					break;
++				}
++#endif
+ 				if ((thread->sched_pri < BASEPRI_RTQUEUES) || processor_is_fast_track_candidate_for_realtime_thread(pset, processor)) {
+ 					return processor;
+ 				}
+@@ -5246,7 +5292,11 @@
+ 		/* there shouldn't be a pending AST if the processor is idle */
+ 		assert((idle_primary_map & pset->pending_AST_URGENT_cpu_mask) == 0);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		int cpuid = sweet_pick_cpu(idle_primary_map, thread->sched_pri);
++#else
+ 		int cpuid = lsb_first(idle_primary_map);
++#endif
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			return processor;
+@@ -8308,7 +8358,13 @@
+ 		primary_map = bit_ror64(primary_map, 1);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	cpumap_t sweet_idle_big = primary_map & pset->cpu_state_map[PROCESSOR_IDLE] & ~sweet_little_cpus;
++	int rotid = sweet_big_first(BASEPRI_RTQUEUES) && sweet_idle_big != 0 ? bit_first(sweet_idle_big) :
++	    sweet_pick_cpu(primary_map, BASEPRI_RTQUEUES);
++#else
+ 	int rotid = lsb_first(primary_map);
++#endif
+ 	if (rotid >= 0) {
+ 		int cpuid = avoid_cpu0 ? ((rotid + 1) & 63) : rotid;
+ 
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -288,6 +288,31 @@
+ 	}
+ 	IOLog("VENUS CPUSTAT: done pairs=%llu invalid=%llu reason=%s at=%llx\n",
+ 	    (unsigned long long)pairs, (unsigned long long)invalid, reason, (unsigned long long)mach_absolute_time());
++}
++
++/* Pure helper: classify SM8350/venus MPIDRs (Aff1 0..3 = A55, 4..7 = A78/X1). */
++static inline bool
++venus_bigfirst_compute_mask(const uint32_t *mpidrs, unsigned count,
++    uint64_t *little_out, unsigned *big_out)
++{
++	if (!mpidrs || !little_out || !big_out || count == 0u || count > 64u) {
++		return false;
++	}
++	uint64_t little = 0;
++	unsigned big = 0;
++	for (unsigned i = 0; i < count; i++) {
++		if (((mpidrs[i] >> 8) & 0xffu) < 4u) {
++			little |= 1ULL << i;
++		} else {
++			big++;
++		}
++	}
++	if (little == 0 || big == 0) {
++		return false;
++	}
++	*little_out = little;
++	*big_out = big;
++	return true;
+ }
+ 
+ #ifndef VENUS_CPU_STATS_HOST_TEST
+@@ -295,8 +320,35 @@
+  * Runs in the already-created CPU startup worker after its original snapshots.
+  * Relative 10 s sleeps, at most 30 windows and 300 s; never catches up. */
+ extern "C" void venus_cpu_top(char *out, size_t size, uint64_t window_abs);
++extern "C" uint64_t sweet_little_cpus;
+ 
+ static void
++venus_bigfirst_configure(const ml_topology_info_t *topology)
++{
++	uint32_t venus = 0, enabled = 0;
++	(void)PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	(void)PE_parse_boot_argn("venusbigfirst", &enabled, sizeof(enabled));
++	if (venus != 1u || enabled != 1u || !topology || topology->num_cpus == 0u ||
++	    topology->num_cpus > SWEET_SMP_MAX_CPUS) {
++		return;
++	}
++	uint32_t mpidrs[SWEET_SMP_MAX_CPUS];
++	for (unsigned i = 0; i < topology->num_cpus; i++) {
++		mpidrs[i] = topology->cpus[i].phys_id;
++	}
++	uint64_t little = 0;
++	unsigned big = 0;
++	if (venus_bigfirst_compute_mask(mpidrs, topology->num_cpus, &little, &big)) {
++		__atomic_store_n(&sweet_little_cpus, little, __ATOMIC_RELEASE);
++		IOLog("VENUS SCHED: big-cores-first enabled cpus=%u little_mask=0x%llx big_count=%u\n",
++		    topology->num_cpus, (unsigned long long)little, big);
++	} else {
++		IOLog("VENUS SCHED: big-cores-first skipped (homogeneous topology cpus=%u)\n",
++		    topology->num_cpus);
++	}
++}
++
++static void
+ venus_cpu_top_observe(void)
+ {
+ 	unsigned enabled = 0;
+@@ -613,6 +665,7 @@
+ 	ml_set_max_cpus(topology->max_cpu_id + 1);
+ 	IOLog("SWEET CPU: %u/%u CPUs initialized, SGI1 verified\n",
+ 	    topology->num_cpus, topology->num_cpus);
++	venus_bigfirst_configure(topology);
+ 	/* Observe actual per-CPU virtual-timer IRQs outside interrupt context.
+ 	 * Three bounded snapshots support SMP bring-up without periodic noise. */
+ 	static const unsigned int observation_delays_ms[] = {1000, 4000, 25000};
