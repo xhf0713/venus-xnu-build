@@ -1,0 +1,204 @@
+--- a/bsd/dev/venus_gpu/venus_gpu_service.h
++++ b/bsd/dev/venus_gpu/venus_gpu_service.h
+@@ -16,7 +16,7 @@
+ #define V173_ABI_VERSION 1u
+ #define V173_EXPECTED_STAGE 11u       /* V169_ACK_OBSERVED */
+ #define V173_EXPECTED_POWER_STATE 12u /* V161_READY */
+-#define V173_EXPECTED_P2_STATE 13u    /* VG2_P2_DONE */
++#define V173_EXPECTED_P2_STATE 14u    /* VG2_P2_ACK_OBSERVED */
+ #define V173_EXPECTED_ACK 0x30010008u
+ #define V173_GMU_VMA_COUNT 4u
+ #define V173_MAX_COMMAND_BYTES 0x10000u
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.h
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.h
+@@ -56,6 +56,16 @@
+  * only OK permits the worker to schedule or log outside its completed step.
+  * This is CPU scheduling advice, not hardware readiness or ownership. */
+ enum vg2_result v169_pacing_query(const struct v169_platform_ref *,uint32_t *delay_us);
++struct v197_gx_probe {
++    uint32_t stage; /* 0=not-run, 1=hfi-start, 2=oob-sent, 3=gx-on, 4=core-read, 5=oob-cleared */
++    uint32_t start_ack_words, start_ack_hdr, start_ack_ret, start_ack_err;
++    uint32_t before_sptprac, before_rpmh, before_gx_gdsc, before_gx_dom, before_pll0_mode, before_pll0_l;
++    uint32_t oob_intr, after_sptprac, after_rpmh, after_gx_gdsc, after_gx_dom, after_pll0_mode, after_pll0_l;
++    uint32_t after_clear_sptprac, after_clear_gx_gdsc;
++    uint32_t rbbm_status, rbbm_int0, rbbm_clk_cntl, cp_rb_base, gbif_halt_ack;
++    uint32_t smmu_faults_ok;
++};
++enum vg2_result v169_g2_gx_probe(const struct v169_platform_ref *, struct v197_gx_probe *);
+ /* Concrete private post-prepare producer used by164 only after authenticating
+  * its actual observation. No public set-ready/set-capability constructor.
+  * Copies/foreign/stale scope identities fail before peripheral access. */
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.c
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.c
+@@ -1181,3 +1181,140 @@
+     *delay_us=delay;
+     __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return VG2_OK;
+ }
++
++#ifdef V169_HOST_TEST
++enum vg2_result v169_g2_gx_probe(const struct v169_platform_ref *ref,struct v197_gx_probe *out)
++{
++    (void)ref;if(out)*out=(struct v197_gx_probe){0};return VG2_DISABLED;
++}
++#else
++struct v197_hfi_vis_ctx {
++    const struct v169_token *token;
++    uint64_t end;
++};
++static bool g2_vis_mem(void *context,const volatile void *address,size_t bytes)
++{
++    const struct v197_hfi_vis_ctx *c=context;
++    return c&&p2_memory_visibility(&owner,c->token,address,bytes,c->end);
++}
++static bool g2_vis_bar(void *context)
++{
++    const struct v197_hfi_vis_ctx *c=context;
++    return c&&p2_publish(&owner,c->token,c->end);
++}
++static __attribute__((noinline)) uint32_t g2_core_r32(vm_offset_t base,uint32_t off)
++{
++    uint32_t v;
++    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(base + off) : "memory");
++    __asm__ volatile("dmb oshld":::"memory");
++    return v;
++}
++static vm_offset_t g2_gpu_va;
++enum vg2_result v169_g2_gx_probe(const struct v169_platform_ref *ref,struct v197_gx_probe *out)
++{
++    if(out)*out=(struct v197_gx_probe){0};
++    if(!out||ref!=&platform_ref)return VG2_ARGUMENT;
++    unsigned unlocked=0;
++    if(!__atomic_compare_exchange_n(&owner.api_lock,&unlocked,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return VG2_AGAIN;
++    if(owner.stage!=V169_ACK_OBSERVED||!owner.p2.startup_votes_complete||
++        owner.p2.state!=VG2_P2_ACK_OBSERVED||stopped()!=VG2_OK||
++        owner.active_root||owner.active_child||owner.release_failed){
++        __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return VG2_STATE;
++    }
++    uint64_t now=0;
++    if(!clock_us(NULL,&now)||now>UINT64_MAX-500000u){
++        __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return VG2_CLOCK;
++    }
++    uint64_t end=now+500000u;
++    uint32_t caps=V161_QMP|V161_SHARED_RPMH|V161_CX|V161_CLOCKS|V161_PARENT_PIN|V161_CM3|V161_RDPM_CX|
++        V161_GBIF|V161_IRQ_OWNER|V161_PDC_RSCC;
++    struct v169_token *t=NULL;
++    enum vg2_result r=root_acquire(TOKEN_P2,caps,true,end,&t);
++    if(r!=VG2_OK){__atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return r;}
++
++    /* Snapshot before HFI START + OOB GPU_SET */
++    (void)raw_read(t,WORD(0x1f8d0u),&out->before_sptprac,end);
++    (void)raw_read(t,WORD(0x1f8ecu),&out->before_rpmh,end);
++    (void)raw_read(t,CC+0x100cu,&out->before_gx_gdsc,end);
++    (void)raw_read(t,CC+0x158cu,&out->before_gx_dom,end);
++    (void)raw_read(t,CC+0x000u,&out->before_pll0_mode,end);
++    (void)raw_read(t,CC+0x004u,&out->before_pll0_l,end);
++
++    /* 1. Send HFI_H2F_MSG_START (id=10, 1 word) through live G1 HFI queue */
++    struct v197_hfi_vis_ctx vctx={t,end};
++    struct vg2_hfi hfi=owner.p2.hfi;
++    hfi.visibility=(struct vg2_visibility){&vctx,g2_vis_mem,g2_vis_mem,g2_vis_bar,g2_vis_bar};
++    if(!owner.p2.sequence.next||owner.p2.sequence.next>4095u){r=VG2_LIMIT;goto out_release;}
++    uint32_t req=vg2_hfi_header(10u,1u,0u,owner.p2.sequence.next++);
++    r=vg2_hfi_enqueue(&hfi,&req,1u);
++    if(r!=VG2_OK)goto out_release;
++    if(!raw_write(t,WORD(0x1f994u),1u,end)){r=VG2_IO;goto out_release;}
++    out->stage=1u;
++    bool start_acked=false;
++    for(unsigned i=0;i<500u;i++){
++        uint32_t pkt[19];size_t n=0;
++        enum vg2_result dq=vg2_hfi_dequeue(&hfi,1u,pkt,19u,&n);
++        if(dq==VG2_EMPTY){delay(100);continue;}
++        if(dq!=VG2_OK){r=dq;goto out_release;}
++        out->start_ack_words=(uint32_t)n;
++        out->start_ack_hdr=n>0u?pkt[0]:0u;
++        out->start_ack_ret=n>1u?pkt[1]:0u;
++        out->start_ack_err=n>2u?pkt[2]:0u;
++        if(n>=3u&&((pkt[0]>>8)&0xffu)==n&&((pkt[0]>>16)&0xfu)==VG2_HFI_ACK_TYPE&&pkt[1]==req){
++            if(pkt[2]!=0u){r=VG2_REMOTE_ERROR;goto out_release;}
++            start_acked=true;break;
++        }
++    }
++    if(!start_acked){r=VG2_TIMEOUT;goto out_release;}
++
++    /* 2. OOB GPU_SET (non-legacy A660: set=bit30, ack=bit31, clear=bit31) */
++    if(!raw_write(t,WORD(0x1f994u),1u<<30,end)){r=VG2_IO;goto out_release;}
++    out->stage=2u;
++    uint32_t intr=0;
++    for(unsigned i=0;i<500u;i++){
++        if(!raw_read(t,WORD(0x1f992u),&intr,end)){r=VG2_IO;goto out_release;}
++        if(intr&(1u<<31))break;
++        delay(100);
++    }
++    out->oob_intr=intr;
++    (void)raw_write(t,WORD(0x1f991u),1u<<31,end);
++    (void)raw_read(t,WORD(0x1f8d0u),&out->after_sptprac,end);
++    (void)raw_read(t,WORD(0x1f8ecu),&out->after_rpmh,end);
++    (void)raw_read(t,CC+0x100cu,&out->after_gx_gdsc,end);
++    (void)raw_read(t,CC+0x158cu,&out->after_gx_dom,end);
++    (void)raw_read(t,CC+0x000u,&out->after_pll0_mode,end);
++    (void)raw_read(t,CC+0x004u,&out->after_pll0_l,end);
++
++    if(!(intr&(1u<<31))||(out->after_sptprac&0xc0u)!=0u){
++        (void)raw_write(t,WORD(0x1f994u),1u<<31,end);
++        r=VG2_TIMEOUT;goto out_release;
++    }
++    out->stage=3u;
++
++    /* 3. Safe read-only 3D core MMIO probe (0x03d00000, size 0x40000) */
++    if(!g2_gpu_va)g2_gpu_va=ml_io_map((vm_offset_t)0x03d00000u,0x40000u);
++    if(!g2_gpu_va){
++        (void)raw_write(t,WORD(0x1f994u),1u<<31,end);
++        r=VG2_MISSING;goto out_release;
++    }
++    out->rbbm_status=g2_core_r32(g2_gpu_va,4u*0x0210u);
++    out->rbbm_int0=g2_core_r32(g2_gpu_va,4u*0x0201u);
++    out->rbbm_clk_cntl=g2_core_r32(g2_gpu_va,4u*0x00aeu);
++    out->cp_rb_base=g2_core_r32(g2_gpu_va,4u*0x0800u);
++    out->gbif_halt_ack=g2_core_r32(g2_gpu_va,4u*0x3c46u);
++    out->stage=4u;
++
++    /* 4. Release OOB GPU_SET cleanly and verify zero SMMU faults */
++    (void)raw_write(t,WORD(0x1f994u),1u<<31,end);
++    delay(1000);
++    (void)raw_read(t,WORD(0x1f8d0u),&out->after_clear_sptprac,end);
++    (void)raw_read(t,CC+0x100cu,&out->after_clear_gx_gdsc,end);
++    out->smmu_faults_ok=(v165_fault_query(t->mapping,&owner.faults,end)==VG2_OK)?1u:0u;
++    out->stage=5u;
++    r=VG2_OK;
++out_release:
++    (void)release_token(t);
++    __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);
++    return r;
++}
++#endif
+--- a/bsd/dev/venus_gpu/venus_gmu_worker.c
++++ b/bsd/dev/venus_gpu/venus_gmu_worker.c
+@@ -223,6 +223,28 @@
+         if(result==VG2_OK&&(snapshot.stage!=V169_ACK_OBSERVED||
+             !snapshot.firmware_init_observed||!snapshot.fresh_version_ack||!snapshot.ack_version))result=VG2_STATE;
+         report(&snapshot,result,steps);
++#ifndef V171_HOST_TEST
++        unsigned g2_level=0;
++        (void)PE_parse_boot_argn("venusgpu",&g2_level,sizeof(g2_level));
++        if(g2_level>=1u&&result==VG2_OK&&snapshot.stage==V169_ACK_OBSERVED&&
++            snapshot.startup_votes_complete){
++            struct v197_gx_probe gx={0};
++            enum vg2_result gr=v169_g2_gx_probe(ref,&gx);
++            printf("VENUS G2: gx result=%s stage=%u start_ack=%u/0x%x/0x%x/0x%x oob=0x%x smmu_ok=%u\n",
++                vg2_result_name(gr),gx.stage,gx.start_ack_words,gx.start_ack_hdr,
++                gx.start_ack_ret,gx.start_ack_err,gx.oob_intr,gx.smmu_faults_ok);
++            printf("VENUS G2: gx before sptprac=0x%x rpmh=0x%x gdsc=0x%x dom=0x%x pll0=0x%x/0x%x\n",
++                gx.before_sptprac,gx.before_rpmh,gx.before_gx_gdsc,gx.before_gx_dom,
++                gx.before_pll0_mode,gx.before_pll0_l);
++            printf("VENUS G2: gx after  sptprac=0x%x rpmh=0x%x gdsc=0x%x dom=0x%x pll0=0x%x/0x%x (%u MHz) clear=0x%x/0x%x\n",
++                gx.after_sptprac,gx.after_rpmh,gx.after_gx_gdsc,gx.after_gx_dom,
++                gx.after_pll0_mode,gx.after_pll0_l,(gx.after_pll0_l&0xffffu)*192u/10u,
++                gx.after_clear_sptprac,gx.after_clear_gx_gdsc);
++            if(gx.stage>=4u)
++                printf("VENUS G2: core rbbm_status=0x%x rbbm_int0=0x%x clk_cntl=0x%x cp_rb_base=0x%x gbif_ack=0x%x\n",
++                    gx.rbbm_status,gx.rbbm_int0,gx.rbbm_clk_cntl,gx.cp_rb_base,gx.gbif_halt_ack);
++        }
++#endif
+     }
+ done:
+     (void)thread_terminate(current_thread());
