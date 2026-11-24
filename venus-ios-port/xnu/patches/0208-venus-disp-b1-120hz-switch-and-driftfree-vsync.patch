@@ -1,0 +1,747 @@
+diff --git a/bsd/dev/venus_disp.c b/bsd/dev/venus_disp.c
+index 8f67429..053625d 100644
+--- a/bsd/dev/venus_disp.c
++++ b/bsd/dev/venus_disp.c
+@@ -1,21 +1,22 @@
+ /*
+- * venus_disp.c - SM8350 (Xiaomi Mi 11 / venus) display DPU/DSI diagnostics.
++ * venus_disp.c - SM8350 (Xiaomi Mi 11 / venus) display DPU/DSI diagnostics
++ *                and Step B1 real-hardware 120 Hz Samsung E4 panel switch.
+  *
+- * Step B0 (venusdisp=1: DISP_CC + MDSS/MDP/clocked-SSPP/CTL/INTF1+TEAR/DSI0):
+- * strictly read-only live register probe running on a delayed kernel thread
+- * with tsleep() checkpoints.
++ * Boot-arg venusdisp:
++ *   0 (default): off
++ *   1: read-only DISP_CC + MDSS/MDP + force-clocked VIG0/VIG1 + CTL0..5 + INTF1/TEAR1
++ *   2: + read-only DSI0
++ *   3: + Step B1 Samsung E4 K2_0A_MP 120 Hz MIPI DCS switch over DSI0 LP DMA
++ *        + TEAR1 120 Hz VSync update (0x180064 -> 0x180032) + 100 ms fcnt verification
+  *
+- * Base-address convention (verified against Mi 11 live DTB + upstream Linux
+- * dpu_7_0_sm8350.h):
+- *   - VENUS_MDSS_PA = 0x0ae00000
+- *   - MDP_TOP       = VENUS_MDSS_PA + 0x01000 (clk_status 0x2b0..0x2c8 live here)
+- *   - SSPP VIG0/1   = VENUS_MDSS_PA + 0x05000 / 0x07000 (qcom,sde-sspp-off is rel MDSS!)
+- *   - CTL0..5       = VENUS_MDSS_PA + 0x16000..0x1b000  (qcom,sde-ctl-off is rel MDSS!)
+- *   - INTF_1 (DSI0) = VENUS_MDSS_PA + 0x36000           (dsi_ctrl0 mdp_intf_base = 0xae36000!)
+- *   - INTF_1 TEAR   = INTF_1 + 0x280..0x2b4             (INTF_TEAR_* inside INTF_1)
+- *   - DSI0          = 0x0ae94000                        (16 KiB aligned)
+- *
+- * Default OFF (venusdisp=0).
++ * Base-address convention (real-hardware verified in B0-v6):
++ *   - VENUS_DISPCC_PA = 0x0af00000 (GDSC @ +0x3000)
++ *   - VENUS_MDSS_PA   = 0x0ae00000 (MDSS_TOP @ +0x0000, MDP_TOP @ +0x1000)
++ *   - SSPP VIG0/1     = MDSS + 0x05000 / 0x07000 (clk_ctrl @ MDP + 0x2ac/0x2b4, clk_stat @ 0x2b0/0x2b8)
++ *   - CTL0..5         = MDSS + 0x16000..0x1b000
++ *   - INTF_1 + TEAR1  = MDSS + 0x36000 (TEAR @ +0x280..0x2b4)
++ *   - DSI0 (v2.5.0)   = 0x0ae94000 (6G_HW_VERSION @ +0x000, CTRL..CLK_STATUS shifted +0x004)
++ *   - cont_splash cmd = 0xe4cf0000 (inside cont_splash_region [0xe2a00000, 0xe4d00000), 16 KiB aligned)
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -42,21 +43,47 @@ extern void delay(int usec);
+ extern int hz;
+ 
+ #define VENUS_DISPCC_PA         0x0af00000UL
+-#define VENUS_DISPCC_SIZE       0x00010000UL    /* 64 KiB, covers GDSC @ +0x3000 */
++#define VENUS_DISPCC_SIZE       0x00010000UL
+ 
+ #define VENUS_MDSS_PA           0x0ae00000UL
+-#define VENUS_MDSS_SIZE         0x00084000UL    /* 16 KiB aligned */
++#define VENUS_MDSS_SIZE         0x00084000UL
+ #define VENUS_MDP_OFF           0x00001000UL
+ 
+-#define VENUS_DSI0_PA           0x0ae94000UL    /* 16 KiB aligned; DSI0 at +0x0 */
++#define VENUS_DSI0_PA           0x0ae94000UL
+ #define VENUS_DSI0_SIZE         0x00004000UL
+ 
++/* Tail scratch page inside cont_splash_region [0xe2a00000, 0xe4d00000), >17 MiB past FB */
++#define VENUS_DSI_CMD_PA        0xe4cf0000UL
++#define VENUS_DSI_CMD_SIZE      0x00004000UL
++
++/* Exact Samsung E4 K2_0A_MP timing@0 (120 Hz) 8-command LP DCS burst from Mi 11 live DTB */
++static const uint8_t venus_k2_120hz_burst[48] = {
++	0x60, 0x08, 0x15, 0x00,                         /* DCS short: 60 08 (120 Hz) */
++	0x03, 0x00, 0x39, 0x40, 0xf0, 0x5a, 0x5a, 0xff, /* DCS long:  f0 5a 5a (unlock L2) */
++	0x03, 0x00, 0x39, 0x40, 0xfc, 0x5a, 0x5a, 0xff, /* DCS long:  fc 5a 5a (unlock L3) */
++	0xb0, 0x55, 0x15, 0x00,                         /* DCS short: b0 55 */
++	0xd1, 0x0e, 0x15, 0x00,                         /* DCS short: d1 0e */
++	0xf7, 0x07, 0x15, 0x00,                         /* DCS short: f7 07 (apply) */
++	0x03, 0x00, 0x39, 0x40, 0xfc, 0xa5, 0xa5, 0xff, /* DCS long:  fc a5 a5 (lock L3) */
++	0x03, 0x00, 0x39, 0xc0, 0xf0, 0xa5, 0xa5, 0xff, /* DCS long:  f0 a5 a5 (lock L2, LAST) */
++};
++
+ static int vdisp_chan;
+ 
+ static inline uint32_t
+ vdisp_rd(vm_offset_t base, uint32_t off)
+ {
+-	return *(volatile uint32_t *)(base + off);
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++vdisp_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
+ static void
+@@ -65,6 +92,117 @@ vdisp_sleep_sec(int secs)
+ 	(void)tsleep(&vdisp_chan, PZERO, "vdisp", hz * secs);
+ }
+ 
++static void
++venus_disp_switch_120hz(vm_offset_t mdss, vm_offset_t dsi)
++{
++	const uint32_t ib = 0x36000u;
++
++	uint32_t fpre0 = vdisp_rd(mdss, ib + 0x0ac);
++	delay(100000);
++	uint32_t fpre1 = vdisp_rd(mdss, ib + 0x0ac);
++	printf("VENUS DISP B1: pre-120Hz fcnt_100ms=%u->%u (+%u frames, ~%u Hz)\n",
++	    fpre0, fpre1, fpre1 - fpre0, (fpre1 - fpre0) * 10u);
++
++	/* Stage 48-byte embedded LP DCS burst into cont_splash tail scratch page (non-cached IO map) */
++	vm_offset_t cmd_va = ml_io_map_unmappable(VENUS_DSI_CMD_PA, VENUS_DSI_CMD_SIZE, VM_WIMG_IO);
++	if (!cmd_va) {
++		printf("VENUS DISP B1: failed to map cmd scratch 0x%lx\n", VENUS_DSI_CMD_PA);
++		return;
++	}
++	const uint32_t *src32 = (const uint32_t *)venus_k2_120hz_burst;
++	for (uint32_t i = 0; i < sizeof(venus_k2_120hz_burst) / 4u; i++) {
++		vdisp_wr(cmd_va, i * 4u, src32[i]);
++	}
++	uint32_t rb0 = vdisp_rd(cmd_va, 0);
++	uint32_t rb_last = vdisp_rd(cmd_va, sizeof(venus_k2_120hz_burst) - 4u);
++	ml_io_unmap(cmd_va, VENUS_DSI_CMD_SIZE);
++	if (rb0 != src32[0] || rb_last != src32[sizeof(venus_k2_120hz_burst) / 4u - 1u]) {
++		printf("VENUS DISP B1: cmd scratch readback mismatch 0x%x/0x%x\n", rb0, rb_last);
++		return;
++	}
++
++	uint32_t orig_aref = vdisp_rd(mdss, ib + 0x2b4);
++	uint32_t orig_trig = vdisp_rd(dsi, 0x084);
++	uint32_t orig_dma  = vdisp_rd(dsi, 0x03c);
++	uint32_t orig_intr = vdisp_rd(dsi, 0x110);
++
++	/* Pause hardware AUTOREFRESH so DSI0 finishes current frame cleanly */
++	vdisp_wr(mdss, ib + 0x2b4, 0u);
++	uint32_t idle_us = 0;
++	uint32_t st0 = 0;
++	for (; idle_us < 30000u; idle_us += 50u) {
++		st0 = vdisp_rd(dsi, 0x008);
++		if ((st0 & 0x17u) == 0u) {
++			break;
++		}
++		delay(50);
++	}
++	if ((st0 & 0x17u) != 0u) {
++		vdisp_wr(mdss, ib + 0x2b4, orig_aref);
++		printf("VENUS DISP B1: DSI0 busy timeout st0=0x%x after %u us; restored aref=0x%x\n",
++		    st0, idle_us, orig_aref);
++		return;
++	}
++
++	/* Trigger embedded LP-mode Command DMA (TRIGGER_SW = 4) */
++	vdisp_wr(dsi, 0x084, (orig_trig & ~0x7u) | 0x4u);
++	vdisp_wr(dsi, 0x03c, 0x14000000u); /* EMBEDDED_MODE | LOW_POWER */
++	vdisp_wr(dsi, 0x110, (orig_intr & 0xaaaaaaaaU) | 0x1u); /* clear CMD_DMA_DONE */
++	vdisp_wr(dsi, 0x048, (uint32_t)VENUS_DSI_CMD_PA);
++	vdisp_wr(dsi, 0x04c, (uint32_t)sizeof(venus_k2_120hz_burst));
++	vdisp_wr(dsi, 0x090, 0x1u); /* TRIG_DMA */
++
++	uint32_t tx_us = 0;
++	uint32_t intr_after = 0;
++	bool dma_done = false;
++	for (; tx_us < 30000u; tx_us += 10u) {
++		intr_after = vdisp_rd(dsi, 0x110);
++		if (intr_after & 0x1u) {
++			dma_done = true;
++			break;
++		}
++		delay(10);
++	}
++	uint32_t st0_after = vdisp_rd(dsi, 0x008);
++	uint32_t fstat_after = vdisp_rd(dsi, 0x00c);
++	uint32_t ack_err = vdisp_rd(dsi, 0x068);
++	uint32_t dma_base_rb = vdisp_rd(dsi, 0x048);
++	uint32_t dma_len_rb = vdisp_rd(dsi, 0x04c);
++
++	/* Clear CMD_DMA_DONE and restore trigger/dma control */
++	vdisp_wr(dsi, 0x110, (orig_intr & 0xaaaaaaaaU) | 0x1u);
++	vdisp_wr(dsi, 0x084, orig_trig);
++	vdisp_wr(dsi, 0x03c, orig_dma);
++
++	if (!dma_done) {
++		vdisp_wr(mdss, ib + 0x2b4, orig_aref);
++		printf("VENUS DISP B1: DMA timeout tx_us=%u orig_trig=0x%x intr=0x%x->0x%x st0=0x%x fstat=0x%x ack=0x%x base=0x%x len=%u; restored 60Hz\n",
++		    tx_us, orig_trig, orig_intr, intr_after, st0_after, fstat_after, ack_err, dma_base_rb, dma_len_rb);
++		return;
++	}
++
++	/*
++	 * Update TEAR1 VSYNC_COUNT for 120 Hz:
++	 * 19.2 MHz / (120 Hz * 3200 lines) = 50 (0x32), preserving VSYNC_IN_EN|VSYNC_COUNT_EN (0x180000).
++	 */
++	vdisp_wr(mdss, ib + 0x284, 0u);
++	vdisp_wr(mdss, ib + 0x288, 0x00180032u);
++	vdisp_wr(mdss, ib + 0x284, 1u);
++	vdisp_wr(mdss, ib + 0x2b4, orig_aref);
++
++	/* Let Samsung E4 LTPS settle for 60 ms, then measure real hardware 100 ms frame count */
++	delay(60000);
++	uint32_t fpost0 = vdisp_rd(mdss, ib + 0x0ac);
++	uint32_t ic0    = vdisp_rd(mdss, ib + 0x298);
++	delay(100000);
++	uint32_t fpost1 = vdisp_rd(mdss, ib + 0x0ac);
++	uint32_t ic1    = vdisp_rd(mdss, ib + 0x298);
++	uint32_t vsync_rb = vdisp_rd(mdss, ib + 0x288);
++	printf("VENUS DISP B1: 120Hz SWITCH dma_done=1 idle_us=%u tx_us=%u orig_trig=0x%x fstat=0x%x ack=0x%x vsync=0x%x fcnt_100ms=%u->%u (+%u frames, ~%u Hz) icnt=0x%x->0x%x\n",
++	    idle_us, tx_us, orig_trig, fstat_after, ack_err, vsync_rb,
++	    fpost0, fpost1, fpost1 - fpost0, (fpost1 - fpost0) * 10u, ic0, ic1);
++}
++
+ static void
+ venus_disp_worker(void *arg, wait_result_t wr)
+ {
+@@ -72,9 +210,8 @@ venus_disp_worker(void *arg, wait_result_t wr)
+ 	vm_offset_t dispcc = 0, mdss = 0, dsi = 0;
+ 
+ 	(void)wr;
+-	vdisp_sleep_sec(6);
+-	printf("VENUS DISP B0: step=0 mode=%u mapping DISP_CC 0x%lx\n", mode, VENUS_DISPCC_PA);
+ 	vdisp_sleep_sec(4);
++	printf("VENUS DISP B0: step=0 mode=%u mapping DISP_CC 0x%lx\n", mode, VENUS_DISPCC_PA);
+ 
+ 	dispcc = ml_io_map_unmappable(VENUS_DISPCC_PA, VENUS_DISPCC_SIZE, VM_WIMG_IO);
+ 	if (!dispcc) {
+@@ -87,7 +224,6 @@ venus_disp_worker(void *arg, wait_result_t wr)
+ 	ml_io_unmap(dispcc, VENUS_DISPCC_SIZE);
+ 	printf("VENUS DISP B0: step=1 dispcc mdss_gdsc=0x%x cfg=0x%x pwr_on=%u\n",
+ 	    gdsc, gdsc_cfg, (gdsc >> 31) & 1u);
+-	vdisp_sleep_sec(4);
+ 
+ 	if (!(gdsc & 0x80000000u)) {
+ 		printf("VENUS DISP B0: MDSS GDSC off, stopping safely\n");
+@@ -107,121 +243,82 @@ venus_disp_worker(void *arg, wait_result_t wr)
+ 	uint32_t mdp_ver  = vdisp_rd(mdss, VENUS_MDP_OFF + 0x0000);
+ 	uint32_t cs0 = vdisp_rd(mdss, VENUS_MDP_OFF + 0x2b0);
+ 	uint32_t cs1 = vdisp_rd(mdss, VENUS_MDP_OFF + 0x2b8);
+-	uint32_t cs2 = vdisp_rd(mdss, VENUS_MDP_OFF + 0x2c0);
+-	uint32_t cs3 = vdisp_rd(mdss, VENUS_MDP_OFF + 0x2c8);
+-	printf("VENUS DISP B0: step=2 mdss_ver=0x%x mdss_isr=0x%x mdp_ver=0x%x clk_stat=0x%x/0x%x/0x%x/0x%x\n",
+-	    mdss_ver, mdss_isr, mdp_ver, cs0, cs1, cs2, cs3);
+-	vdisp_sleep_sec(4);
++	printf("VENUS DISP B0: step=2 mdss_ver=0x%x mdss_isr=0x%x mdp_ver=0x%x clk_stat=0x%x/0x%x\n",
++	    mdss_ver, mdss_isr, mdp_ver, cs0, cs1);
+ 
+ 	/*
+-	 * Probe ONLY SSPPs whose exact Mi 11 live DTB clk_status bit is 1.
+-	 * Offsets in qcom,sde-sspp-off are directly relative to MDSS base 0x0ae00000!
++	 * Temporarily force-clock VIG0 (0x2ac bit 0) and VIG1 (0x2b4 bit 0) so we can
++	 * read their exact SRC0_ADDR / stride / split-layer geometry even during DSI
++	 * command-mode idle blanking, then restore dynamic clock gating immediately.
+ 	 */
+-	static const struct {
+-		const char *name;
+-		uint32_t mdss_off;
+-		uint32_t clk_reg;
+-		uint32_t clk_bit;
+-	} sspps[] = {
+-		{ "VIG0", 0x05000, 0x2b0, 0 },
+-		{ "VIG1", 0x07000, 0x2b8, 0 },
+-		{ "VIG2", 0x09000, 0x2c0, 0 },
+-		{ "VIG3", 0x0b000, 0x2c8, 0 },
+-		{ "DMA0", 0x25000, 0x2b0, 12 },
+-		{ "DMA1", 0x27000, 0x2b8, 12 },
+-		{ "DMA2", 0x29000, 0x2c8, 12 },
+-		{ "DMA3", 0x2b000, 0x2c8, 14 },
+-	};
+-	for (unsigned i = 0; i < sizeof(sspps) / sizeof(sspps[0]); i++) {
+-		uint32_t cstat = vdisp_rd(mdss, VENUS_MDP_OFF + sspps[i].clk_reg);
+-		if (!(cstat & (1u << sspps[i].clk_bit))) {
+-			continue;
++	{
++		uint32_t cc0 = vdisp_rd(mdss, VENUS_MDP_OFF + 0x2ac);
++		uint32_t cc1 = vdisp_rd(mdss, VENUS_MDP_OFF + 0x2b4);
++		vdisp_wr(mdss, VENUS_MDP_OFF + 0x2ac, cc0 | 1u);
++		vdisp_wr(mdss, VENUS_MDP_OFF + 0x2b4, cc1 | 1u);
++		for (unsigned t = 0; t < 200u; t++) {
++			if ((vdisp_rd(mdss, VENUS_MDP_OFF + 0x2b0) & 1u) &&
++			    (vdisp_rd(mdss, VENUS_MDP_OFF + 0x2b8) & 1u)) {
++				break;
++			}
++			delay(10);
+ 		}
+-		uint32_t b = sspps[i].mdss_off;
+-		uint32_t src_sz   = vdisp_rd(mdss, b + 0x00);
+-		uint32_t src_xy   = vdisp_rd(mdss, b + 0x08);
+-		uint32_t out_sz   = vdisp_rd(mdss, b + 0x0c);
+-		uint32_t out_xy   = vdisp_rd(mdss, b + 0x10);
+-		uint32_t addr0    = vdisp_rd(mdss, b + 0x14);
+-		uint32_t stride0  = vdisp_rd(mdss, b + 0x24);
+-		uint32_t fmt      = vdisp_rd(mdss, b + 0x30);
+-		uint32_t unpack   = vdisp_rd(mdss, b + 0x34);
+-		uint32_t op_mode  = vdisp_rd(mdss, b + 0x38);
+-		uint32_t sw_stat  = vdisp_rd(mdss, b + 0x70);
+-		printf("VENUS DISP B0: step=3 %s src=0x%x xy=0x%x out=0x%x oxy=0x%x addr0=0x%x stride=0x%x fmt=0x%x unp=0x%x op=0x%x sw=0x%x\n",
+-		    sspps[i].name, src_sz, src_xy, out_sz, out_xy, addr0, stride0, fmt, unpack, op_mode, sw_stat);
+-	}
+-	vdisp_sleep_sec(4);
+-
+-	/* Probe all 6 CTL blocks (qcom,sde-ctl-off: 0x16000..0x1b000 rel MDSS base 0x0ae00000) */
+-	for (unsigned i = 0; i < 6; i++) {
+-		uint32_t b = 0x16000u + i * 0x1000u;
+-		uint32_t layer0   = vdisp_rd(mdss, b + 0x00);
+-		uint32_t layer1   = vdisp_rd(mdss, b + 0x04);
+-		uint32_t top      = vdisp_rd(mdss, b + 0x14);
+-		uint32_t flush    = vdisp_rd(mdss, b + 0x18);
+-		uint32_t merge3d  = vdisp_rd(mdss, b + 0xe4);
+-		uint32_t dsc_act  = vdisp_rd(mdss, b + 0xe8);
+-		uint32_t intf_act = vdisp_rd(mdss, b + 0xf4);
+-		uint32_t fetch    = vdisp_rd(mdss, b + 0xfc);
+-		if (top || layer0 || layer1 || intf_act || fetch || dsc_act || merge3d) {
+-			printf("VENUS DISP B0: step=4 CTL%u top=0x%x l0=0x%x l1=0x%x flush=0x%x m3d=0x%x dsc=0x%x intf=0x%x fetch=0x%x\n",
+-			    i, top, layer0, layer1, flush, merge3d, dsc_act, intf_act, fetch);
++		static const struct {
++			const char *name;
++			uint32_t mdss_off;
++			uint32_t clk_reg;
++		} vigs[2] = {
++			{ "VIG0", 0x05000u, 0x2b0u },
++			{ "VIG1", 0x07000u, 0x2b8u },
++		};
++		for (unsigned i = 0; i < 2u; i++) {
++			if (!(vdisp_rd(mdss, VENUS_MDP_OFF + vigs[i].clk_reg) & 1u)) {
++				printf("VENUS DISP B0: step=3 %s still unclocked\n", vigs[i].name);
++				continue;
++			}
++			uint32_t b = vigs[i].mdss_off;
++			uint32_t src_sz  = vdisp_rd(mdss, b + 0x00);
++			uint32_t src_xy  = vdisp_rd(mdss, b + 0x08);
++			uint32_t out_sz  = vdisp_rd(mdss, b + 0x0c);
++			uint32_t out_xy  = vdisp_rd(mdss, b + 0x10);
++			uint32_t addr0   = vdisp_rd(mdss, b + 0x14);
++			uint32_t stride0 = vdisp_rd(mdss, b + 0x24);
++			uint32_t fmt     = vdisp_rd(mdss, b + 0x30);
++			uint32_t unpack  = vdisp_rd(mdss, b + 0x34);
++			uint32_t op_mode = vdisp_rd(mdss, b + 0x38);
++			uint32_t sw_stat = vdisp_rd(mdss, b + 0x70);
++			printf("VENUS DISP B0: step=3 %s src=0x%x xy=0x%x out=0x%x oxy=0x%x addr0=0x%x stride=0x%x fmt=0x%x unp=0x%x op=0x%x sw=0x%x\n",
++			    vigs[i].name, src_sz, src_xy, out_sz, out_xy, addr0, stride0, fmt, unpack, op_mode, sw_stat);
+ 		}
++		vdisp_wr(mdss, VENUS_MDP_OFF + 0x2ac, cc0);
++		vdisp_wr(mdss, VENUS_MDP_OFF + 0x2b4, cc1);
+ 	}
+-	vdisp_sleep_sec(4);
+ 
+-	/* Probe INTF_1 (DSI0) + INTF_TEAR_* (0x36000 rel MDSS base = 0x0ae36000) */
++	/* Print active CTL0 state */
+ 	{
+-		uint32_t ib = 0x36000u;
+-		uint32_t ten    = vdisp_rd(mdss, ib + 0x000);
+-		uint32_t trig   = vdisp_rd(mdss, ib + 0x084);
+-		uint32_t pfmt   = vdisp_rd(mdss, ib + 0x090);
+-		uint32_t flen   = vdisp_rd(mdss, ib + 0x0a8);
+-		uint32_t fcnt0  = vdisp_rd(mdss, ib + 0x0ac);
+-		uint32_t lcnt0  = vdisp_rd(mdss, ib + 0x0b0);
+-		uint32_t istat  = vdisp_rd(mdss, ib + 0x26c);
+-		uint32_t vsel   = vdisp_rd(mdss, ib + 0x280);
+-		uint32_t te_en  = vdisp_rd(mdss, ib + 0x284);
+-		uint32_t vsync  = vdisp_rd(mdss, ib + 0x288);
+-		uint32_t sc_ht  = vdisp_rd(mdss, ib + 0x28c);
+-		uint32_t wr_c   = vdisp_rd(mdss, ib + 0x290);
+-		uint32_t vinit  = vdisp_rd(mdss, ib + 0x294);
+-		uint32_t icnt0  = vdisp_rd(mdss, ib + 0x298);
+-		uint32_t oline0 = vdisp_rd(mdss, ib + 0x2ac);
+-		uint32_t tline0 = vdisp_rd(mdss, ib + 0x2b0);
+-		uint32_t aref   = vdisp_rd(mdss, ib + 0x2b4);
+-		delay(50000);
+-		uint32_t fcnt1  = vdisp_rd(mdss, ib + 0x0ac);
+-		uint32_t lcnt1  = vdisp_rd(mdss, ib + 0x0b0);
+-		uint32_t icnt1  = vdisp_rd(mdss, ib + 0x298);
+-		uint32_t oline1 = vdisp_rd(mdss, ib + 0x2ac);
+-		uint32_t tline1 = vdisp_rd(mdss, ib + 0x2b0);
+-		printf("VENUS DISP B0: step=5 INTF1 en=0x%x trig=0x%x pfmt=0x%x flen=0x%x stat=0x%x fcnt=%u->%u lcnt=0x%x->0x%x\n",
+-		    ten, trig, pfmt, flen, istat, fcnt0, fcnt1, lcnt0, lcnt1);
+-		printf("VENUS DISP B0: step=5 TEAR1 vsel=0x%x en=0x%x vsync=0x%x h=0x%x wr=0x%x vinit=0x%x aref=0x%x icnt=0x%x->0x%x ol=0x%x->0x%x tl=0x%x->0x%x\n",
+-		    vsel, te_en, vsync, sc_ht, wr_c, vinit, aref, icnt0, icnt1, oline0, oline1, tline0, tline1);
++		uint32_t b = 0x16000u;
++		printf("VENUS DISP B0: step=4 CTL0 top=0x%x l0=0x%x l1=0x%x flush=0x%x dsc=0x%x intf=0x%x fetch=0x%x\n",
++		    vdisp_rd(mdss, b + 0x14), vdisp_rd(mdss, b + 0x00), vdisp_rd(mdss, b + 0x04),
++		    vdisp_rd(mdss, b + 0x18), vdisp_rd(mdss, b + 0xe8), vdisp_rd(mdss, b + 0xf4),
++		    vdisp_rd(mdss, b + 0xfc));
+ 	}
+-	ml_io_unmap(mdss, VENUS_MDSS_SIZE);
+-	vdisp_sleep_sec(4);
+ 
+ 	if (mode >= 2u) {
+ 		dsi = ml_io_map_unmappable(VENUS_DSI0_PA, VENUS_DSI0_SIZE, VM_WIMG_IO);
+ 		if (dsi) {
+-			uint32_t ver   = vdisp_rd(dsi, 0x000);
+-			uint32_t ctrl  = vdisp_rd(dsi, 0x004);
+-			uint32_t fstat = vdisp_rd(dsi, 0x008);
+-			uint32_t dma_c = vdisp_rd(dsi, 0x03c);
+-			uint32_t mdp_c = vdisp_rd(dsi, 0x040);
+-			uint32_t dcs_c = vdisp_rd(dsi, 0x068);
+-			uint32_t intr  = vdisp_rd(dsi, 0x110);
+-			uint32_t clk_c = vdisp_rd(dsi, 0x11c);
+-			uint32_t clk_s = vdisp_rd(dsi, 0x120);
+-			printf("VENUS DISP B0: step=6 DSI0 ver=0x%x ctrl=0x%x fstat=0x%x dma=0x%x mdp=0x%x dcs=0x%x intr=0x%x clkc=0x%x clks=0x%x\n",
+-			    ver, ctrl, fstat, dma_c, mdp_c, dcs_c, intr, clk_c, clk_s);
++			printf("VENUS DISP B0: step=6 DSI0 ver=0x%x ctrl=0x%x st0=0x%x fstat=0x%x dma=0x%x trig=0x%x intr=0x%x clkc=0x%x clks=0x%x\n",
++			    vdisp_rd(dsi, 0x000), vdisp_rd(dsi, 0x004), vdisp_rd(dsi, 0x008),
++			    vdisp_rd(dsi, 0x00c), vdisp_rd(dsi, 0x03c), vdisp_rd(dsi, 0x084),
++			    vdisp_rd(dsi, 0x110), vdisp_rd(dsi, 0x11c), vdisp_rd(dsi, 0x120));
++			if (mode >= 3u) {
++				/* Give persistent log a checkpoint before sending 120 Hz DCS burst */
++				vdisp_sleep_sec(4);
++				venus_disp_switch_120hz(mdss, dsi);
++			}
+ 			ml_io_unmap(dsi, VENUS_DSI0_SIZE);
+ 		}
+ 	}
++	ml_io_unmap(mdss, VENUS_MDSS_SIZE);
+ 	printf("VENUS DISP B0: probe complete\n");
+ 	thread_terminate(current_thread());
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index bac57bb..7a4b362 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -238,6 +238,9 @@ public:
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
++	uint32_t      fVsyncPeriodUS; /* vsync interval in microseconds (16667=60Hz, 8333=120Hz) */
++	uint64_t      fVsyncPeriodAbs;
++	uint64_t      fNextVsyncAbs;
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 	SweetFBStatsShared fStatsShared;
+@@ -459,7 +462,18 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+-	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
++	if (hz >= 120) {
++		fVsyncPeriodUS = 8333;
++		fFlushTicks = 1;
++	} else if (hz >= 90) {
++		fVsyncPeriodUS = 11111;
++		fFlushTicks = 1;
++	} else {
++		fVsyncPeriodUS = SWEET_FB_VSYNC_US;
++		fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
++	}
++	clock_interval_to_absolutetime_interval(fVsyncPeriodUS, NSEC_PER_USEC, &fVsyncPeriodAbs);
++	fNextVsyncAbs = mach_absolute_time() + fVsyncPeriodAbs;
+ 	/* Opt-in only; the 300-second budget begins at the first submitted swap. */
+ 	uint32_t stats = 0;
+ 	bzero(&fStats, sizeof(fStats));
+@@ -470,13 +484,15 @@ AppleCLCD::start(IOService *provider)
+ 		clock_timebase_info(&timebase);
+ 		clock_interval_to_absolutetime_interval(10, NSEC_PER_SEC, &fStats.period);
+ 		clock_interval_to_absolutetime_interval(300, NSEC_PER_SEC, &fStats.budget);
+-		clock_interval_to_absolutetime_interval(SWEET_FB_VSYNC_US, NSEC_PER_USEC, &fStats.timerPeriod);
++		fStats.timerPeriod = fVsyncPeriodAbs;
+ 		fStats.timebaseNumer = timebase.numer;
+ 		fStats.timebaseDenom = timebase.denom;
+ 		fStats.enabled = fStats.period != 0 && fStats.budget != 0 && fStats.timerPeriod != 0 &&
+ 		    timebase.numer != 0 && timebase.denom != 0;
+ 	}
+-	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
++	fVsync->setTimeoutUS(fVsyncPeriodUS);
++	IOLog("SWEET FB: vsync %u us (%u Hz), flush every %u tick(s)\n",
++	    fVsyncPeriodUS, 1000000u / fVsyncPeriodUS, fFlushTicks);
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+@@ -655,7 +671,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		if (arm) {
+ 			fb->fStats.armBefore = mach_absolute_time();
+ 		}
+-		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		fb->fNextVsyncAbs = mach_absolute_time() + fb->fVsyncPeriodAbs;
++		sender->setTimeoutUS(fb->fVsyncPeriodUS);
+ 		if (arm) {
+ 			fb->fStats.armAfter = mach_absolute_time();
+ 			fb->fStats.armed = true;
+@@ -726,7 +743,25 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	if (arm) {
+ 		fb->fStats.armBefore = mach_absolute_time();
+ 	}
+-	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++	/*
++	 * Drift-free absolute deadline scheduling: subtract present() duration
++	 * instead of adding a full period after present() finishes (which previously
++	 * turned 60 Hz into 24-37 Hz whenever an 18.4 MB surface-2 copy ran).
++	 */
++	uint64_t after = mach_absolute_time();
++	uint64_t target = fb->fNextVsyncAbs + fb->fVsyncPeriodAbs;
++	if (target <= after) {
++		uint64_t missed = (after - target) / fb->fVsyncPeriodAbs + 1;
++		target += missed * fb->fVsyncPeriodAbs;
++	}
++	fb->fNextVsyncAbs = target;
++	uint64_t rem_ns = 0;
++	absolutetime_to_nanoseconds(target - after, &rem_ns);
++	uint32_t rem_us = (uint32_t)(rem_ns / 1000ULL);
++	if (rem_us < 250u) {
++		rem_us = 250u;
++	}
++	sender->setTimeoutUS(rem_us);
+ 	if (arm) {
+ 		fb->fStats.armAfter = mach_absolute_time();
+ 		fb->fStats.armed = true;
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index e774c7c..a0b0fda 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -165,9 +165,12 @@ struct sweet_surface_request {                  /* userland/mesa/sweet-drm: stru
+ #define GPU_SUBMIT_CMDS         128
+ #define GPU_SUBMIT_BOS          4096
+ #define GPU_PATIENCE_MS         5000            /* for a wait without a limit */
+-#define GPU_ASK_AGAIN_US        200             /* while waiting: how long between two looks at the fence */
++#define GPU_ASK_AGAIN_US        50              /* while waiting: how long between two looks at the fence */
+ #define GPU_PUSH_AGAIN_MS       4               /* a surface is pushed out of the cache again this long after the last time */
+ #define GPU_SURFACE_WRITES      32              /* surfaces whose last GPU write the display may still wait for */
++#define GPU_BO_CACHE            64              /* per-client recycled non-surface BOs (avoids alloc + SMMU map/TLB churn) */
++#define GPU_BO_CACHE_BYTES      (32u << 20)
++#define GPU_BO_CACHE_MAX_BO     (4u << 20)
+ 
+ static IOLock *gGPULock;                        /* around everything that is the GPU's (sweet_gpu_...) */
+ static bool gGPUStopped;                        /* the core stopped answering: nothing is waited for again */
+@@ -277,11 +280,23 @@ struct gpu_buffer {
+ 	uint64_t pushed;                        /* ... and when (0: never) */
+ };
+ 
++struct gpu_bo_cache_entry {
++	IOMemoryDescriptor *memory;
++	uint64_t address;
++	uint64_t size;
++	uint32_t flags;
++	uint32_t fence;
++};
++
+ class SweetGPUUserClient : public IOUserClient
+ {
+ 	OSDeclareDefaultStructors(SweetGPUUserClient);
+ 
+ 	struct gpu_buffer *fBuffers;            /* handle n is fBuffers[n - 1] */
++	struct gpu_bo_cache_entry fCache[GPU_BO_CACHE];
++	uint32_t fCacheCount;
++	uint64_t fCacheBytes;
++	uint32_t fCacheHits;
+ 	uint32_t fNextBuffer;                   /* where the search for a free handle starts */
+ 	uint32_t fNextQueue;
+ 	uint32_t fSubmits;
+@@ -289,6 +304,7 @@ class SweetGPUUserClient : public IOUserClient
+ 
+ 	struct gpu_buffer *buffer(uint32_t handle);
+ 	struct gpu_buffer *newBuffer(IOMemoryDescriptor *memory, uint64_t size, uint32_t flags, uint32_t *handle);
++	void releaseRawBuffer(IOMemoryDescriptor *memory, uint64_t address, uint64_t size, uint32_t fence, SweetSurface *surface);
+ 	void freeBuffer(struct gpu_buffer *b);
+ 	IOReturn gemNew(struct msm_gem_new *request);
+ 	IOReturn surfaceBuffer(struct sweet_surface_request *request);
+@@ -341,22 +357,66 @@ SweetGPUUserClient::buffer(uint32_t handle)
+  * must not be somebody else's by then.
+  */
+ void
+-SweetGPUUserClient::freeBuffer(struct gpu_buffer *b)
++SweetGPUUserClient::releaseRawBuffer(IOMemoryDescriptor *memory, uint64_t address, uint64_t size,
++    uint32_t fence, SweetSurface *surface)
+ {
+-	if (b->fence != 0 && !gpuWait(b->fence, 1000)) {
++	if (fence != 0 && !gpuWait(fence, 1000)) {
+ 		static uint32_t said;
+ 
+ 		if (said++ < 8) {
+-			IOLog("SweetGPU: the GPU is not done with a buffer of %llu bytes: it stays its own\n", b->size);
++			IOLog("SweetGPU: the GPU is not done with a buffer of %llu bytes: it stays its own\n", size);
+ 		}
+ 	} else {
+-		sweet_gpu_unmap(b->address, b->size);
+-		sweet_gpu_address_free(b->address, b->size);
+-		b->memory->release();
+-		OSSafeReleaseNULL(b->surface);
++		sweet_gpu_unmap(address, size);
++		sweet_gpu_address_free(address, size);
++		memory->release();
++		OSSafeReleaseNULL(surface);
+ 	}
++}
++
++void
++SweetGPUUserClient::freeBuffer(struct gpu_buffer *b)
++{
++	IOMemoryDescriptor *memory = b->memory;
++	uint64_t address = b->address, size = b->size;
++	uint32_t flags = b->flags, fence = b->fence;
++	SweetSurface *surface = b->surface;
++
+ 	b->memory = NULL;
+ 	b->surface = NULL;
++	if (memory == NULL) {
++		return;
++	}
++	/* Recycle small non-surface BOs without blocking on fence or churning SMMU/TLB. */
++	if (surface == NULL && !gGPUStopped && size <= GPU_BO_CACHE_MAX_BO) {
++		while (fCacheCount >= GPU_BO_CACHE || fCacheBytes + size > GPU_BO_CACHE_BYTES) {
++			uint32_t evict = GPU_BO_CACHE;
++			for (uint32_t i = 0; i < fCacheCount; i++) {
++				if (fCache[i].fence == 0 || sweet_gpu_done(fCache[i].fence)) {
++					evict = i;
++					break;
++				}
++			}
++			if (evict == GPU_BO_CACHE) {
++				break;
++			}
++			struct gpu_bo_cache_entry e = fCache[evict];
++			fCache[evict] = fCache[--fCacheCount];
++			fCacheBytes -= e.size;
++			releaseRawBuffer(e.memory, e.address, e.size, e.fence, NULL);
++		}
++		if (fCacheCount < GPU_BO_CACHE && fCacheBytes + size <= GPU_BO_CACHE_BYTES) {
++			struct gpu_bo_cache_entry *e = &fCache[fCacheCount++];
++			e->memory = memory;
++			e->address = address;
++			e->size = size;
++			e->flags = flags;
++			e->fence = fence;
++			fCacheBytes += size;
++			return;
++		}
++	}
++	releaseRawBuffer(memory, address, size, fence, surface);
+ }
+ 
+ IOReturn
+@@ -366,9 +426,17 @@ SweetGPUUserClient::clientClose(void)
+ 		IOLockLock(gGPULock);
+ 		for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
+ 			if (fBuffers[i].memory != NULL) {
+-				freeBuffer(&fBuffers[i]);
++				releaseRawBuffer(fBuffers[i].memory, fBuffers[i].address, fBuffers[i].size,
++				    fBuffers[i].fence, fBuffers[i].surface);
++				fBuffers[i].memory = NULL;
++				fBuffers[i].surface = NULL;
+ 			}
+ 		}
++		while (fCacheCount > 0) {
++			struct gpu_bo_cache_entry e = fCache[--fCacheCount];
++			fCacheBytes -= e.size;
++			releaseRawBuffer(e.memory, e.address, e.size, e.fence, NULL);
++		}
+ 		IOLockUnlock(gGPULock);
+ 	}
+ 	if (!isInactive()) {
+@@ -446,6 +514,49 @@ SweetGPUUserClient::gemNew(struct msm_gem_new *request)
+ 	if (size == 0 || size > GPU_BUFFER_MAX) {
+ 		return kIOReturnBadArgument;
+ 	}
++	/* Fast path: reuse an already-mapped idle BO of exact size and RO protection. */
++	IOLockLock(gGPULock);
++	for (uint32_t i = 0; i < fCacheCount; i++) {
++		struct gpu_bo_cache_entry *e = &fCache[i];
++		if (e->size == size && ((e->flags ^ request->flags) & MSM_BO_GPU_READONLY) == 0 &&
++		    (e->fence == 0 || sweet_gpu_done(e->fence))) {
++			struct gpu_buffer *slot = NULL;
++			for (uint32_t n = 0; n < GPU_BUFFERS; n++) {
++				uint32_t idx = (fNextBuffer + n) % GPU_BUFFERS;
++				if (fBuffers[idx].memory == NULL) {
++					slot = &fBuffers[idx];
++					request->handle = idx + 1;
++					fNextBuffer = idx + 1;
++					break;
++				}
++			}
++			if (slot != NULL) {
++				IOBufferMemoryDescriptor *buf = OSDynamicCast(IOBufferMemoryDescriptor, e->memory);
++				if (buf != NULL && buf->getBytesNoCopy() != NULL) {
++					bzero(buf->getBytesNoCopy(), (size_t)e->size);
++				}
++				slot->memory = e->memory;
++				slot->address = e->address;
++				slot->size = e->size;
++				slot->flags = request->flags;
++				slot->fence = 0;
++				slot->surface = NULL;
++				slot->kernel = NULL;
++				slot->seed = 0;
++				slot->pushed = 0;
++				fCacheBytes -= e->size;
++				fCache[i] = fCache[--fCacheCount];
++				if (++fCacheHits == 100 || fCacheHits == 1000) {
++					IOLog("SweetGPU: BO cache hit %u reuses (cached=%u, %llu KiB)\n",
++					    fCacheHits, fCacheCount, fCacheBytes >> 10);
++				}
++				IOLockUnlock(gGPULock);
++				return kIOReturnSuccess;
++			}
++			break;
++		}
++	}
++	IOLockUnlock(gGPULock);
+ 	/* write-combined, as Linux maps freedreno's buffers: the program's writes go to memory, where the GPU reads */
+ 	memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache, (vm_size_t)size, PAGE_SIZE);
+@@ -589,7 +700,8 @@ SweetGPUUserClient::submit(struct msm_gem_submit *request)
+ 			continue;
+ 		}
+ 		seed = b->surface->state != NULL ? *(volatile uint32_t *)((uint8_t *)b->surface->state->getBytesNoCopy() + 0xc) : 0;
+-		if (b->pushed != 0 && seed == b->seed && began - b->pushed < again) {
++		if (b->pushed != 0 && seed == b->seed &&
++		    ((bos[i].flags & MSM_SUBMIT_BO_WRITE) != 0 || began - b->pushed < again)) {
+ 			continue;
+ 		}
+ 		b->seed = seed;                 /* (SWEET_SURFACE_STATE_SEED in SweetSurface.cpp) */
+@@ -674,19 +786,32 @@ sweet_gpu_surface_ready(uint32_t id, void *kernel, uint64_t size)
+ 	if (gGPULock == NULL || id == 0) {
+ 		return true;
+ 	}
+-	IOLockLock(gGPULock);
+-	for (uint32_t k = 0; k < GPU_SURFACE_WRITES; k++) {
+-		if (gSurfaceWrites[k].id == id) {
+-			fence = gSurfaceWrites[k].fence;
+-			if (fence == 0 || gGPUStopped || sweet_gpu_done(fence)) {
+-				gSurfaceWrites[k].id = 0;
+-				fence = 0;
+-				drawn = true;
++	/*
++	 * Bounded short poll (<= 1.5 ms): Adreno 660 draws finish in ~0.4-1.2 ms;
++	 * waiting briefly avoids dropping an entire VSync tick when the GPU is
++	 * fractions of a millisecond from retiring the fence.
++	 */
++	for (uint32_t attempt = 0; attempt < 30u; attempt++) {
++		fence = 0;
++		drawn = false;
++		IOLockLock(gGPULock);
++		for (uint32_t k = 0; k < GPU_SURFACE_WRITES; k++) {
++			if (gSurfaceWrites[k].id == id) {
++				fence = gSurfaceWrites[k].fence;
++				if (fence == 0 || gGPUStopped || sweet_gpu_done(fence)) {
++					gSurfaceWrites[k].id = 0;
++					fence = 0;
++					drawn = true;
++				}
++				break;
+ 			}
++		}
++		IOLockUnlock(gGPULock);
++		if (fence == 0) {
+ 			break;
+ 		}
++		IODelay(50);
+ 	}
+-	IOLockUnlock(gGPULock);
+ 	if (fence != 0) {
+ 		return false;
+ 	}
