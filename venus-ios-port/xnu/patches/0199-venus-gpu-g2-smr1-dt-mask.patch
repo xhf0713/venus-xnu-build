@@ -1,0 +1,86 @@
+--- a/bsd/dev/venus_gpu/venus_gpu_g2.c
++++ b/bsd/dev/venus_gpu/venus_gpu_g2.c
+@@ -52,9 +52,11 @@
+ #define G2_SMMU_S2CR_IDLE     0x20300u
+ #define G2_CORE_CB            1u
+ #define G2_CORE_SMR           1u
++#define G2_CORE_LPAC_SMR      2u
+ #define G2_CORE_ASID          2u
+ #define G2_CORE_STREAM        0u
+-#define G2_CORE_STREAM_MASK   0x401u /* gfx3d_user (0) + gfx3d_lpac (1), disjoint from GMU (5) */
++#define G2_CORE_LPAC_STREAM   1u
++#define G2_CORE_STREAM_MASK   0x400u /* exact venus DT mask (0x400), matching G1 SMR0 */
+ 
+ /* Adreno 660 3D core MMIO (venus DT: 0x03d00000, size 0x40000) */
+ #define G2_GPU_PA                    0x03d00000u
+@@ -469,21 +471,40 @@
+     g2_smmu_tlb_flush(smmu, cb1_off);
+     g2_wr(smmu, cb1_off + G2_SMMU_CB_FSR, G2_SMMU_FSR_FAULT);
+     g2_wr(smmu, cb1_off + G2_SMMU_CB_SCTLR, (3u << 22) | (1u << 8) | (1u << 5) | (1u << 2) | (1u << 1) | 1u);
+-    uint32_t s2cr = G2_CORE_CB | (3u << 8) | (exids ? (1u << 10) : 0u);
+-    uint32_t smr = (G2_CORE_STREAM_MASK << 16) | G2_CORE_STREAM | (exids ? 0u : (1u << 31));
++    /* Two-step publish matching v165 SMR0: write (mask|sid) and S2CR first, then VALID last. */
++    uint32_t s2cr = G2_CORE_CB | (3u << 8);
++    uint32_t smr1_base = (G2_CORE_STREAM_MASK << 16) | G2_CORE_STREAM;
++    uint32_t smr2_base = (G2_CORE_STREAM_MASK << 16) | G2_CORE_LPAC_STREAM;
++    g2_wr(smmu, G2_SMMU_SMR(G2_CORE_SMR), smr1_base);
+     g2_wr(smmu, G2_SMMU_S2CR(G2_CORE_SMR), s2cr);
+-    g2_wr(smmu, G2_SMMU_SMR(G2_CORE_SMR), smr);
++    if (exids) g2_wr(smmu, G2_SMMU_S2CR(G2_CORE_SMR), s2cr | (1u << 10));
++    else g2_wr(smmu, G2_SMMU_SMR(G2_CORE_SMR), smr1_base | (1u << 31));
++    uint32_t r_smr = g2_rd(smmu, G2_SMMU_SMR(G2_CORE_SMR));
++    if (!exids && !(r_smr & (1u << 31))) {
++        /* Fallback probe: exact SID 0 with mask=0 if hypervisor rejects mask=0x400 */
++        g2_wr(smmu, G2_SMMU_SMR(G2_CORE_SMR), G2_CORE_STREAM);
++        g2_wr(smmu, G2_SMMU_SMR(G2_CORE_SMR), G2_CORE_STREAM | (1u << 31));
++        r_smr = g2_rd(smmu, G2_SMMU_SMR(G2_CORE_SMR));
++    }
++    g2_wr(smmu, G2_SMMU_SMR(G2_CORE_LPAC_SMR), smr2_base);
++    g2_wr(smmu, G2_SMMU_S2CR(G2_CORE_LPAC_SMR), s2cr);
++    if (exids) g2_wr(smmu, G2_SMMU_S2CR(G2_CORE_LPAC_SMR), s2cr | (1u << 10));
++    else g2_wr(smmu, G2_SMMU_SMR(G2_CORE_LPAC_SMR), smr2_base | (1u << 31));
+     cb1_on = true;
+ 
+-    uint32_t r_smr = g2_rd(smmu, G2_SMMU_SMR(G2_CORE_SMR));
++    uint32_t r_smr0 = g2_rd(smmu, G2_SMMU_SMR(0u));
++    uint32_t r_s2cr0 = g2_rd(smmu, G2_SMMU_S2CR(0u));
+     uint32_t r_s2cr = g2_rd(smmu, G2_SMMU_S2CR(G2_CORE_SMR));
++    uint32_t r_smr2 = g2_rd(smmu, G2_SMMU_SMR(G2_CORE_LPAC_SMR));
+     uint32_t r_sctlr = g2_rd(smmu, cb1_off + G2_SMMU_CB_SCTLR);
+     uint32_t r_fsr = g2_rd(smmu, cb1_off + G2_SMMU_CB_FSR);
+     uint32_t r_tt0 = g2_rd(smmu, cb1_off + G2_SMMU_CB_TTBR0);
+     uint32_t r_tt1 = g2_rd(smmu, cb1_off + G2_SMMU_CB_TTBR0 + 4u);
+-    printf("VENUS G2: smmu cb1 smr1=0x%x s2cr1=0x%x sctlr=0x%x ttbr0=0x%x:%08x fsr=0x%x sgfsr=0x%x\n",
+-        r_smr, r_s2cr, r_sctlr, r_tt1, r_tt0, r_fsr, g2_rd(smmu, G2_SMMU_SGFSR));
+-    if (!(r_sctlr & 1u) || (r_fsr & ~G2_SMMU_FSR_FORMAT) != 0u || r_tt0 != (uint32_t)ttbr0 || r_tt1 != (uint32_t)(ttbr0 >> 32)) {
++    printf("VENUS G2: smmu cb1 smr0=0x%x/0x%x smr1=0x%x/0x%x smr2=0x%x sctlr=0x%x ttbr0=0x%x:%08x fsr=0x%x sgfsr=0x%x\n",
++        r_smr0, r_s2cr0, r_smr, r_s2cr, r_smr2, r_sctlr, r_tt1, r_tt0, r_fsr, g2_rd(smmu, G2_SMMU_SGFSR));
++    if (!(r_sctlr & 1u) || (r_fsr & ~G2_SMMU_FSR_FORMAT) != 0u ||
++        r_tt0 != (uint32_t)ttbr0 || r_tt1 != (uint32_t)(ttbr0 >> 32) ||
++        (!exids && !(r_smr & (1u << 31)))) {
+         printf("VENUS G2: smmu cb1 verification failed\n");
+         goto teardown;
+     }
+@@ -544,10 +565,11 @@
+     core_started = true;
+     g2_wr(gpu, G2_CP_SQE_CNTL, 1u);
+     delay(20000);
+-    printf("VENUS G2: sqe started status=0x%x int0=0x%x cp_fault=0x%x cp_int=0x%x prot=0x%x rptr=%u\n",
++    printf("VENUS G2: sqe started status=0x%x int0=0x%x cp_fault=0x%x cp_int=0x%x prot=0x%x rptr=%u sgfsr=0x%x cb1_fsr=0x%x\n",
+         g2_rd(gpu, G2_RBBM_STATUS), g2_rd(gpu, G2_RBBM_INT_0_STATUS),
+         g2_rd(gpu, G2_CP_HW_FAULT), g2_rd(gpu, G2_CP_INTERRUPT_STATUS),
+-        g2_rd(gpu, G2_CP_PROTECT_STATUS), g2_rd(gpu, G2_CP_RB_RPTR));
++        g2_rd(gpu, G2_CP_PROTECT_STATUS), g2_rd(gpu, G2_CP_RB_RPTR),
++        g2_rd(smmu, G2_SMMU_SGFSR), g2_rd(smmu, cb1_off + G2_SMMU_CB_FSR));
+     if (g2_smmu_faulted(smmu, cb1_off, "sqe-start"))
+         goto teardown;
+ 
+@@ -661,6 +683,8 @@
+     if (cb1_on && smmu) {
+         g2_wr(smmu, G2_SMMU_SMR(G2_CORE_SMR), 0u);
+         g2_wr(smmu, G2_SMMU_S2CR(G2_CORE_SMR), G2_SMMU_S2CR_IDLE);
++        g2_wr(smmu, G2_SMMU_SMR(G2_CORE_LPAC_SMR), 0u);
++        g2_wr(smmu, G2_SMMU_S2CR(G2_CORE_LPAC_SMR), G2_SMMU_S2CR_IDLE);
+         g2_wr(smmu, cb1_off + G2_SMMU_CB_SCTLR, 0u);
+     }
+     printf("VENUS G2: teardown complete smmu_g1_ok=%u clear=0x%x/0x%x\n",
