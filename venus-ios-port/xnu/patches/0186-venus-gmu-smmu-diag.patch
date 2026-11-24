@@ -1,0 +1,188 @@
+diff --git a/bsd/dev/venus_gpu/venus_gmu_platform.c b/bsd/dev/venus_gpu/venus_gmu_platform.c
+index 547a036..a818192 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.c
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.c
+@@ -1105,6 +1105,20 @@ enum vg2_result v169_result_query(const struct v169_platform_ref *ref,struct v16
+         out->diag_v170_cx_status=d170.actual.cx_status;
+         out->diag_v170_gx_gdscr=d170.actual.gx_gdscr;
+         out->diag_v170_gx_clamp=d170.actual.gx_clamp;
++        struct v165_diag d165={0};
++        v165_diag_snapshot(&d165);
++        out->diag_smmu_phase=d165.phase;
++        out->diag_smmu_reason=d165.reason;
++        out->diag_smmu_writes=d165.writes;
++        out->diag_smmu_cb=d165.cb;
++        out->diag_smmu_smr=d165.smr;
++        out->diag_smmu_id0=d165.id0;
++        out->diag_smmu_id1=d165.id1;
++        out->diag_smmu_id2=d165.id2;
++        out->diag_smmu_cr0=d165.cr0;
++        out->diag_smmu_pa=d165.pa;
++        out->diag_smmu_want=d165.want;
++        out->diag_smmu_got=d165.got;
+     }
+ #endif
+     __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return VG2_OK;
+diff --git a/bsd/dev/venus_gpu/venus_gmu_platform.h b/bsd/dev/venus_gpu/venus_gmu_platform.h
+index 7946890..0a71a3e 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.h
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.h
+@@ -31,6 +31,9 @@ struct v169_result {
+     uint64_t diag_fail_pa;
+     uint32_t diag_fail_expected, diag_fail_observed, diag_fail_mask;
+     uint32_t diag_post_fail_idx, diag_post_fail_val;
++    uint32_t diag_smmu_phase, diag_smmu_reason, diag_smmu_writes, diag_smmu_cb, diag_smmu_smr;
++    uint32_t diag_smmu_id0, diag_smmu_id1, diag_smmu_id2, diag_smmu_cr0;
++    uint64_t diag_smmu_pa, diag_smmu_want, diag_smmu_got;
+ };
+ /* Default off, one-shot source validation and callable bounded stages. No
+  * automatic boot caller/worker, device operation or teardown. Exact driver
+diff --git a/bsd/dev/venus_gpu/venus_gmu_smmu.h b/bsd/dev/venus_gpu/venus_gmu_smmu.h
+index 405dd07..a3c5fa4 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_smmu.h
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu.h
+@@ -59,6 +59,11 @@ struct v165_fault_view {
+ enum vg2_result v165_fault_query(const struct v165_scope *,
+     struct v165_fault_view *, uint64_t deadline_us);
+ void v165_abandon(const struct v165_owned_ref *); /* stop only; no undo/free */
++struct v165_diag {
++    uint32_t phase, reason, writes, cb, smr, id0, id1, id2, cr0;
++    uint64_t pa, want, got;
++};
++void v165_diag_snapshot(struct v165_diag *out);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c b/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c
+index 03308b3..2383b20 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c
+@@ -42,11 +42,13 @@ static bool tick(struct v165_engine *e)
+     if(now>=e->deadline_us){fail(e,VG2_TIMEOUT);return false;}
+     return true;
+ }
++static void diag_note(struct v165_engine *e,uint32_t reason,uint64_t pa,uint64_t want,uint64_t got)
++{ if(!e->diag_reason){e->diag_reason=reason;e->diag_pa=pa;e->diag_want=want;e->diag_got=got;} }
+ static bool rd(struct v165_engine *e,uint64_t pa,uint32_t *out)
+ {
+     if(!tick(e))return false;
+     if((pa&3u)||!e->io.read32(e->io.context,e->scope,pa,out,e->deadline_us)){
+-        fail(e,VG2_IO);return false;
++        diag_note(e,1u,pa,0,0);fail(e,VG2_IO);return false;
+     }
+     return tick(e);
+ }
+@@ -54,7 +56,7 @@ static bool rq(struct v165_engine *e,uint64_t pa,uint64_t *out)
+ {
+     if(!tick(e))return false;
+     if((pa&7u)||!e->io.read64(e->io.context,e->scope,pa,out,e->deadline_us)){
+-        fail(e,VG2_IO);return false;
++        diag_note(e,2u,pa,0,0);fail(e,VG2_IO);return false;
+     }
+     return tick(e);
+ }
+@@ -74,7 +76,7 @@ static bool wr(struct v165_engine *e,uint64_t pa,uint32_t value)
+     if(!quiescent(e)||!tick(e))return false;
+     e->touched=true;++e->writes; /* record BEFORE a write can have an unknown outcome */
+     if((pa&3u)||!e->io.write32(e->io.context,e->scope,pa,value,e->deadline_us)){
+-        fail(e,VG2_IO);return false;
++        diag_note(e,3u,pa,value,0);fail(e,VG2_IO);return false;
+     }
+     return tick(e);
+ }
+@@ -83,21 +85,21 @@ static bool wq(struct v165_engine *e,uint64_t pa,uint64_t value)
+     if(!quiescent(e)||!tick(e))return false;
+     e->touched=true;++e->writes;
+     if((pa&7u)||!e->io.write64(e->io.context,e->scope,pa,value,e->deadline_us)){
+-        fail(e,VG2_IO);return false;
++        diag_note(e,4u,pa,value,0);fail(e,VG2_IO);return false;
+     }
+     return tick(e);
+ }
+ static bool match(struct v165_engine *e,uint64_t pa,uint32_t want)
+ {
+     uint32_t got;if(!rd(e,pa,&got))return false;
+-    if(got!=want){fail(e,VG2_IO);return false;}return true;
++    if(got!=want){diag_note(e,5u,pa,want,got);fail(e,VG2_IO);return false;}return true;
+ }
+ static bool set(struct v165_engine *e,uint64_t pa,uint32_t want)
+ { return wr(e,pa,want)&&match(e,pa,want); }
+ static bool setq(struct v165_engine *e,uint64_t pa,uint64_t want)
+ {
+     uint64_t got;if(!wq(e,pa,want)||!rq(e,pa,&got))return false;
+-    if(got!=want){fail(e,VG2_IO);return false;}return true;
++    if(got!=want){diag_note(e,6u,pa,want,got);fail(e,VG2_IO);return false;}return true;
+ }
+ static uint64_t cb_address(const struct v165_geometry *g,uint32_t cb,uint32_t offset)
+ { return V165_SMMU_PA+g->cb_base+((uint64_t)cb<<g->page_shift)+offset; }
+@@ -272,10 +274,13 @@ enum vg2_result v165_controller_run(struct v165_engine *e,const void *scope,uint
+         !e->io.write32||!e->io.read64||!e->io.write64)return VG2_ARGUMENT;
+     if(e->attempted)return e->poisoned?e->error:VG2_STATE;
+     e->attempted=true;e->scope=scope;e->deadline_us=end;e->error=VG2_OK;
+-    if(!snapshot(e,&e->before[0])||!snapshot(e,&e->before[1]))goto failed;
+-    if(select_namespace(e)!=VG2_OK)goto failed;
+-    if(!initialize_namespace(e)||!configure_context(e)||!final_readback(e))goto failed;
+-    e->ready=true;e->scope=NULL;return VG2_OK;
++    e->diag_phase=1u;if(!snapshot(e,&e->before[0]))goto failed;
++    e->diag_phase=2u;if(!snapshot(e,&e->before[1]))goto failed;
++    e->diag_phase=3u;if(select_namespace(e)!=VG2_OK)goto failed;
++    e->diag_phase=4u;if(!initialize_namespace(e))goto failed;
++    e->diag_phase=5u;if(!configure_context(e))goto failed;
++    e->diag_phase=6u;if(!final_readback(e))goto failed;
++    e->diag_phase=7u;e->ready=true;e->scope=NULL;return VG2_OK;
+ failed:
+     e->scope=NULL;e->ready=false;e->poisoned=true;
+     if(e->error==VG2_OK)e->error=VG2_IO;
+diff --git a/bsd/dev/venus_gpu/venus_gmu_smmu_internal.h b/bsd/dev/venus_gpu/venus_gmu_smmu_internal.h
+index c5331d6..ad2c7c8 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_smmu_internal.h
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu_internal.h
+@@ -77,6 +77,8 @@ struct v165_engine {
+     bool attempted,touched,ready,poisoned,global_initialized;
+     enum vg2_result error;
+     struct v165_snapshot before[2];
++    uint32_t diag_phase, diag_reason;
++    uint64_t diag_pa, diag_want, diag_got;
+ };
+ enum vg2_result v165_controller_run(struct v165_engine *,const void *,uint64_t);
+ #endif
+diff --git a/bsd/dev/venus_gpu/venus_gmu_smmu_xnu.c b/bsd/dev/venus_gpu/venus_gmu_smmu_xnu.c
+index 3444f2b..035c9c8 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_smmu_xnu.c
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu_xnu.c
+@@ -419,3 +419,20 @@ enum vg2_result v165_fault_query(const struct v165_scope *s,
+ }
+ void v165_abandon(const struct v165_owned_ref *ref)
+ { if(ref==&owned)terminal(VG2_STATE); }
++void v165_diag_snapshot(struct v165_diag *out)
++{
++    if(!out)return;
++    *out=(struct v165_diag){0};
++    out->phase=owned.engine.diag_phase;
++    out->reason=owned.engine.diag_reason;
++    out->writes=owned.engine.writes;
++    out->cb=owned.engine.cb;
++    out->smr=owned.engine.smr;
++    out->id0=owned.engine.before[0].id[0];
++    out->id1=owned.engine.before[0].id[1];
++    out->id2=owned.engine.before[0].id[2];
++    out->cr0=owned.engine.before[0].cr0;
++    out->pa=owned.engine.diag_pa;
++    out->want=owned.engine.diag_want;
++    out->got=owned.engine.diag_got;
++}
+diff --git a/bsd/dev/venus_gpu/venus_gmu_worker.c b/bsd/dev/venus_gpu/venus_gmu_worker.c
+index bf238d3..c9a3dd8 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_worker.c
++++ b/bsd/dev/venus_gpu/venus_gmu_worker.c
+@@ -134,6 +134,10 @@ static void report(const struct v169_result *r,enum vg2_result worker_result,uns
+     printf("VENUS GMU184: diag fail_pa=0x%llx exp=0x%x obs=0x%x mask=0x%x post=%u/0x%x\n",
+         (unsigned long long)r->diag_fail_pa,r->diag_fail_expected,r->diag_fail_observed,
+         r->diag_fail_mask,r->diag_post_fail_idx,r->diag_post_fail_val);
++    printf("VENUS GMU186: smmu ph=%u rsn=%u wr=%u cb=%u smr=%u id=0x%x/0x%x/0x%x cr0=0x%x pa=0x%llx want=0x%llx got=0x%llx\n",
++        r->diag_smmu_phase,r->diag_smmu_reason,r->diag_smmu_writes,r->diag_smmu_cb,r->diag_smmu_smr,
++        r->diag_smmu_id0,r->diag_smmu_id1,r->diag_smmu_id2,r->diag_smmu_cr0,
++        (unsigned long long)r->diag_smmu_pa,(unsigned long long)r->diag_smmu_want,(unsigned long long)r->diag_smmu_got);
+ #ifndef V171_HOST_TEST
+     /* Build an ABI-neutral capability snapshot only after the worker has
+      * observed the real result. This is read-only: it publishes no IOService,
