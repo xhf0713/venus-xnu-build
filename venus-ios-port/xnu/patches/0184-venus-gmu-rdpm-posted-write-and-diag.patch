@@ -1,0 +1,183 @@
+diff --git a/bsd/dev/venus_gpu/venus_gmu_platform.c b/bsd/dev/venus_gpu/venus_gmu_platform.c
+index 322d614..abdd0f2 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.c
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.c
+@@ -96,6 +96,7 @@ static struct v169_context {
+     struct v161_irq_receipt irq;
+     struct v169_window windows[9];
+     uint32_t last_stage,last_power_state,last_p2_state;
++    uint32_t post_fail_idx,post_fail_val;
+ } owner;
+ static struct v169_token token_slots[V169_SCOPE_COUNT];
+ static bool same(const void *aa,const void *bb,size_t n)
+@@ -281,24 +282,33 @@ static enum vg2_result post_read(struct v169_token *t,struct v169_post_view *v,u
+ static enum vg2_result post_validate(const struct v169_post_view *v)
+ {
+     const uint32_t *a=v->raw;
+-    if((a[0]&0xf807u)!=0x8800u||!(a[1]&0x80000000u)||
+-        !owner.reset_known||a[2]!=owner.confirmed_reset)return VG2_POLICY;
++    if((a[0]&0xf807u)!=0x8800u){owner.post_fail_idx=1u;owner.post_fail_val=a[0];return VG2_POLICY;}
++    if(!(a[1]&0x80000000u)){owner.post_fail_idx=2u;owner.post_fail_val=a[1];return VG2_POLICY;}
++    if(!owner.reset_known||a[2]!=owner.confirmed_reset){owner.post_fail_idx=3u;owner.post_fail_val=a[2];return VG2_POLICY;}
+     /* Quiescence is required only while initializing the owned165 namespace.
+      * Firmware execution may change GX status later; it cannot revoke the
+      * real retained CX/clock/bus pins or change our confirmed reset phase. */
+     if(!owner.mapping_ready&&(a[2]!=1u||(a[3]&0x80000000u)||
+-        !(a[4]&1u)||(a[21]&0xc0u)!=0xc0u))return VG2_POLICY;
++        !(a[4]&1u)||(a[21]&0xc0u)!=0xc0u)){
++        owner.post_fail_idx=4u;owner.post_fail_val=(a[2]!=1u)?a[2]:((a[3]&0x80000000u)?a[3]:(!(a[4]&1u)?a[4]:a[21]));
++        return VG2_POLICY;
++    }
+     if((a[5]&0x80000001u)||(a[7]&0x80000001u)||
+-        (a[6]&0x10371fu)!=0x100602u||(a[9]&15u)>1u)return VG2_POLICY;
++        (a[6]&0x10371fu)!=0x100602u||(a[9]&15u)>1u){
++        owner.post_fail_idx=5u;owner.post_fail_val=(a[5]&0x80000001u)?a[5]:((a[7]&0x80000001u)?a[7]:((a[6]&0x10371fu)!=0x100602u?a[6]:a[9]));
++        return VG2_POLICY;
++    }
+     uint32_t hub=(a[9]&15u)?0x100503u:0x100603u;
+-    if((a[8]&0x10371fu)!=hub||hub!=owner.power.hub_config)return VG2_POLICY;
++    if((a[8]&0x10371fu)!=hub||hub!=owner.power.hub_config){owner.post_fail_idx=6u;owner.post_fail_val=a[8];return VG2_POLICY;}
+     /* Branch HALT, native SKIP and native HWCG paths stay distinct. */
+-    for(unsigned i=10u;i<=18u;i++)if(!(a[i]&1u))return VG2_MISSING;
++    for(unsigned i=10u;i<=18u;i++)if(!(a[i]&1u)){owner.post_fail_idx=100u+i;owner.post_fail_val=a[i];return VG2_MISSING;}
+     if(!branch_on(a[10])||!branch_on(a[11])||
+         (!(a[13]&2u)&&!branch_on(a[13]))||!branch_on(a[15])||
+-        !branch_on(a[16])||!branch_on(a[17])||!branch_on(a[18]))return VG2_MISSING;
++        !branch_on(a[16])||!branch_on(a[17])||!branch_on(a[18])){
++        owner.post_fail_idx=7u;owner.post_fail_val=a[16];return VG2_MISSING;
++    }
+     uint32_t votes=(1u<<16)|((a[9]&15u)?(1u<<15):0u);
+-    if((a[19]&votes)!=votes||!a[20])return VG2_MISSING;
++    if((a[19]&votes)!=votes||!a[20]){owner.post_fail_idx=8u;owner.post_fail_val=(a[19]&votes)!=votes?a[19]:a[20];return VG2_MISSING;}
+     return VG2_OK;
+ }
+ static enum vg2_result post_capture(struct v169_token *t,uint64_t end)
+@@ -1061,6 +1071,12 @@ enum vg2_result v169_result_query(const struct v169_platform_ref *ref,struct v16
+     out->diag_last_p2_state=owner.p2.state==VG2_P2_FAILED?owner.last_p2_state:(uint32_t)owner.p2.state;
+     out->diag_power_op_index=owner.power.op_index;
+     out->diag_power_op_count=owner.power.op_count;
++    out->diag_fail_pa=owner.power.diag_fail_pa;
++    out->diag_fail_expected=owner.power.diag_fail_expected;
++    out->diag_fail_observed=owner.power.diag_fail_observed;
++    out->diag_fail_mask=owner.power.diag_fail_mask;
++    out->diag_post_fail_idx=owner.post_fail_idx;
++    out->diag_post_fail_val=owner.post_fail_val;
+ #ifndef V169_HOST_TEST
+     {
+         struct v167_diag d167={0};
+diff --git a/bsd/dev/venus_gpu/venus_gmu_platform.h b/bsd/dev/venus_gpu/venus_gmu_platform.h
+index 0b91b1a..7946890 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.h
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.h
+@@ -28,6 +28,9 @@ struct v169_result {
+     uint32_t diag_rsc_irq_en, diag_rsc_irq_st, diag_tcs0_ctrl, diag_tcs0_en, diag_tcs1_ctrl, diag_tcs1_en;
+     uint32_t diag_v170_stage, diag_v170_last_stage, diag_v170_reason;
+     uint32_t diag_v170_cfg_ahb, diag_v170_cx_gdscr, diag_v170_cx_status, diag_v170_gx_gdscr, diag_v170_gx_clamp;
++    uint64_t diag_fail_pa;
++    uint32_t diag_fail_expected, diag_fail_observed, diag_fail_mask;
++    uint32_t diag_post_fail_idx, diag_post_fail_val;
+ };
+ /* Default off, one-shot source validation and callable bounded stages. No
+  * automatic boot caller/worker, device operation or teardown. Exact driver
+diff --git a/bsd/dev/venus_gpu/venus_gmu_platform_plan.h b/bsd/dev/venus_gpu/venus_gmu_platform_plan.h
+index ed9259e..e05537c 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_platform_plan.h
++++ b/bsd/dev/venus_gpu/venus_gmu_platform_plan.h
+@@ -1,5 +1,5 @@
+ #ifndef VENUS_GMU_PLATFORM_PLAN169_H
+ #define VENUS_GMU_PLATFORM_PLAN169_H
+ /* Build receipt pins the actual reviewed incremental161 source. Plan only. */
+-static const uint8_t v169_reviewed_power_sha256[32]={0xef,0x32,0x63,0xcd,0x72,0x93,0xc4,0xf3,0xdb,0xf1,0x9b,0xa7,0xd,0x1c,0x82,0xf2,0xb9,0xec,0x3e,0x36,0x4b,0xcf,0x67,0xc5,0x25,0x18,0xaf,0xe7,0x30,0xca,0xe3,0x6};
++static const uint8_t v169_reviewed_power_sha256[32]={0x16,0xe1,0xdc,0x9d,0x90,0x9f,0xbc,0xe6,0x8a,0xe3,0x7b,0x7e,0x37,0x1b,0x4f,0xd6,0x13,0x96,0x7d,0x4c,0x16,0x45,0xc8,0xc1,0xc3,0xc8,0x80,0x89,0x45,0xfc,0xd5,0x52};
+ #endif
+diff --git a/bsd/dev/venus_gpu/venus_gmu_power.c b/bsd/dev/venus_gpu/venus_gmu_power.c
+index 92e01a1..fc16819 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_power.c
++++ b/bsd/dev/venus_gpu/venus_gmu_power.c
+@@ -165,6 +165,8 @@ static void post_ops(struct v161_session *s)
+     for(size_t i=0;i<sizeof(words)/sizeof(words[0]);++i)
+         add(s,WRITE,UINT64_C(0x03de0000)+(uint64_t)words[i][0]*4u,words[i][2],words[i][1],0,7);
+ }
++static void record_fail(struct v161_session *s,uint64_t pa,uint32_t exp,uint32_t obs,uint32_t mask)
++{s->diag_fail_pa=pa;s->diag_fail_expected=exp;s->diag_fail_observed=obs;s->diag_fail_mask=mask;}
+ static enum vg2_result execute(struct v161_session *s)
+ {
+     if(s->op_count>V161_MAX_OPS)return VG2_LIMIT;
+@@ -176,15 +178,15 @@ static enum vg2_result execute(struct v161_session *s)
+         if(!s->not_before_us){if(s->last_us>UINT64_MAX-op->timeout_us)return VG2_CLOCK;s->not_before_us=s->last_us+op->timeout_us;}
+         if(s->last_us<s->not_before_us)return VG2_AGAIN;
+     }else{
+-        if(op->kind!=WRITE&&!read32(s,op->pa,&value))return io_error(s);
++        if(op->kind!=WRITE&&!read32(s,op->pa,&value)){record_fail(s,op->pa,desired,value,op->mask);return io_error(s);}
+         if(op->kind==READ_HUB){
+             if(s->dependencies.hub_div_raw!=V161_HUB_DIV_UNKNOWN&&
+-                (value&15u)!=s->dependencies.hub_div_raw)return VG2_STALE;
+-            if((value&15u)>1u)return VG2_POLICY;
++                (value&15u)!=s->dependencies.hub_div_raw){record_fail(s,op->pa,s->dependencies.hub_div_raw,value,15u);return VG2_STALE;}
++            if((value&15u)>1u){record_fail(s,op->pa,1u,value,15u);return VG2_POLICY;}
+             s->hub_div=(value&15u)+1u;
+             if(s->hub_div==1)s->hub_config=0x100603;
+             else if(s->hub_div==2&&s->dependencies.cx_level>=256)s->hub_config=0x100503;
+-            else return VG2_MISSING;
++            else{record_fail(s,op->pa,s->dependencies.cx_level,value,15u);return VG2_MISSING;}
+             for(uint32_t i=s->op_index+1;i<s->op_count;++i)
+                 if(s->ops[i].kind==RMW){
+                     if(s->ops[i].pa==CC+0x1180)s->ops[i].value=s->hub_config;
+@@ -194,21 +196,24 @@ static enum vg2_result execute(struct v161_session *s)
+             bool hwcg=op->slot==8u&&(value&2u);
+             bool clk_on=(op->slot==8u||op->slot==9u)&&((value&0xf0000000u)==0x20000000u);
+             if(!hwcg&&!clk_on&&(value&op->mask)!=op->value){
+-                if(s->last_us-s->op_started_us>=op->timeout_us)return VG2_TIMEOUT;
++                if(s->last_us-s->op_started_us>=op->timeout_us){record_fail(s,op->pa,op->value,value,op->mask);return VG2_TIMEOUT;}
+                 return VG2_AGAIN;
+             }
+         }else if(op->kind==CHECK){
+-            if((value&op->mask)!=op->value)return VG2_POLICY;
++            if((value&op->mask)!=op->value){record_fail(s,op->pa,op->value,value,op->mask);return VG2_POLICY;}
+             if(op->slot<7)s->observed[op->slot]=value;
+         }else{
+-            if(op->kind==SAVE_FORCE){if(value&1u)return VG2_STATE;s->saved_force[op->slot]=value&2u;}
++            if(op->kind==SAVE_FORCE){if(value&1u){record_fail(s,op->pa,0u,value,1u);return VG2_STATE;}s->saved_force[op->slot]=value&2u;}
+             if(op->kind==RESTORE_FORCE)desired=s->saved_force[op->slot];
+             uint32_t final=op->kind==WRITE?desired:(value&~op->mask)|(desired&op->mask);
++            /* RDPM_CX_STATS (0x00634f18) is a write-only AOP power telemetry annotation
++             * in Qualcomm KGSL (unused in mainline a6xx_gmu.c); never require NS readback. */
++            bool posted=op->kind==KICK||op->pa==UINT64_C(0x00634f18);
+             if(op->kind==WRITE||value!=final){
+-                if(!write32(s,op->pa,final))return io_error(s);
+-                if(op->kind!=KICK&&!read32(s,op->pa,&value))return io_error(s);
++                if(!write32(s,op->pa,final)){record_fail(s,op->pa,final,value,op->mask);return io_error(s);}
++                if(!posted&&!read32(s,op->pa,&value)){record_fail(s,op->pa,final,value,op->mask);return io_error(s);}
+             }
+-            if(op->kind!=KICK&&(value&op->mask)!=(final&op->mask))return VG2_IO;
++            if(!posted&&(value&op->mask)!=(final&op->mask)){record_fail(s,op->pa,final,value,op->mask);return VG2_IO;}
+         }
+     }
+     ++s->op_index;s->op_started_us=0;s->not_before_us=0;return VG2_AGAIN;
+diff --git a/bsd/dev/venus_gpu/venus_gmu_power.h b/bsd/dev/venus_gpu/venus_gmu_power.h
+index 69deb3f..1524e4b 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_power.h
++++ b/bsd/dev/venus_gpu/venus_gmu_power.h
+@@ -123,6 +123,8 @@ struct v161_session {
+     uint64_t pre_reset_step_id;
+     const void *scope, *parent_scope; /* per-step only; cleared before release */
+     bool retained_resources, write_attempted, unknown_hardware_state;
++    uint64_t diag_fail_pa;
++    uint32_t diag_fail_expected, diag_fail_observed, diag_fail_mask;
+ };
+ /* Exactly once: struct v161_session s={0}; no destroy/reset/reuse API. Its
+  * storage (off kernel stack), bindings and retained refs stay pinned, including
+diff --git a/bsd/dev/venus_gpu/venus_gmu_worker.c b/bsd/dev/venus_gpu/venus_gmu_worker.c
+index 7b92bdf..bf238d3 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_worker.c
++++ b/bsd/dev/venus_gpu/venus_gmu_worker.c
+@@ -131,6 +131,9 @@ static void report(const struct v169_result *r,enum vg2_result worker_result,uns
+         r->diag_v170_stage,r->diag_v170_last_stage,r->diag_v170_reason,
+         r->diag_v170_cfg_ahb,r->diag_v170_cx_gdscr,r->diag_v170_cx_status,
+         r->diag_v170_gx_gdscr,r->diag_v170_gx_clamp);
++    printf("VENUS GMU184: diag fail_pa=0x%llx exp=0x%x obs=0x%x mask=0x%x post=%u/0x%x\n",
++        (unsigned long long)r->diag_fail_pa,r->diag_fail_expected,r->diag_fail_observed,
++        r->diag_fail_mask,r->diag_post_fail_idx,r->diag_post_fail_val);
+ #ifndef V171_HOST_TEST
+     /* Build an ABI-neutral capability snapshot only after the worker has
+      * observed the real result. This is read-only: it publishes no IOService,
