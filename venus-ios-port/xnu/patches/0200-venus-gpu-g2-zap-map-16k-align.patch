@@ -1,0 +1,26 @@
+--- a/bsd/dev/venus_gpu/venus_gpu_g2.c
++++ b/bsd/dev/venus_gpu/venus_gpu_g2.c
+@@ -618,16 +618,20 @@
+             printf("VENUS G2: pas-mem-setup failed ans=0x%llx\n", (unsigned long long)zap_ans);
+             goto teardown;
+         }
+-        vm_offset_t zap_va = ml_io_map_unmappable((vm_offset_t)G2_ZAP_MEMORY_PA, G2_ZAP_MEMORY_SIZE, VM_WIMG_WCOMB);
++        /* XNU arm64 PAGE_SIZE is 16 KiB; align PA/size for pmap_remove_options() in ml_io_unmap. */
++        vm_offset_t zap_pa_base = (vm_offset_t)(G2_ZAP_MEMORY_PA & ~(PAGE_SIZE - 1u));
++        vm_size_t zap_off = (vm_size_t)(G2_ZAP_MEMORY_PA - zap_pa_base);
++        vm_size_t zap_map_sz = round_page(zap_off + G2_ZAP_MEMORY_SIZE);
++        vm_offset_t zap_va = ml_io_map_unmappable(zap_pa_base, zap_map_sz, VM_WIMG_WCOMB);
+         if (!zap_va) {
+             printf("VENUS G2: zap reserved memory map failed\n");
+             goto teardown;
+         }
+-        volatile uint8_t *dst = (volatile uint8_t *)zap_va;
++        volatile uint8_t *dst = (volatile uint8_t *)(zap_va + zap_off);
+         for (unsigned int i = 0; i < G2_ZAP_MEMORY_SIZE; ++i)
+             dst[i] = (i < zap_b02_size) ? zap_b02[i] : 0u;
+         __asm__ volatile("dsb sy" ::: "memory");
+-        ml_io_unmap(zap_va, G2_ZAP_MEMORY_SIZE);
++        ml_io_unmap(zap_va, zap_map_sz);
+         zap_ans = ~0ull;
+         if (g2_scm("pas-auth-reset", G2_SCM_64 | G2_SCM_SIP | G2_SCM_PAS_AUTH_AND_RESET,
+             G2_SCM_ONE_VALUE, G2_PAS_GPU, 0, 0, &zap_ans) != 0 || zap_ans != 0) {
