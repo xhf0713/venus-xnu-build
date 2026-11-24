@@ -8,6 +8,7 @@
 #include "SweetTouchGeometry.h"
 #include "venus_cpufreq_test_shim.h"
 #include "venus_cpufreq.h"
+#include "dev/venus_gpu/venus_gmu_dependencies.h"
 
 /* ---- 0179 big-cores-first helper contract (mirrors SweetCPU.cpp + sched_prim.c) ---- */
 static bool
@@ -138,6 +139,64 @@ test_0180(void)
     assert((1439u * 25u) / 32u == 1124u);
     assert((3117u * 25u) / 32u == 2435u);
     puts("PASS 0180 Venus 1125x2436 scaled fit and inverse touch geometry");
+}
+
+/* ---- 0182 Lucid 5LPE HWFSM vote-mode GPLL0 decode ---- */
+static void
+test_0182(void)
+{
+    struct v164_pll_decoded d;
+    /* SM8350 GPLL0 = 600 MHz: L=0x1f (31), ALPHA=0x4000 (0.25) -> 31.25 * 19.2MHz = 600MHz */
+    /* Case 1: HWFSM vote_mode (USER BIT(21)), locked (MODE BIT(31)), apps vote=1, OPMODE=0 (STANDBY) */
+    struct v164_pll_raw hw_voted = { .words = {
+        (1u << 31),       /* MODE: LOCK_DET=1, OUTCTRL=0 */
+        31u,              /* L=31 */
+        (1u << 21) | (1u << 8), /* USER_CTL: ENABLE_VOTE_RUN=1, post_div=1 */
+        0u,               /* OPMODE: 0 (SW STANDBY in HWFSM mode) */
+        0x4000u,          /* ALPHA: 0.25 */
+        1u,               /* APCS GPLL0 vote=1 */
+        0u
+    } };
+    assert(v164_pll_decode(&hw_voted, V164_XO_NOMINAL_HZ, &d) == VG2_OK);
+    assert(d.main_hz == 600000000u && d.div_hz == 300000000u);
+    assert(d.vote_mode && d.locked && d.apps_vote_observed && d.output_enabled);
+
+    /* Case 2: HWFSM vote_mode, locked, but apps vote=0 -> output_enabled stays false when op=0 */
+    struct v164_pll_raw hw_unvoted = hw_voted;
+    hw_unvoted.words[5] = 0u;
+    assert(v164_pll_decode(&hw_unvoted, V164_XO_NOMINAL_HZ, &d) == VG2_OK);
+    assert(d.vote_mode && d.locked && !d.apps_vote_observed && !d.output_enabled);
+
+    /* Case 3: SW mode (vote_mode=0) still requires MODE BIT(0) && OPMODE BIT(0) */
+    struct v164_pll_raw sw_off = hw_voted;
+    sw_off.words[2] = (1u << 8); /* vote_mode=0 */
+    assert(v164_pll_decode(&sw_off, V164_XO_NOMINAL_HZ, &d) == VG2_OK);
+    assert(!d.vote_mode && !d.output_enabled);
+
+    struct v164_pll_raw sw_on = sw_off;
+    sw_on.words[0] |= 1u;
+    sw_on.words[3] = 1u;
+    assert(v164_pll_decode(&sw_on, V164_XO_NOMINAL_HZ, &d) == VG2_OK);
+    assert(!d.vote_mode && d.output_enabled);
+    puts("PASS 0182 Lucid 5LPE HWFSM vote-mode GPLL0 decode");
+}
+
+/* ---- 0183 Venus 720x1600 -> 1440x3200 2x integer scale ---- */
+static void
+test_0183(void)
+{
+    struct sweet_touch_geometry g;
+    struct sweet_touch_point p;
+    assert(sweet_touch_geometry_init_ex(&g, 1440, 3200, 0, 2));
+    assert(g.logical_w == 720 && g.logical_h == 1600);
+    assert(g.fit_h == 3200 && g.fit_band == 0);
+    assert(sweet_touch_geometry_point(&g, 0, 0, &p));
+    assert(p.nx == 0 && p.ny == 0);
+    assert(sweet_touch_geometry_point(&g, 720, 1600, &p));
+    assert(p.nx == 32768 && p.ny == 32768);
+    assert(sweet_touch_geometry_point(&g, 1439, 3199, &p));
+    assert(p.nx == 65490 && p.ny == 65515);
+    puts("PASS 0183 Venus 720x1600 2x integer scale geometry");
 }
 
 /* ---- 0181 multi-domain EPSS CPUfreq ---- */
@@ -300,6 +359,8 @@ main(void)
     test_0179();
     test_0180();
     test_0181();
+    test_0182();
+    test_0183();
     puts("venus performance suite host tests: ok");
     return 0;
 }

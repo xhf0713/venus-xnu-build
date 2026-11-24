@@ -38,22 +38,55 @@ PROFILES: dict[str, dict[str, str]] = {
         "extra": "cpumask=0x81 sweetfb_hz=10 venusxcall=1 venusbigfirst=1",
         "desc": "CPU0 + Cortex-X1 (0x700) pair with big-cores-first and xcall verification",
     },
+    "a78-quad-native": {
+        "extra": "cpumask=0x71 venusbigfirst=1 sweetfb_hz=30",
+        "desc": "1xA55 + 3xA78 (all 4 timer-verified), big-cores-first, native 1440x3200 baseline ADT, 30 Hz",
+    },
+    "a78-quad-cpufreq-a78": {
+        "extra": "cpumask=0x71 venusbigfirst=1 sweetfb_hz=30 venuscpufreq=1 venuscpufreq_mask=2",
+        "desc": "a78-quad-native + EPSS domain 1 (3xA78 -> 2.42 GHz) only, native 1440x3200, 30 Hz",
+        "epss_adt": "1",
+    },
+    "a78-quad-cpufreq-all": {
+        "extra": "cpumask=0x71 venusbigfirst=1 sweetfb_hz=30 venuscpufreq=1 venuscpufreq_mask=7",
+        "desc": "a78-quad-native + EPSS all 3 domains (1.80 / 2.42 / 2.84 GHz), native 1440x3200, 30 Hz",
+        "epss_adt": "1",
+    },
+    "a78-quad-scale2x": {
+        "extra": "cpumask=0x71 venusbigfirst=1 sweetfb_venus_fit=2 sweetfb_hz=60 venuscpufreq=1 venuscpufreq_mask=2",
+        "desc": "a78-quad + EPSS A78 2.42 GHz + 720x1600 2x integer scale (75% fewer pixels, non-notched), 60 Hz",
+        "epss_adt": "1",
+        "scale2x_adt": "1",
+    },
+    "a78-quad-fit": {
+        "extra": "cpumask=0x71 venusbigfirst=1 sweetfb_venus_fit=1 sweetfb_hz=30",
+        "desc": "1xA55 + 3xA78 (all 4 timer-verified), big-cores-first, 1125x2436 disp0+scaled fit, 30 Hz",
+        "fit_adt": "1",
+    },
+    "big5-native": {
+        "extra": "cpumask=0xf1 venusbigfirst=1 sweetfb_hz=30",
+        "desc": "1xA55 + 3xA78 + 1xX1, big-cores-first, native 1440x3200 baseline ADT, 30 Hz",
+    },
     "big5-fast": {
         "extra": "cpumask=0xf1 venusbigfirst=1 sweetfb_venus_fit=1 sweetfb_hz=30",
-        "desc": "1xA55 + 3xA78 + 1xX1, big-cores-first, 1125x2436 scaled fit (41% fewer pixels), 30 Hz",
+        "desc": "1xA55 + 3xA78 + 1xX1, big-cores-first, 1125x2436 disp0+scaled fit (41% fewer pixels), 30 Hz",
+        "fit_adt": "1",
     },
     "all8-fast": {
         "extra": "cpumask=0xff venusbigfirst=1 sweetfb_venus_fit=1 sweetfb_hz=30",
-        "desc": "All 8 cores (4xA55+3xA78+1xX1), big-cores-first, 1125x2436 scaled fit, 30 Hz",
+        "desc": "All 8 cores (4xA55+3xA78+1xX1), big-cores-first, 1125x2436 disp0+scaled fit, 30 Hz",
+        "fit_adt": "1",
     },
     "big5-cpufreq-ro": {
         "extra": "cpumask=0xf1 venusbigfirst=1 sweetfb_venus_fit=1 sweetfb_hz=30 venuscpufreq=2",
         "desc": "big5-fast + read-only 3-domain EPSS frequency inspection (0 writes)",
+        "fit_adt": "1",
         "epss_adt": "1",
     },
     "big5-cpufreq-big": {
         "extra": "cpumask=0xf1 venusbigfirst=1 sweetfb_venus_fit=1 sweetfb_hz=30 venuscpufreq=1 venuscpufreq_mask=6",
         "desc": "big5-fast + EPSS domain 1 (A78 2.42 GHz) & domain 2 (X1 2.84 GHz) only",
+        "fit_adt": "1",
         "epss_adt": "1",
     },
 }
@@ -67,8 +100,8 @@ def run(args: list[str]) -> None:
     subprocess.run(args, cwd=ROOT, check=True)
 
 
-def add_epss_to_adt(base_adt: Path, out_adt: Path) -> None:
-    """Clone baseline.adt and inject only the exact Venus EPSS DT shape/cells."""
+def customize_adt(base_adt: Path, out_adt: Path, *, add_epss: bool, fit_1125: bool, scale_720: bool = False) -> None:
+    """Clone baseline.adt and inject only exact requested Venus EPSS and/or disp0 canvas updates."""
     sys.path.insert(0, str(ROOT / "tools"))
     import adt  # type: ignore
     import struct
@@ -87,55 +120,62 @@ def add_epss_to_adt(base_adt: Path, out_adt: Path) -> None:
     if consumed != len(raw):
         raise SystemExit(f"unexpected ADT trailing bytes: {consumed} != {len(raw)}")
 
-    # Find max existing phandle to allocate fresh unique phandles.
-    max_ph = 0
-
-    def scan_ph(node) -> None:
-        nonlocal max_ph
-        for name, _, val in node.props:
-            if name == "AAPL,phandle" and len(val) == 4:
-                v = struct.unpack("<I", val)[0]
-                if v > max_ph:
-                    max_ph = v
-        for ch in node.children:
-            scan_ph(ch)
-
-    scan_ph(root)
-
-    def next_ph() -> tuple[str, int, bytes]:
-        nonlocal max_ph
-        max_ph += 1
-        return ("AAPL,phandle", 0, u32(max_ph))
-
-    # Add qcom,freq-domain to cpu0..cpu7 if missing
-    cpus_node = next(c for c in root.children if c.name == "cpus")
-    for idx, c in enumerate(cpus_node.children):
-        if any(p[0] == "qcom,freq-domain" for p in c.props):
-            continue
-        dom = 0 if idx < 4 else (1 if idx < 7 else 2)
-        c.props.append(("qcom,freq-domain", 0, u32(3, dom, 4)))
-
-    # Add /soc/qcom,cpufreq-hw if missing
-    if not any(c.name == "soc" for c in root.children):
-        epss = adt.Node()
-        epss.props = [
-            ("name", 0, cstr("qcom,cpufreq-hw")),
-            next_ph(),
-            ("compatible", 0, cstr("qcom,cpufreq-hw-epss")),
-            ("reg", 0, u64(0x18591000, 0x1000, 0x18592000, 0x1000, 0x18593000, 0x1000)),
-            ("qcom,lut-row-size", 0, u32(4)),
-            ("qcom,skip-enable-check", 0, b""),
-            ("#freq-domain-cells", 0, u32(2)),
+    if fit_1125 or scale_720:
+        cw, ch = (720, 1600) if scale_720 else (1125, 2436)
+        arm_io = next(c for c in root.children if c.name == "arm-io")
+        disp0 = next(c for c in arm_io.children if c.name == "disp0")
+        disp0.props = [
+            (k, f, u32(cw) if k == "canvas-width" else (u32(ch) if k == "canvas-height" else v))
+            for k, f, v in disp0.props
         ]
-        soc = adt.Node()
-        soc.props = [
-            ("name", 0, cstr("soc")),
-            next_ph(),
-            ("#address-cells", 0, u32(2)),
-            ("#size-cells", 0, u32(2)),
-        ]
-        soc.children = [epss]
-        root.children.append(soc)
+
+    if add_epss:
+        max_ph = 0
+
+        def scan_ph(node) -> None:
+            nonlocal max_ph
+            for name, _, val in node.props:
+                if name == "AAPL,phandle" and len(val) == 4:
+                    v = struct.unpack("<I", val)[0]
+                    if v > max_ph:
+                        max_ph = v
+            for ch in node.children:
+                scan_ph(ch)
+
+        scan_ph(root)
+
+        def next_ph() -> tuple[str, int, bytes]:
+            nonlocal max_ph
+            max_ph += 1
+            return ("AAPL,phandle", 0, u32(max_ph))
+
+        cpus_node = next(c for c in root.children if c.name == "cpus")
+        for idx, c in enumerate(cpus_node.children):
+            if any(p[0] == "qcom,freq-domain" for p in c.props):
+                continue
+            dom = 0 if idx < 4 else (1 if idx < 7 else 2)
+            c.props.append(("qcom,freq-domain", 0, u32(3, dom, 4)))
+
+        if not any(c.name == "soc" for c in root.children):
+            epss = adt.Node()
+            epss.props = [
+                ("name", 0, cstr("qcom,cpufreq-hw")),
+                next_ph(),
+                ("compatible", 0, cstr("qcom,cpufreq-hw-epss")),
+                ("reg", 0, u64(0x18591000, 0x1000, 0x18592000, 0x1000, 0x18593000, 0x1000)),
+                ("qcom,lut-row-size", 0, u32(4)),
+                ("qcom,skip-enable-check", 0, b""),
+                ("#freq-domain-cells", 0, u32(2)),
+            ]
+            soc = adt.Node()
+            soc.props = [
+                ("name", 0, cstr("soc")),
+                next_ph(),
+                ("#address-cells", 0, u32(2)),
+                ("#size-cells", 0, u32(2)),
+            ]
+            soc.children = [epss]
+            root.children.append(soc)
 
     out_adt.write_bytes(adt.serialize(root))
 
@@ -145,7 +185,7 @@ def main() -> int:
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--profiles", nargs="+", choices=sorted(PROFILES),
-                        default=["x1-pair", "big5-fast", "all8-fast", "big5-cpufreq-ro", "big5-cpufreq-big"])
+                        default=["x1-pair", "big5-native", "big5-fast", "all8-fast", "big5-cpufreq-ro", "big5-cpufreq-big"])
     args = parser.parse_args()
 
     kernel = args.kernel.resolve()
@@ -170,9 +210,15 @@ def main() -> int:
         cdir.mkdir(parents=True)
 
         adt_path = UI / "baseline.adt"
-        if cfg.get("epss_adt"):
-            adt_path = cdir / "epss.adt"
-            add_epss_to_adt(UI / "baseline.adt", adt_path)
+        if cfg.get("epss_adt") or cfg.get("fit_adt") or cfg.get("scale2x_adt"):
+            adt_path = cdir / "custom.adt"
+            customize_adt(
+                UI / "baseline.adt",
+                adt_path,
+                add_epss=bool(cfg.get("epss_adt")),
+                fit_1125=bool(cfg.get("fit_adt")),
+                scale_720=bool(cfg.get("scale2x_adt")),
+            )
 
         cmd_file = cdir / "cmdline.txt"
         cmd_file.write_bytes(cmd)

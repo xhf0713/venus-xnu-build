@@ -1,0 +1,177 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index e3225a9..bac57bb 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -242,8 +242,9 @@ public:
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 	SweetFBStatsShared fStatsShared;
+ 	SweetFBStatsState  fStats;
+-	/* (venus 0180) Opt-in 1125x2436 -> 1440x3200 32/25 upscale (sweetfb_venus_fit=1). */
++	/* (venus 0180/0183) Opt-in display scaling: fit=1 (1125x2436 32/25), fit=2 (720x1600 2x). */
+ 	bool          fVenusFit;
++	bool          fVenusScale2x;
+ 	bool          fVenusBandsCleared;
+ 	uint32_t      fFitBand, fFitHeight;
+ 	uint32_t     *fXMap;
+@@ -389,12 +390,26 @@ AppleCLCD::start(IOService *provider)
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+ 	fVenusFit = false;
++	fVenusScale2x = false;
+ 	fVenusBandsCleared = false;
+ 	fFitBand = 0;
+ 	fFitHeight = 0;
+ 	fXMap = NULL;
+ 	fRowBuf = NULL;
+-	if (!native && venus == 1 && venusFit == 1 && fWidth == 1440u && fHeight == 3200u) {
++	if (!native && venus == 1 && venusFit == 2 && fWidth == 1440u && fHeight == 3200u) {
++		fRowBuf = (uint32_t *)IOMallocData(fWidth * sizeof(uint32_t));
++		if (fRowBuf != NULL) {
++			fLogicalW = 720u;
++			fLogicalH = 1600u;
++			fFitHeight = fHeight;
++			fFitBand = 0u;
++			fVenusFit = true;
++			fVenusScale2x = true;
++			fVenusBandsCleared = true;
++			IOLog("SWEET FB: Venus 720x1600 2x integer scale enabled -> %ux%u\n",
++			    fWidth, fHeight);
++		}
++	} else if (!native && venus == 1 && venusFit == 1 && fWidth == 1440u && fHeight == 3200u) {
+ 		fXMap = (uint32_t *)IOMallocData(fWidth * sizeof(uint32_t));
+ 		fRowBuf = (uint32_t *)IOMallocData(fWidth * sizeof(uint32_t));
+ 		if (fXMap != NULL && fRowBuf != NULL) {
+@@ -894,48 +909,69 @@ AppleCLCD::present(const uint8_t *rec, bool measure)
+ 			}
+ 			if (src != 0 && bpe == 4) {
+ 				uint64_t copyBegin = measure ? mach_absolute_time() : 0;
+-				uint32_t px0 = ((uint32_t)dx * 32u) / 25u;
+-				uint32_t px1 = ((uint32_t)(dx + w) * 32u + 24u) / 25u;
+-				if (px1 > fWidth) {
+-					px1 = fWidth;
+-				}
+-				uint32_t py0 = fFitBand + ((uint32_t)dy * 32u) / 25u;
+-				uint32_t py1 = fFitBand + ((uint32_t)(dy + h) * 32u + 24u) / 25u;
+-				if (py1 > fFitBand + fFitHeight) {
+-					py1 = fFitBand + fFitHeight;
+-				}
+-				uint32_t span = px1 > px0 ? px1 - px0 : 0u;
+-				uint32_t prevSrcY = UINT32_MAX;
+-				for (uint32_t py = py0; py < py1 && span > 0u; py++) {
+-					uint32_t ly = ((py - fFitBand) * 25u) / 32u;
+-					if (ly < (uint32_t)dy) {
+-						ly = (uint32_t)dy;
+-					} else if (ly >= (uint32_t)(dy + h)) {
+-						ly = (uint32_t)(dy + h - 1);
++				uint64_t copyBytes = 0;
++				if (fVenusScale2x) {
++					uint32_t px0 = (uint32_t)dx * 2u;
++					uint32_t span = (uint32_t)w * 2u;
++					uint64_t *d64 = (uint64_t *)fRowBuf;
++					for (uint32_t ly = 0; ly < (uint32_t)h; ly++) {
++						const uint32_t *srow = (const uint32_t *)(src + start + (uint64_t)(sy + (int32_t)ly) * row) + sx;
++						for (uint32_t i = 0; i < (uint32_t)w; i++) {
++							uint64_t p = srow[i];
++							d64[i] = p | (p << 32);
++						}
++						uint32_t py = ((uint32_t)dy + ly) * 2u;
++						memcpy((void *)(fPixels + (uint64_t)py * fRowBytes + (uint64_t)px0 * 4u),
++						    fRowBuf, (size_t)span * 4u);
++						memcpy((void *)(fPixels + (uint64_t)(py + 1u) * fRowBytes + (uint64_t)px0 * 4u),
++						    fRowBuf, (size_t)span * 4u);
++					}
++					copyBytes = (uint64_t)span * (uint64_t)h * 2u * 4u;
++				} else {
++					uint32_t px0 = ((uint32_t)dx * 32u) / 25u;
++					uint32_t px1 = ((uint32_t)(dx + w) * 32u + 24u) / 25u;
++					if (px1 > fWidth) {
++						px1 = fWidth;
+ 					}
+-					uint32_t srcY = (uint32_t)sy + (ly - (uint32_t)dy);
+-					if (srcY != prevSrcY) {
+-						const uint32_t *srow = (const uint32_t *)(src + start + (uint64_t)srcY * row);
+-						for (uint32_t i = 0; i < span; i++) {
+-							uint32_t lx = fXMap[px0 + i];
+-							if (lx < (uint32_t)dx) {
+-								lx = (uint32_t)dx;
+-							} else if (lx >= (uint32_t)(dx + w)) {
+-								lx = (uint32_t)(dx + w - 1);
++					uint32_t py0 = fFitBand + ((uint32_t)dy * 32u) / 25u;
++					uint32_t py1 = fFitBand + ((uint32_t)(dy + h) * 32u + 24u) / 25u;
++					if (py1 > fFitBand + fFitHeight) {
++						py1 = fFitBand + fFitHeight;
++					}
++					uint32_t span = px1 > px0 ? px1 - px0 : 0u;
++					uint32_t prevSrcY = UINT32_MAX;
++					for (uint32_t py = py0; py < py1 && span > 0u; py++) {
++						uint32_t ly = ((py - fFitBand) * 25u) / 32u;
++						if (ly < (uint32_t)dy) {
++							ly = (uint32_t)dy;
++						} else if (ly >= (uint32_t)(dy + h)) {
++							ly = (uint32_t)(dy + h - 1);
++						}
++						uint32_t srcY = (uint32_t)sy + (ly - (uint32_t)dy);
++						if (srcY != prevSrcY) {
++							const uint32_t *srow = (const uint32_t *)(src + start + (uint64_t)srcY * row);
++							for (uint32_t i = 0; i < span; i++) {
++								uint32_t lx = fXMap[px0 + i];
++								if (lx < (uint32_t)dx) {
++									lx = (uint32_t)dx;
++								} else if (lx >= (uint32_t)(dx + w)) {
++									lx = (uint32_t)(dx + w - 1);
++								}
++								fRowBuf[i] = srow[(uint32_t)sx + (lx - (uint32_t)dx)];
+ 							}
+-							fRowBuf[i] = srow[(uint32_t)sx + (lx - (uint32_t)dx)];
++							prevSrcY = srcY;
+ 						}
+-						prevSrcY = srcY;
++						memcpy((void *)(fPixels + (uint64_t)py * fRowBytes + (uint64_t)px0 * 4u),
++						    fRowBuf, (size_t)span * 4u);
+ 					}
+-					memcpy((void *)(fPixels + (uint64_t)py * fRowBytes + (uint64_t)px0 * 4u),
+-					    fRowBuf, (size_t)span * 4u);
++					copyBytes = (uint64_t)span * (uint64_t)(py1 > py0 ? py1 - py0 : 0u) * 4u;
+ 				}
+ 				if (measure) {
+ 					uint64_t copyEnd = mach_absolute_time();
+ 					if (sweet_fb_stats_interval(copyBegin, copyEnd, fStats.epoch, fStats.deadline)) {
+ 						sweet_fb_stats_time(fStats.w.copy, copyBegin, copyEnd);
+ 						sweet_fb_stats_inc(fStats.w.layers);
+-						sweet_fb_stats_inc(fStats.w.bytes, (uint64_t)span * (uint64_t)(py1 > py0 ? py1 - py0 : 0u) * 4u);
++						sweet_fb_stats_inc(fStats.w.bytes, copyBytes);
+ 						if (!copied) {
+ 							copied = true;
+ 							sweet_fb_stats_inc(fStats.w.copiedPresents);
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 2c2c495..4030866 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -445,7 +445,7 @@ SweetHIDTouch::start(IOService *provider)
+ 		IOLog("SWEET HID: no console size; using Apollo touch defaults\n");
+ 	}
+ 	if (!sweet_touch_geometry_init_ex(&fGeometry, video.v_width, video.v_height, native,
+-	    venus == 1 && venusFit == 1 ? 1 : 0)) {
++	    venus == 1 && (venusFit == 1 || venusFit == 2) ? venusFit : 0)) {
+ 		IOLog("SWEET HID: invalid touch/display geometry %lux%lu; touch service off\n",
+ 		    video.v_width, video.v_height);
+ 		return false;
+diff --git a/iokit/Kernel/arm/hid/SweetTouchGeometry.h b/iokit/Kernel/arm/hid/SweetTouchGeometry.h
+index dd3a85b..602b461 100644
+--- a/iokit/Kernel/arm/hid/SweetTouchGeometry.h
++++ b/iokit/Kernel/arm/hid/SweetTouchGeometry.h
+@@ -56,6 +56,14 @@ sweet_touch_geometry_init_ex(struct sweet_touch_geometry *geometry,
+ 		value.off_y = 0;
+ 		value.fit_h = (SWEET_TOUCH_CANVAS_H * 32) / 25;
+ 		value.fit_band = (value.panel_h - value.fit_h) / 2;
++	} else if (!native && venus_fit == 2 && value.panel_w == 1440 && value.panel_h == 3200) {
++		/* Exact 2x integer upscale of 720x1600 onto 1440x3200 (zero bands). */
++		value.logical_w = 720;
++		value.logical_h = 1600;
++		value.off_x = 0;
++		value.off_y = 0;
++		value.fit_h = 3200;
++		value.fit_band = 0;
+ 	} else {
+ 		if (!native && value.panel_w <= SWEET_TOUCH_CANVAS_W &&
+ 		    value.panel_h <= SWEET_TOUCH_CANVAS_H) {
