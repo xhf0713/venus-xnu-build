@@ -1,0 +1,325 @@
+diff --git a/bsd/dev/venus_gpu/venus_gmu_bootstrap.h b/bsd/dev/venus_gpu/venus_gmu_bootstrap.h
+index dfc8546..9c28645 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_bootstrap.h
++++ b/bsd/dev/venus_gpu/venus_gmu_bootstrap.h
+@@ -49,6 +49,13 @@ enum vg2_result v167_observed_dependencies(const struct v164_ref *, const struct
+     uint32_t required, struct v164_dependency_view *, uint64_t deadline_us);
+ enum vg2_result v167_observed_v161(const struct v164_ref *, const struct v163_scope *,
+     const struct v161_binding *, struct v161_dependencies *, uint64_t deadline_us);
++struct v167_diag {
++    uint32_t qmp_state, qmp_local_len, qmp_peer_len;
++    uint32_t v167_stage, v167_last_stage, v167_committed, v167_steps;
++    uint32_t pll_words[7];
++    uint32_t rsc_irq_en, rsc_irq_st, tcs0_ctrl, tcs0_en, tcs1_ctrl, tcs1_en;
++};
++void v167_diag_snapshot(struct v167_diag *out);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/bsd/dev/venus_gpu/venus_gmu_bootstrap.owner.inc b/bsd/dev/venus_gpu/venus_gmu_bootstrap.owner.inc
+index a6eacd1..91a6c55 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_bootstrap.owner.inc
++++ b/bsd/dev/venus_gpu/venus_gmu_bootstrap.owner.inc
+@@ -30,10 +30,13 @@ static struct {
+     uint64_t end_us,cookie,pll_started_us,last_us;
+     uint32_t old_vote;
+     bool write_attempted,unknown_retained;
++    enum v167_stage last_stage;
++    struct v164_pll_raw diag_pll;
+ } rh_boot;
+ static enum vg2_result boot_fail(enum vg2_result r)
+ {
+     if(r==VG2_AGAIN)r=VG2_STALE; /* terminal never masquerades as pending */
++    if(rh_boot.stage!=V167_FAILED)rh_boot.last_stage=rh_boot.stage;
+     rh_boot.failure=r;rh_boot.stage=V167_FAILED;
+     rh_boot.unknown_retained|=rh_boot.write_attempted;
+     if(rh_boot.write_attempted)v163_fail(&rh_gpu.engine,r);
+@@ -86,6 +89,7 @@ static enum vg2_result boot_pll(const struct v163_scope *scope,struct v164_pll_r
+ {
+     static const uint32_t off[7]={0,4,0xc,0x38,0x40,0x2018,0x2000};
+     for(unsigned i=0;i<7u;i++)if(!boot_read(scope,i<5u?rh_boot.gcc:rh_boot.votes,off[i],&raw->words[i],end))return boot_io_error();
++    rh_boot.diag_pll=*raw;
+     return VG2_OK;
+ }
+ static enum vg2_result boot_fresh(const struct v163_scope *scope,bool require_enabled,
+@@ -275,3 +279,22 @@ enum vg2_result v167_observed_v161(const struct v164_ref *observed,const struct
+         .cx_level=pins.level[0],.mx_level=pins.level[1],.hub_div_raw=V161_HUB_DIV_UNKNOWN};
+     return VG2_OK;
+ }
++void v167_diag_snapshot(struct v167_diag *out)
++{
++    if(!out)return;
++    *out=(struct v167_diag){0};
++    out->qmp_state=(uint32_t)rh_gpu.engine.qmp_state;
++    out->qmp_local_len=rh_gpu.engine.diag_local_len;
++    out->qmp_peer_len=rh_gpu.engine.diag_peer_len;
++    out->v167_stage=(uint32_t)rh_boot.stage;
++    out->v167_last_stage=(uint32_t)(rh_boot.stage==V167_FAILED?rh_boot.last_stage:rh_boot.stage);
++    out->v167_committed=rh_boot.committed;
++    out->v167_steps=rh_boot.steps;
++    for(unsigned i=0;i<7u;i++)out->pll_words[i]=rh_boot.diag_pll.words[i];
++    out->rsc_irq_en=rh_gpu.engine.diag_rsc_irq_en;
++    out->rsc_irq_st=rh_gpu.engine.diag_rsc_irq_st;
++    out->tcs0_ctrl=rh_gpu.engine.diag_tcs0_ctrl;
++    out->tcs0_en=rh_gpu.engine.diag_tcs0_en;
++    out->tcs1_ctrl=rh_gpu.engine.diag_tcs1_ctrl;
++    out->tcs1_en=rh_gpu.engine.diag_tcs1_en;
++}
+diff --git a/bsd/dev/venus_gpu/venus_gmu_bootstrap_rsc.c b/bsd/dev/venus_gpu/venus_gmu_bootstrap_rsc.c
+index 2fc2c1c..f82ea06 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_bootstrap_rsc.c
++++ b/bsd/dev/venus_gpu/venus_gmu_bootstrap_rsc.c
+@@ -81,6 +81,9 @@ enum vg2_result v167_rsc_submit_impl(struct v163_engine *e,const void *scope,enu
+     if(!t->addr[0]||(t->addr[0]&3u)||((t->addr[0]>>16)&7u)!=3u)
+         return v163_fail(e,VG2_FORMAT);
+     if(!r_snapshot(e,&a)||!r_snapshot(e,&b))return e->error;
++    e->diag_rsc_irq_en=a.irq_enable;e->diag_rsc_irq_st=a.irq_status;
++    e->diag_tcs0_ctrl=a.tcs[0].control;e->diag_tcs0_en=a.tcs[0].enable;
++    e->diag_tcs1_ctrl=a.tcs[1].control;e->diag_tcs1_en=a.tcs[1].enable;
+     if(!r_equal(&a,&b))return VG2_AGAIN;
+     for(unsigned slot=0;slot<8u;++slot) {
+         /*167: preserve S/W even with equal resource; check ALL ACTIVE plan
+diff --git a/bsd/dev/venus_gpu/venus_gmu_dependencies.c b/bsd/dev/venus_gpu/venus_gmu_dependencies.c
+index 9464125..5bf7b30 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_dependencies.c
++++ b/bsd/dev/venus_gpu/venus_gmu_dependencies.c
+@@ -29,9 +29,14 @@ v164_pll_decode(const struct v164_pll_raw *r,uint32_t xo,struct v164_pll_decoded
+     if(integral>UINT64_MAX-fraction||integral+fraction>UINT32_MAX)return VG2_LIMIT;
+     uint32_t rate=(uint32_t)(integral+fraction);
+     out->main_hz=rate;out->div_hz=rate/2u;out->reference_nominal_hz=xo;
+-    out->output_enabled=(mode&BIT(0))&&(op&1u);
+     out->locked=(mode&BIT(31))!=0;out->vote_mode=(user&BIT(21))!=0;
+     out->apps_vote_observed=(r->words[5]&1u)!=0;
++    /* SM8350 Lucid 5LPE (Linux clk-alpha-pll.c alpha_pll_lucid_5lpe_enable):
++     * when LUCID_5LPE_ENABLE_VOTE_RUN (USER_CTL BIT(21)) is set, HW voting
++     * runs the PLL via FSM and checks PLL_LOCK_DET (MODE BIT(31)); SW-only
++     * PLL_OPMODE (0x38) remains 0 (STANDBY). */
++    out->output_enabled=((mode&BIT(0))&&(op&1u))||
++        (out->vote_mode&&out->locked&&out->apps_vote_observed);
+     return VG2_OK;
+ }
+ bool v164_pll_stable(const struct v164_pll_raw *a,const struct v164_pll_raw *b)
+diff --git a/bsd/dev/venus_gpu/venus_gmu_platform.c b/bsd/dev/venus_gpu/venus_gmu_platform.c
+index ec3b370..322d614 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.c
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.c
+@@ -95,6 +95,7 @@ static struct v169_context {
+     struct v165_fault_view faults;
+     struct v161_irq_receipt irq;
+     struct v169_window windows[9];
++    uint32_t last_stage,last_power_state,last_p2_state;
+ } owner;
+ static struct v169_token token_slots[V169_SCOPE_COUNT];
+ static bool same(const void *aa,const void *bb,size_t n)
+@@ -115,6 +116,7 @@ static enum vg2_result tick(uint64_t end)
+ static enum vg2_result poison(enum vg2_result r)
+ {
+     if(r==VG2_OK||r==VG2_AGAIN)r=VG2_IO;
++    if(owner.stage!=V169_FAILED)owner.last_stage=(uint32_t)owner.stage;
+     unsigned empty=0;
+     if(__atomic_compare_exchange_n(&owner.stop,&empty,(unsigned)r+1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))owner.failure=r;
+     owner.stage=V169_FAILED;return (enum vg2_result)(__atomic_load_n(&owner.stop,__ATOMIC_ACQUIRE)-1u);
+@@ -942,7 +944,9 @@ static enum vg2_result step_locked(void)
+         owner.operation_deadline=owner.last_us+2000000u;owner.stage=V169_QMP_OPEN;return VG2_AGAIN;
+     }
+     if(owner.stage==V169_PREPARE){
++        if(owner.power.state!=V161_FAILED)owner.last_power_state=(uint32_t)owner.power.state;
+         r=v161_prepare_step(&owner.power);
++        if(owner.power.state!=V161_FAILED)owner.last_power_state=(uint32_t)owner.power.state;
+         if(r==VG2_OK){
+             if(owner.power.state!=V161_PREPARED||!owner.bootstrap||!owner.observation)return VG2_MISSING;
+             if(tick(UINT64_MAX)!=VG2_OK||owner.last_us>UINT64_MAX-1000000u)return VG2_CLOCK;
+@@ -951,7 +955,9 @@ static enum vg2_result step_locked(void)
+         return r;
+     }
+     if(owner.stage==V169_P2){
++        if(owner.p2.state!=VG2_P2_FAILED)owner.last_p2_state=(uint32_t)owner.p2.state;
+         r=vg2_p2_step(&owner.p2);
++        if(owner.p2.state!=VG2_P2_FAILED)owner.last_p2_state=(uint32_t)owner.p2.state;
+         if(r==VG2_OK){
+             if(owner.p2.state!=VG2_P2_ACK_OBSERVED||!owner.p2.fresh_fw_init_observed||
+                 !owner.p2.fresh_hfi_status_observed||!owner.p2.ack_header||
+@@ -1032,11 +1038,59 @@ enum vg2_result v169_result_query(const struct v169_platform_ref *ref,struct v16
+     if(!__atomic_compare_exchange_n(&owner.api_lock,&unlocked,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return VG2_AGAIN;
+     enum vg2_result r=stopped();
+     if(r==VG2_OK&&owner.stage!=V169_ACK_OBSERVED)r=VG2_AGAIN;
+-    *out=(struct v169_result){owner.stage,r,owner.power.state,owner.p2.state,owner.last_us,
+-        owner.identity.epoch,owner.identity.run_nonce,owner.post_sampled,owner.native?owner.native->dt_chipid:0u,
+-        owner.token_count,owner.writes,owner.confirmed_reset,owner.p2.ack_version,
+-        owner.memory_owner!=NULL,owner.p2.fresh_fw_init_observed,owner.stage==V169_ACK_OBSERVED,
+-        owner.p2.startup_votes_acked,owner.p2.startup_votes_complete};
++    out->stage=owner.stage;
++    out->result=r;
++    out->power_state=owner.power.state;
++    out->p2_state=owner.p2.state;
++    out->sampled_at_us=owner.last_us;
++    out->ownership_epoch=owner.identity.epoch;
++    out->run_nonce=owner.identity.run_nonce;
++    out->post_sampled_at_us=owner.post_sampled;
++    out->dt_source_chipid=owner.native?owner.native->dt_chipid:0u;
++    out->scopes=owner.token_count;
++    out->writes=owner.writes;
++    out->confirmed_reset=owner.confirmed_reset;
++    out->ack_version=owner.p2.ack_version;
++    out->mappings_retained=owner.memory_owner!=NULL;
++    out->firmware_init_observed=owner.p2.fresh_fw_init_observed;
++    out->fresh_version_ack=owner.stage==V169_ACK_OBSERVED;
++    out->startup_votes_acked=owner.p2.startup_votes_acked;
++    out->startup_votes_complete=owner.p2.startup_votes_complete;
++    out->diag_last_stage=owner.stage==V169_FAILED?owner.last_stage:(uint32_t)owner.stage;
++    out->diag_last_power_state=owner.power.state==V161_FAILED?owner.last_power_state:(uint32_t)owner.power.state;
++    out->diag_last_p2_state=owner.p2.state==VG2_P2_FAILED?owner.last_p2_state:(uint32_t)owner.p2.state;
++    out->diag_power_op_index=owner.power.op_index;
++    out->diag_power_op_count=owner.power.op_count;
++#ifndef V169_HOST_TEST
++    {
++        struct v167_diag d167={0};
++        struct v170_diag d170={0};
++        v167_diag_snapshot(&d167);
++        v170_diag_snapshot(&d170);
++        out->diag_qmp_state=d167.qmp_state;
++        out->diag_qmp_local_len=d167.qmp_local_len;
++        out->diag_qmp_peer_len=d167.qmp_peer_len;
++        out->diag_v167_stage=d167.v167_stage;
++        out->diag_v167_last_stage=d167.v167_last_stage;
++        out->diag_v167_committed=d167.v167_committed;
++        out->diag_v167_steps=d167.v167_steps;
++        for(unsigned i=0;i<7u;i++)out->diag_pll_words[i]=d167.pll_words[i];
++        out->diag_rsc_irq_en=d167.rsc_irq_en;
++        out->diag_rsc_irq_st=d167.rsc_irq_st;
++        out->diag_tcs0_ctrl=d167.tcs0_ctrl;
++        out->diag_tcs0_en=d167.tcs0_en;
++        out->diag_tcs1_ctrl=d167.tcs1_ctrl;
++        out->diag_tcs1_en=d167.tcs1_en;
++        out->diag_v170_stage=d170.stage;
++        out->diag_v170_last_stage=d170.last_stage;
++        out->diag_v170_reason=d170.reason;
++        out->diag_v170_cfg_ahb=d170.actual.gcc_cfg_ahb;
++        out->diag_v170_cx_gdscr=d170.actual.cx_gdscr;
++        out->diag_v170_cx_status=d170.actual.cx_status;
++        out->diag_v170_gx_gdscr=d170.actual.gx_gdscr;
++        out->diag_v170_gx_clamp=d170.actual.gx_clamp;
++    }
++#endif
+     __atomic_store_n(&owner.api_lock,0u,__ATOMIC_RELEASE);return VG2_OK;
+ }
+ 
+diff --git a/bsd/dev/venus_gpu/venus_gmu_platform.h b/bsd/dev/venus_gpu/venus_gmu_platform.h
+index 7f0aad4..0b91b1a 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.h
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.h
+@@ -20,6 +20,14 @@ struct v169_result {
+     bool mappings_retained, firmware_init_observed, fresh_version_ack;
+     uint32_t startup_votes_acked;
+     bool startup_votes_complete;
++    uint32_t diag_last_stage, diag_last_power_state, diag_last_p2_state;
++    uint32_t diag_power_op_index, diag_power_op_count;
++    uint32_t diag_qmp_state, diag_qmp_local_len, diag_qmp_peer_len;
++    uint32_t diag_v167_stage, diag_v167_last_stage, diag_v167_committed, diag_v167_steps;
++    uint32_t diag_pll_words[7];
++    uint32_t diag_rsc_irq_en, diag_rsc_irq_st, diag_tcs0_ctrl, diag_tcs0_en, diag_tcs1_ctrl, diag_tcs1_en;
++    uint32_t diag_v170_stage, diag_v170_last_stage, diag_v170_reason;
++    uint32_t diag_v170_cfg_ahb, diag_v170_cx_gdscr, diag_v170_cx_status, diag_v170_gx_gdscr, diag_v170_gx_clamp;
+ };
+ /* Default off, one-shot source validation and callable bounded stages. No
+  * automatic boot caller/worker, device operation or teardown. Exact driver
+diff --git a/bsd/dev/venus_gpu/venus_gmu_provider.c b/bsd/dev/venus_gpu/venus_gmu_provider.c
+index fa9e18d..6e1d414 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_provider.c
++++ b/bsd/dev/venus_gpu/venus_gmu_provider.c
+@@ -41,6 +41,7 @@ static struct {
+     uint64_t end_us,last_us,next_poll;
+     uint32_t gcc_initial,gcc_target,gdscr_target;
+     bool write_attempted,cx_write_attempted;
++    enum stage last_stage;
+ } provider;
+ static bool equal(const uint8_t *a,const uint8_t *b,size_t n)
+ {for(size_t i=0;i<n;i++)if(a[i]!=b[i])return false;return true;}
+@@ -51,6 +52,7 @@ static bool now_us(uint64_t *us)
+ static enum vg2_result stop(enum vg2_result result,enum v170_reason reason)
+ {
+     if(result==VG2_AGAIN)result=VG2_STALE;
++    if(provider.stage!=STOPPED)provider.last_stage=provider.stage;
+     provider.stage=STOPPED;provider.failure=result;provider.receipt.reason=reason;provider.receipt.provider_configured=false;
+     provider.receipt.unknown_retained|=provider.write_attempted;return result;
+ }
+@@ -254,4 +256,13 @@ const char *v170_reason_name(enum v170_reason reason)
+     static const char *const names[]={"not-bound","management-clock-pending","cold-provider-pending","cold-provider-configured","inherited-on-no-handoff","transition-conflict","inherited-gx-conflict","source-changed","unknown-write-retained","provider-failed"};
+     return (unsigned)reason<sizeof(names)/sizeof(names[0])?names[reason]:"invalid-reason";
+ }
++void v170_diag_snapshot(struct v170_diag *out)
++{
++    if(!out)return;
++    *out=(struct v170_diag){0};
++    out->stage=(uint32_t)provider.stage;
++    out->last_stage=(uint32_t)(provider.stage==STOPPED?provider.last_stage:provider.stage);
++    out->reason=(uint32_t)provider.receipt.reason;
++    out->actual=provider.receipt.actual;
++}
+ #endif
+diff --git a/bsd/dev/venus_gpu/venus_gmu_provider.h b/bsd/dev/venus_gpu/venus_gmu_provider.h
+index 3c9290a..44fe5eb 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_provider.h
++++ b/bsd/dev/venus_gpu/venus_gmu_provider.h
+@@ -36,6 +36,11 @@ enum vg2_result v170_provider_query(const struct v170_ref *,const struct v163_sc
+     const struct v161_session *,const struct v161_identity *,const struct vgr_live_ref *,
+     struct v170_receipt *,uint64_t deadline_us);
+ const char *v170_reason_name(enum v170_reason);
++struct v170_diag {
++    uint32_t stage, last_stage, reason;
++    struct v170_tuple actual;
++};
++void v170_diag_snapshot(struct v170_diag *out);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/bsd/dev/venus_gpu/venus_gmu_transport_internal.h b/bsd/dev/venus_gpu/venus_gmu_transport_internal.h
+index 907b427..a3e296d 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_transport_internal.h
++++ b/bsd/dev/venus_gpu/venus_gmu_transport_internal.h
+@@ -53,6 +53,9 @@ struct v163_engine {
+     uint64_t qmp_open_end_us, qmp_tx_end_us, qmp_cookie, qmp_ack_us;
+     const struct v167_resource_plan *bootstrap_plan; /*source-private167*/
+     struct v163_rsc_tx rsc[V163_RSC_TXNS];
++    uint32_t diag_local_len, diag_peer_len;
++    uint32_t diag_rsc_irq_en, diag_rsc_irq_st;
++    uint32_t diag_tcs0_ctrl, diag_tcs0_en, diag_tcs1_ctrl, diag_tcs1_en;
+ };
+ enum vg2_result v163_begin(struct v163_engine *, const void *, uint64_t);
+ bool v163_read(struct v163_engine *, uint64_t, uint32_t *);
+diff --git a/bsd/dev/venus_gpu/venus_gmu_transport_qmp.c b/bsd/dev/venus_gpu/venus_gmu_transport_qmp.c
+index 1413c2b..4bb2c92 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_transport_qmp.c
++++ b/bsd/dev/venus_gpu/venus_gmu_transport_qmp.c
+@@ -122,6 +122,7 @@ enum vg2_result v163_qmp_submit_impl(struct v163_engine *e,const void *scope,
+     if(!q_ready(e,d)||!v163_irq_quiet(e,true))return e->error;
+     if(!v163_read(e,V163_MSGRAM_PA+e->local_offset,&len)||
+         !v163_read(e,V163_MSGRAM_PA+e->peer_offset,&peerlen))return e->error;
++    e->diag_local_len=len;e->diag_peer_len=peerlen;
+     if(len||peerlen)return VG2_AGAIN; /* no write in this submit call */
+     if(!v163_now(e,&now))return e->error;
+     if(now>UINT64_MAX-UINT64_C(1000000)||!e->next_cookie||e->next_cookie==UINT64_MAX)
+diff --git a/bsd/dev/venus_gpu/venus_gmu_worker.c b/bsd/dev/venus_gpu/venus_gmu_worker.c
+index db55ead..7b92bdf 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_worker.c
++++ b/bsd/dev/venus_gpu/venus_gmu_worker.c
+@@ -118,6 +118,19 @@ static void report(const struct v169_result *r,enum vg2_result worker_result,uns
+         r->confirmed_reset,r->post_sampled_at_us);
+     if(r->fresh_version_ack)printf("VENUS GMU171: ack-version=0x%08x\n",r->ack_version);
+     printf("VENUS GMU177: startup-votes=%u/7 complete=%u\n",r->startup_votes_acked,r->startup_votes_complete);
++    printf("VENUS GMU182: diag last_stage=%u power_last=%u op=%u/%u p2_last=%u qmp=%u len=%u/%u v167=%u/%u comm=0x%x v167steps=%u\n",
++        r->diag_last_stage,r->diag_last_power_state,r->diag_power_op_index,r->diag_power_op_count,
++        r->diag_last_p2_state,r->diag_qmp_state,r->diag_qmp_local_len,r->diag_qmp_peer_len,
++        r->diag_v167_stage,r->diag_v167_last_stage,r->diag_v167_committed,r->diag_v167_steps);
++    printf("VENUS GMU182: diag pll=0x%x/0x%x/0x%x/0x%x/0x%x/0x%x/0x%x rsc=0x%x/0x%x tcs0=0x%x/0x%x tcs1=0x%x/0x%x\n",
++        r->diag_pll_words[0],r->diag_pll_words[1],r->diag_pll_words[2],r->diag_pll_words[3],
++        r->diag_pll_words[4],r->diag_pll_words[5],r->diag_pll_words[6],
++        r->diag_rsc_irq_en,r->diag_rsc_irq_st,r->diag_tcs0_ctrl,r->diag_tcs0_en,
++        r->diag_tcs1_ctrl,r->diag_tcs1_en);
++    printf("VENUS GMU182: diag v170=%u/%u reason=%u cfg=0x%x cx=0x%x/0x%x gx=0x%x/0x%x\n",
++        r->diag_v170_stage,r->diag_v170_last_stage,r->diag_v170_reason,
++        r->diag_v170_cfg_ahb,r->diag_v170_cx_gdscr,r->diag_v170_cx_status,
++        r->diag_v170_gx_gdscr,r->diag_v170_gx_clamp);
+ #ifndef V171_HOST_TEST
+     /* Build an ABI-neutral capability snapshot only after the worker has
+      * observed the real result. This is read-only: it publishes no IOService,
