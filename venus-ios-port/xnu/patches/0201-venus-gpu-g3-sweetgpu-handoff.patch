@@ -1,0 +1,252 @@
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1074,10 +1074,14 @@
+ static struct {
+ 	bool on;
+ 	vm_offset_t gpu, smmu, ring_mem, scratch;
+-	uint32_t pg, npg;
++	uint32_t pg, npg, cb;
+ 	uint32_t at, sent;                    /* ring words: written up to, told the core up to */
+ 	uint32_t fence;                       /* the last submission's number */
+ 	uint32_t khz;                         /* the speed asked of the GMU (step 17) */
++	uint32_t gpu_id, chip_id, gmem_size;  /* 0 => apollo a650 defaults; venus sets a660 */
++	bool (*ext_map)(uint64_t, uint64_t, bool);
++	void (*ext_unmap)(uint64_t, uint64_t);
++	void (*ext_tlb)(void);
+ } kept;
+ static struct {
+ 	uint64_t start, size;
+@@ -1096,13 +1100,13 @@
+ {
+ 	switch (which) {
+ 	case 0x01:                              /* GPU_ID */
+-		*value = 650;
++		*value = kept.gpu_id ? kept.gpu_id : 650u;
+ 		return true;
+-	case 0x02:                              /* GMEM_SIZE: 1 MiB + 128 KiB */
+-		*value = 0x120000;
++	case 0x02:                              /* GMEM_SIZE */
++		*value = kept.gmem_size ? kept.gmem_size : 0x120000u;
+ 		return true;
+ 	case 0x03:                              /* CHIP_ID */
+-		*value = 0x06050002;
++		*value = kept.chip_id ? kept.chip_id : 0x06050002u;
+ 		return true;
+ 	case 0x04:                              /* MAX_FREQ */
+ 		*value = (uint64_t)kept.khz * 1000u;
+@@ -1194,21 +1198,33 @@
+ bool
+ sweet_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+ {
++	if (kept.ext_map)
++		return kept.ext_map(address, phys, read_only);
+ 	return gpu_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
+ }
+ 
+ void
+ sweet_gpu_mapped(void)
+ {
+-	gpu_smmu_refresh(kept.smmu, kept.pg, kept.npg, CORE_CONTEXT, &core_space);
++	if (kept.ext_tlb) {
++		kept.ext_tlb();
++		return;
++	}
++	gpu_smmu_refresh(kept.smmu, kept.pg, kept.npg, kept.cb, &core_space);
+ }
+ 
+ void
+ sweet_gpu_unmap(uint64_t address, uint64_t size)
+ {
++	if (kept.ext_unmap) {
++		kept.ext_unmap(address, size);
++		if (kept.ext_tlb)
++			kept.ext_tlb();
++		return;
++	}
+ 	for (uint64_t o = 0; o < size; o += 4096u)
+ 		gpu_unmap(&core_space, address + o);
+-	gpu_smmu_refresh(kept.smmu, kept.pg, kept.npg, CORE_CONTEXT, &core_space);
++	gpu_smmu_refresh(kept.smmu, kept.pg, kept.npg, kept.cb, &core_space);
+ }
+ 
+ /* Memory the core and a program share, out of this processor's cache (NULL, 0: a barrier only). */
+@@ -1351,7 +1367,54 @@
+ 	    gpu_rd(kept.gpu, GPU_RBBM_STATUS), gpu_rd(kept.gpu, GPU_RBBM_INT_0_STATUS), gpu_rd(kept.gpu, GPU_CP_HW_FAULT),
+ 	    gpu_rd(kept.gpu, GPU_CP_INTERRUPT_STATUS), gpu_rd(kept.gpu, GPU_CP_PROTECT_STATUS),
+ 	    gpu_rd(kept.gpu, GPU_CP_IB1_BASE + 4u), gpu_rd(kept.gpu, GPU_CP_IB1_BASE), gpu_rd(kept.gpu, GPU_CP_IB1_REM_SIZE));
+-	(void)gpu_smmu_faulted(kept.smmu, kept.pg, kept.npg, CORE_CONTEXT, "CORE");
++	(void)gpu_smmu_faulted(kept.smmu, kept.pg, kept.npg, kept.cb, "CORE");
++}
++
++bool sweet_gpu_handoff_venus(vm_offset_t gpu, vm_offset_t smmu, uint32_t pg, uint32_t npg,
++    uint32_t cb, vm_offset_t ring_mem, vm_offset_t scratch_mem, uint32_t ring_at, uint32_t khz,
++    uint32_t gpu_id, uint32_t chip_id, uint32_t gmem_size,
++    bool (*map_fn)(uint64_t, uint64_t, bool), void (*unmap_fn)(uint64_t, uint64_t), void (*tlb_fn)(void));
++
++bool
++sweet_gpu_handoff_venus(vm_offset_t gpu, vm_offset_t smmu, uint32_t pg, uint32_t npg,
++    uint32_t cb, vm_offset_t ring_mem, vm_offset_t scratch_mem, uint32_t ring_at, uint32_t khz,
++    uint32_t gpu_id, uint32_t chip_id, uint32_t gmem_size,
++    bool (*map_fn)(uint64_t, uint64_t, bool), void (*unmap_fn)(uint64_t, uint64_t), void (*tlb_fn)(void))
++{
++	if (!gpu || !smmu || !ring_mem || !scratch_mem || !map_fn || !unmap_fn || !tlb_fn || kept.on)
++		return false;
++	kept.gpu = gpu;
++	kept.smmu = smmu;
++	kept.pg = pg;
++	kept.npg = npg;
++	kept.cb = cb;
++	kept.ring_mem = ring_mem;
++	kept.scratch = scratch_mem;
++	kept.at = ring_at % CORE_RING_WORDS;
++	kept.sent = kept.at;
++	kept.fence = 0;
++	kept.khz = khz ? khz : 614400u;
++	kept.gpu_id = gpu_id;
++	kept.chip_id = chip_id;
++	kept.gmem_size = gmem_size;
++	kept.ext_map = map_fn;
++	kept.ext_unmap = unmap_fn;
++	kept.ext_tlb = tlb_fn;
++	kept_free[0].start = KEPT_VA_START;
++	kept_free[0].size = KEPT_VA_SIZE;
++	kept_free_count = 1;
++	printf("SWEET GPU: venus handoff: Adreno %u (chip 0x%08x, GMEM 0x%x, %u MHz, CB%u, ring %u)\n",
++	    gpu_id, chip_id, gmem_size, kept.khz / 1000u, cb, kept.at);
++	if (!kept_self_test()) {
++		kept.ext_map = NULL;
++		kept.ext_unmap = NULL;
++		kept.ext_tlb = NULL;
++		return false;
++	}
++	kept.on = true;
++	printf("SWEET GPU: venus handoff: starting SweetGPU IOKit service\n");
++	SweetGPUStart();
++	return true;
+ }
+ 
+ static void
+--- a/bsd/dev/venus_gpu/venus_gpu_g2.c
++++ b/bsd/dev/venus_gpu/venus_gpu_g2.c
+@@ -182,14 +182,23 @@
+     __asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
+-#define G2_MAX_TABLES 64u
++extern bool sweet_gpu_handoff_venus(vm_offset_t gpu, vm_offset_t smmu, uint32_t pg, uint32_t npg,
++    uint32_t cb, vm_offset_t ring_mem, vm_offset_t scratch_mem, uint32_t ring_at, uint32_t khz,
++    uint32_t gpu_id, uint32_t chip_id, uint32_t gmem_size,
++    bool (*map_fn)(uint64_t, uint64_t, bool), void (*unmap_fn)(uint64_t, uint64_t), void (*tlb_fn)(void));
++
++#define G2_MAX_TABLES 2304u
++#define G2_SPACE_HASH 4096u
+ struct g2_space {
+     unsigned count;
+     uint64_t *table[G2_MAX_TABLES];
+     uint64_t phys[G2_MAX_TABLES];
++    uint16_t by_phys[G2_SPACE_HASH];
+ };
+ 
+ static struct g2_space g2_core_space;
++static vm_offset_t g2_kept_smmu;
++static uint32_t g2_kept_cb1_off;
+ 
+ static uint64_t *
+ g2_new_table(struct g2_space *sp)
+@@ -206,6 +215,12 @@
+     }
+     uint64_t *t = (uint64_t *)(spare + PAGE_SIZE - 4096u * spare_left--);
+     uint64_t phys = kvtophys((vm_offset_t)t);
++    for (uint32_t h = (uint32_t)(phys >> 12) % G2_SPACE_HASH;; h = (h + 1u) % G2_SPACE_HASH) {
++        if (sp->by_phys[h] == 0) {
++            sp->by_phys[h] = (uint16_t)(sp->count + 1u);
++            break;
++        }
++    }
+     sp->phys[sp->count] = phys;
+     sp->table[sp->count++] = t;
+     g2_to_memory((vm_offset_t)t, 4096u);
+@@ -215,9 +230,9 @@
+ static uint64_t *
+ g2_find_table(struct g2_space *sp, uint64_t phys)
+ {
+-    for (unsigned i = 0; i < sp->count; ++i)
+-        if (sp->phys[i] == phys)
+-            return sp->table[i];
++    for (uint32_t h = (uint32_t)(phys >> 12) % G2_SPACE_HASH; sp->by_phys[h] != 0; h = (h + 1u) % G2_SPACE_HASH)
++        if (sp->phys[sp->by_phys[h] - 1u] == phys)
++            return sp->table[sp->by_phys[h] - 1u];
+     return NULL;
+ }
+ 
+@@ -246,6 +261,35 @@
+     l3[(va >> 12) & 0x1ffu] = pa | attrs | G2_PTE_PAGE;
+     g2_to_memory((vm_offset_t)&l3[(va >> 12) & 0x1ffu], sizeof(uint64_t));
+     return true;
++}
++
++static void
++g2_unmap_page(struct g2_space *sp, uint64_t va)
++{
++    if ((va >> 39) || sp->count == 0)
++        return;
++    uint64_t e1 = sp->table[0][(va >> 30) & 0x1ffu];
++    uint64_t *l2 = (e1 & 1ull) ? g2_find_table(sp, e1 & G2_PTE_ADDRESS) : NULL;
++    uint64_t e2 = l2 ? l2[(va >> 21) & 0x1ffu] : 0ull;
++    uint64_t *l3 = (e2 & 1ull) ? g2_find_table(sp, e2 & G2_PTE_ADDRESS) : NULL;
++    if (l3) {
++        l3[(va >> 12) & 0x1ffu] = 0ull;
++        g2_to_memory((vm_offset_t)&l3[(va >> 12) & 0x1ffu], sizeof(uint64_t));
++    }
++}
++
++static bool
++g2_ext_map(uint64_t address, uint64_t phys, bool read_only)
++{
++    return g2_map_page(&g2_core_space, address, phys,
++        G2_PTE_CORE | (read_only ? G2_PTE_READ_ONLY : 0ull));
++}
++
++static void
++g2_ext_unmap(uint64_t address, uint64_t size)
++{
++    for (uint64_t o = 0; o < size; o += 4096u)
++        g2_unmap_page(&g2_core_space, address + o);
+ }
+ 
+ struct g2_block {
+@@ -303,6 +347,13 @@
+     g2_wr(smmu, cb_off + G2_SMMU_CB_TLBSYNC, 0xffffffffu);
+     for (unsigned i = 0; i < 200u && (g2_rd(smmu, cb_off + G2_SMMU_CB_TLBSTATUS) & 1u); ++i)
+         delay(10);
++}
++
++static void
++g2_ext_tlb(void)
++{
++    if (g2_kept_smmu)
++        g2_smmu_tlb_flush(g2_kept_smmu, g2_kept_cb1_off);
+ }
+ 
+ static bool
+@@ -670,6 +721,20 @@
+     printf("VENUS G2: CP_MEM_WRITE readback=0x%08x expected=0x%08x %s\n",
+         got_word, G2_TEST_WORD, got_word == G2_TEST_WORD ? "PASS_G2_COMPLETE" : "MISMATCH");
+ 
++    unsigned keep = (level >= 4u) ? 1u : 0u;
++    (void)PE_parse_boot_argn("venusgpukeep", &keep, sizeof(keep));
++    if (keep && got_word == G2_TEST_WORD) {
++        g2_kept_smmu = smmu;
++        g2_kept_cb1_off = cb1_off;
++        uint32_t khz = (gx.after_pll0_l & 0xffffu) * 19200u;
++        if (sweet_gpu_handoff_venus(gpu, smmu, pg, npg, G2_CORE_CB, ring_blk.mem, scratch_blk.mem,
++            at, khz, 660u, 0x06060001u, 0x180000u, g2_ext_map, g2_ext_unmap, g2_ext_tlb)) {
++            printf("VENUS G3: SweetGPU service STARTED (Adreno 660, 0x06060001, GMEM 1.5 MiB, CB1, kept=1)\n");
++            return;
++        }
++        printf("VENUS G3: SweetGPU handoff self-test failed; falling back to teardown\n");
++    }
++
+ teardown:
+     if (core_started && gpu) {
+         g2_wr(gpu, G2_GBIF_HALT, 1u);
