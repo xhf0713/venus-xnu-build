@@ -1,0 +1,31 @@
+From: venus-ios-port <venus@local>
+Subject: [PATCH 0195] venus: allow HFI_CTRL_STATUS bit 0 already set before REG_HFI_INIT write
+
+Real Mi 11 (venus, SM8350, Adreno 660) G1-0194 readback (console.txt SHA-256
+0c3bc7d1...) proved:
+- All 19/19 post_ops() (PDC + RSCC) PASSED (power=12 V161_POST_FW_READY,
+  op=19/19, fail_pa=0x0, fw-init=1, confirmed-reset=0).
+- Immediately after post_fw_setup() returned VG2_OK in VG2_P2_NATIVE_POST_FW
+  (p2_last=9), venus_gmu_p2.c read REG_HFI_STATUS (0x1f980) and rejected
+  (value & 1u) != 0 as VG2_STALE.
+- On Adreno 660 (a660_gmu.bin HFI v2), firmware already asserts
+  HFI_CTRL_STATUS bit 0 once FW_INIT==0x100 completes; Linux
+  a6xx_gmu_hfi_start() unconditionally writes REG_HFI_INIT=1 and then polls
+  REG_HFI_STATUS & 1.
+
+Remove the spurious VG2_STALE rejection when REG_HFI_STATUS bit 0 is already
+set before writing REG_HFI_INIT=1 so G1 proceeds directly to HFI version query,
+ACK, and the 7/7 startup votes.
+
+diff --git a/bsd/dev/venus_gpu/venus_gmu_p2.c b/bsd/dev/venus_gpu/venus_gmu_p2.c
+--- a/bsd/dev/venus_gpu/venus_gmu_p2.c
++++ b/bsd/dev/venus_gpu/venus_gmu_p2.c
+@@ -384,7 +384,7 @@ static enum vg2_result step_locked(struct vg2_p2 *c)
+         if(r!=VG2_OK)break;
+         if(check_time(c)!=VG2_OK){r=io_failure(c);break;}
+         if(!read32(c,REG_HFI_STATUS,&value)){r=io_failure(c);break;}
+-        if(value&1u){r=VG2_STALE;break;}
++        /* Adreno 660 a660_gmu.bin may already assert HFI_CTRL_STATUS bit 0 after FW_INIT. */
+         if(!write32(c,REG_HFI_INIT,1)||!to_peer(c)){r=io_failure(c);break;}
+         r=new_stage(c,VG2_P2_WAIT_HFI);break;
+     case VG2_P2_WAIT_HFI:
