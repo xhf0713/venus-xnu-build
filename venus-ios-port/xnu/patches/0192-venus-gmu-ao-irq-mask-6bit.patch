@@ -1,0 +1,64 @@
+From: venus-ios-port <venus@local>
+Subject: [PATCH 0192] venus: match Adreno 660 6-bit GMU_AO_HOST_INTERRUPT_MASK (0x3f)
+
+Real Mi 11 (venus, SM8350, Adreno 660) G1-0191 readback
+(VENUS GMU191: irq step=5 typer=0x371001f en=0x0 act=0x0 hfi=0x0 ao=0x0
+hmask=0xffffffff amask=0x3f p2err=0) proved:
+- v165_fault_query() passed cleanly with CB_FSR.FORMAT masked out.
+- GICD TYPER/ISENABLER/ISACTIVER and GMU HFI_INFO/AO_STATUS all passed.
+- Writing 0xffffffff to HFI_MASK_PA (0x1f993) read back 0xffffffff, while
+  writing 0xffffffff to AO_MASK_PA (0x23b06, GMU_AO_HOST_INTERRUPT_MASK)
+  masked all 6 implemented Adreno 660 AO interrupt bits and read back 0x3f
+  (bits [31:6] are RAZ/WI).
+
+Pin AO_MASK_ALL = 0x3fu consistently across bind_power(), irq_capture(),
+power_irq(), and plan_provenance() so stage=irq, stage=bind-p2, and stage=p2
+(including venus_gmu_power.c and venus_gmu_p2.c readbacks) agree on the real
+6-bit hardware mask while still writing UINT32_MAX to mask all implemented bits.
+
+diff --git a/bsd/dev/venus_gpu/venus_gmu_platform.c b/bsd/dev/venus_gpu/venus_gmu_platform.c
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.c
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.c
+@@ -38,6 +38,7 @@ extern uuid_string_t bootsessionuuid_string;
+ #define HFI_INFO_PA WORD(0x1f992)
+ #define AO_MASK_PA WORD(0x23b06)
+ #define AO_STATUS_PA WORD(0x23b05)
++#define AO_MASK_ALL 0x3fu /* Adreno 660 GMU_AO_HOST_INTERRUPT_MASK implements bits [5:0] */
+ #define POST_WORDS 22u
+ #define V169_WAIT_US UINT64_C(120000000)
+ #define V169_OPERATION_US UINT64_C(100000)
+@@ -627,7 +628,7 @@ static enum vg2_result irq_capture(struct v169_token *t,bool initial,uint64_t en
+     }
+     owner.irq_diag_step=5u;
+     if(!raw_read(t,HFI_MASK_PA,&hmask,end)||!raw_read(t,AO_MASK_PA,&amask,end)||
+-        hmask!=UINT32_MAX||amask!=UINT32_MAX){
++        hmask!=UINT32_MAX||amask!=AO_MASK_ALL){
+         owner.irq_diag_hmask=hmask;owner.irq_diag_amask=amask;return VG2_IO;
+     }
+     owner.irq_diag_hmask=hmask;owner.irq_diag_amask=amask;owner.irq_diag_step=6u;
+@@ -647,7 +648,7 @@ static enum vg2_result power_irq(void *context,const void *token,const struct v1
+     struct v169_token *t=(struct v169_token *)(uintptr_t)token;
+     if(context!=&owner||!out||!id_same(id,&owner.identity)||transport_guard(t,end)!=VG2_OK||
+         t->kind!=TOKEN_CHILD||owner.power.state!=V161_IRQ||!owner.irq_owned||
+-        hmask!=UINT32_MAX||amask!=UINT32_MAX)return VG2_STALE;
++        hmask!=UINT32_MAX||amask!=AO_MASK_ALL)return VG2_STALE;
+     enum vg2_result r=irq_capture(t,false,end);if(r==VG2_OK)*out=owner.irq;return r;
+ }
+ static uint64_t p2_end(void)
+@@ -872,6 +873,6 @@ static enum vg2_result plan_provenance(struct vg2_pre_reset_plan *out)
+     out->version=VG2_PRE_RESET_PLAN_VERSION;out->native_config_reviewed=true;out->ddr_plan_reviewed=true;
+     out->ddr_min_kBps=owner.native->ddr_min_kBps;out->ddr_ab_kBps=0u;
+-    out->hfi_interrupt_mask=UINT32_MAX;out->ao_interrupt_mask=UINT32_MAX;return VG2_OK;
++    out->hfi_interrupt_mask=UINT32_MAX;out->ao_interrupt_mask=AO_MASK_ALL;return VG2_OK;
+ }
+ static enum vg2_result complete_evidence(struct v169_token *t,uint64_t end)
+ {
+@@ -950,7 +951,7 @@ static enum vg2_result bind_power(void)
+     struct v161_binding binding={0};binding.identity=owner.identity;binding.resources=owner.resources;
+     binding.live_resources=owner.live;binding.owner_root=owner.root;binding.shared_owner=owner.root;
+     binding.memory=&owner.plan;binding.hfi_iova=V169_HFI_IOVA;binding.log_iova=V169_LOG_IOVA;
+-    binding.hfi_interrupt_mask=UINT32_MAX;binding.ao_interrupt_mask=UINT32_MAX;
++    binding.hfi_interrupt_mask=UINT32_MAX;binding.ao_interrupt_mask=AO_MASK_ALL;
+     return v161_bind(&owner.power,true,&binding,&power_io,5000000u);
+ }
+ static enum vg2_result step_locked(void)
