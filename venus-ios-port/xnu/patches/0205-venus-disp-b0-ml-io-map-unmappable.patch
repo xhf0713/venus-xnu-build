@@ -1,0 +1,44 @@
+--- a/bsd/dev/venus_disp.c
++++ b/bsd/dev/venus_disp.c
+@@ -17,10 +17,13 @@
+ #include <sys/systm.h>
+ #include <sys/proc.h>
+ #include <mach/vm_types.h>
++#include <mach/vm_param.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
+ #include <kern/thread.h>
+ #include <pexpert/pexpert.h>
+ 
+-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+ extern void ml_io_unmap(vm_offset_t addr, vm_size_t size);
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+@@ -64,7 +67,7 @@
+ 	printf("VENUS DISP B0: step=0 mode=%u mapping DISP_CC 0x%lx\n", mode, VENUS_DISPCC_PA);
+ 	vdisp_sleep_sec(4);
+ 
+-	dispcc = ml_io_map(VENUS_DISPCC_PA, VENUS_DISPCC_SIZE);
++	dispcc = ml_io_map_unmappable(VENUS_DISPCC_PA, VENUS_DISPCC_SIZE, VM_WIMG_IO);
+ 	if (!dispcc) {
+ 		printf("VENUS DISP B0: failed to map DISP_CC\n");
+ 		thread_terminate(current_thread());
+@@ -83,7 +86,7 @@
+ 		return;
+ 	}
+ 
+-	mdss = ml_io_map(VENUS_MDSS_PA, VENUS_MDSS_SIZE);
++	mdss = ml_io_map_unmappable(VENUS_MDSS_PA, VENUS_MDSS_SIZE, VM_WIMG_IO);
+ 	if (!mdss) {
+ 		printf("VENUS DISP B0: failed to map MDSS 0x%lx\n", VENUS_MDSS_PA);
+ 		thread_terminate(current_thread());
+@@ -173,7 +176,7 @@
+ 	vdisp_sleep_sec(4);
+ 
+ 	if (mode >= 2u) {
+-		dsi = ml_io_map(VENUS_DSI0_PA, VENUS_DSI0_SIZE);
++		dsi = ml_io_map_unmappable(VENUS_DSI0_PA, VENUS_DSI0_SIZE, VM_WIMG_IO);
+ 		if (dsi) {
+ 			uint32_t ver   = vdisp_rd(dsi, 0x000);
+ 			uint32_t ctrl  = vdisp_rd(dsi, 0x004);
