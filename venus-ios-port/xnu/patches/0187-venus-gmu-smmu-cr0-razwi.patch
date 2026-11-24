@@ -1,0 +1,54 @@
+From: venus-ios-port <venus@local>
+Subject: [PATCH 0187] venus: handle SM8350 QSMMU-v500 sCR0 RAZ/WI bits in GMU SMMU init
+
+Real Mi 11 (venus, SM8350, QSMMU-v500 at 0x03da0000) G1-0186 readback
+(VENUS GMU186: smmu ph=4 rsn=5 wr=31 cb=0 smr=0 id=0x4c017e06/0x30000007/0x5511
+cr0=0x2c0406 pa=0x3da0000 want=0xec1c12 got=0xec0402) proved:
+- All 30 preceding SMMU writes (SMR0..5=0, S2CR0..5=0x20300, CB0..6 SCTLR=0 &
+  FSR clear, GFSR clear, TLBIALLH/TLBIALLNS + GSYNC) passed exact readback.
+- IDR0=0x4c017e06 has S2TS=0 (Stage-1-only QSMMU-v500).
+- Writing sCR0=0x00ec1c12 succeeded for every mandatory bit (CLIENTPD=0, GFRE=1,
+  GFIE=0, USFCFG=1, SMCFCFG=1, BSU=3) and read back 0x00ec0402; the 3 differing
+  bits 0x00001810 = GCFGFRE(4) | VMIDPNE(11) | PTM(12) are RAZ/WI on SM8350
+  QSMMU-v500 (Arm IHI0062D.c sCR0: VMIDPNE/PTM RAZ/WI when S2TS=0).
+
+Verify all mandatory sCR0 bits exactly and reject any unexpected set bits, then
+pin expected_cr0 to the hardware-accepted readback for final_readback().
+
+diff --git a/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c b/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c
+--- a/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c
++++ b/bsd/dev/venus_gpu/venus_gmu_smmu_controller.c
+@@ -15,6 +15,7 @@
+ #define R_GSTATUS 0x74u
+ #define CR0_CLIENTPD 1u
+ #define CR0_EXIDS 8u
++#define CR0_QSMMU_RAZWI ((1u<<4)|(1u<<11)|(1u<<12))
+ #define R_SMR(i) (0x800u+4u*(i))
+ #define R_S2CR(i) (0xc00u+4u*(i))
+ #define C_SCTLR 0x00u
+@@ -201,15 +202,22 @@ static bool initialize_namespace(struct v165_engine *e)
+      * no STLBIALL/secure context/global secure alias is accessed. */
+     if(!wr(e,V165_SMMU_PA+R_TLBI_H,UINT32_MAX)||!wr(e,V165_SMMU_PA+R_TLBI_NS,UINT32_MAX)||
+         !sync_once(e,V165_SMMU_PA+R_GSYNC,V165_SMMU_PA+R_GSTATUS,true))return false;
+-    uint32_t cr=s->cr0;
++    uint32_t cr=s->cr0,got=0;
+     cr|=(1u<<1)|(1u<<4)|(1u<<10)|(1u<<11)|(1u<<12)|(3u<<22);
+     cr&=~(CR0_CLIENTPD|(1u<<2)|(1u<<5)|(1u<<13)|(3u<<14)|(1u<<31)|CR0_EXIDS);
+     if(g->vmid16)cr|=1u<<31;
+     if(g->exids)cr|=CR0_EXIDS;
+     /* Source-supported fault-on-unmatched policy; IRQ-enable bits remain0.
+-     * Polling is an explicit adapter policy, not a claimed IRQ registration. */
++     * Polling is an explicit adapter policy, not a claimed IRQ registration.
++     * SM8350 QSMMU-v500 (S2TS=0) leaves GCFGFRE(4), VMIDPNE(11), and PTM(12)
++     * RAZ/WI; verify every mandatory bit matches and pin expected_cr0 to the
++     * hardware-accepted readback for final_readback(). */
+     e->expected_cr0=cr;
+-    if(!set(e,V165_SMMU_PA+R_CR0,cr))return false;
++    if(!wr(e,V165_SMMU_PA+R_CR0,cr)||!rd(e,V165_SMMU_PA+R_CR0,&got))return false;
++    if((got&~CR0_QSMMU_RAZWI)!=(cr&~CR0_QSMMU_RAZWI)||(got&~cr)!=0){
++        diag_note(e,5u,V165_SMMU_PA+R_CR0,cr,got);fail(e,VG2_IO);return false;
++    }
++    e->expected_cr0=got;
+     e->global_initialized=true;
+     return true;
+ }
