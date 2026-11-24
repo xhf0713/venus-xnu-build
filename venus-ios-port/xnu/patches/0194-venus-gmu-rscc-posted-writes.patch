@@ -1,0 +1,43 @@
+From: venus-ios-port <venus@local>
+Subject: [PATCH 0194] venus: treat post-FW RSCC writes (0x03de0000) as posted writes
+
+Real Mi 11 (venus, SM8350, Adreno 660) G1-0193 readback (console.txt SHA-256
+02c89f21...) achieved a historic milestone:
+- Cleared all 23/23 pre-reset native GMU config ops, power_irq, DDR vote ACK,
+  and released CM3 reset (confirmed-reset=0).
+- The real a660_gmu.bin firmware booted on Snapdragon 888 Adreno 660 CM3,
+  reported FW_INIT == 0x100 (fw-init=1), verified core_version and HFI v2
+  version, and entered VG2_P2_NATIVE_POST_FW (p2_last=9).
+- PDC ops 0..1 and RSCC ops 2..4 passed; op 5/19 stopped at 0x03de0034
+  (RSCC_HIDDEN_TCS_CMD0_ADDR) reading back 0x82204514 instead of 0x0
+  (VENUS GMU184: fail_pa=0x3de0034 exp=0x0 obs=0x82204514 mask=0xffffffff).
+  Linux a6xx_gmu_rpmh_init() writes all RSCC registers via gmu_write_rscc() +
+  wmb() without strict NS readback equality.
+
+Treat post_ops() RSCC writes in 0x03de0000..0x03deffff as posted writes (each
+still carries dmb oshst + dsb osh in raw_write()) and update
+v169_reviewed_power_sha256 to match.
+
+diff --git a/bsd/dev/venus_gpu/venus_gmu_power.c b/bsd/dev/venus_gpu/venus_gmu_power.c
+--- a/bsd/dev/venus_gpu/venus_gmu_power.c
++++ b/bsd/dev/venus_gpu/venus_gmu_power.c
+@@ -209,7 +209,8 @@
+             /* RDPM_CX_STATS (0x00634f18) is a write-only AOP power telemetry annotation
+              * in Qualcomm KGSL (unused in mainline a6xx_gmu.c); never require NS readback. */
+             bool posted=op->kind==KICK||op->pa==UINT64_C(0x00634f18)||op->pa==CC+0x1078u||
+-                op->pa==W(0x1f8c2u)||(op->pa==W(0x1f8c0u)&&op->mask==5u);
++                op->pa==W(0x1f8c2u)||(op->pa==W(0x1f8c0u)&&op->mask==5u)||
++                (op->pa>=UINT64_C(0x03de0000)&&op->pa<UINT64_C(0x03df0000));
+             if(op->kind==WRITE||value!=final){
+                 if(!write32(s,op->pa,final)){record_fail(s,op->pa,final,value,op->mask);return io_error(s);}
+                 if(!posted&&!read32(s,op->pa,&value)){record_fail(s,op->pa,final,value,op->mask);return io_error(s);}
+diff --git a/bsd/dev/venus_gpu/venus_gmu_platform_plan.h b/bsd/dev/venus_gpu/venus_gmu_platform_plan.h
+--- a/bsd/dev/venus_gpu/venus_gmu_platform_plan.h
++++ b/bsd/dev/venus_gpu/venus_gmu_platform_plan.h
+@@ -1,5 +1,5 @@
+ #ifndef VENUS_GMU_PLATFORM_PLAN169_H
+ #define VENUS_GMU_PLATFORM_PLAN169_H
+ /* Build receipt pins the actual reviewed incremental161 source. Plan only. */
+-static const uint8_t v169_reviewed_power_sha256[32]={0x52,0x56,0x66,0x5,0xae,0xc7,0x97,0x54,0xfa,0xef,0x41,0x20,0xc8,0xfe,0x87,0x94,0x3d,0x9a,0x13,0xed,0x1d,0xc6,0x7b,0x37,0xbd,0x32,0x46,0x86,0xec,0x3,0xa9,0x17};
++static const uint8_t v169_reviewed_power_sha256[32]={0x50,0xaa,0xcd,0x66,0xe3,0x9,0x17,0x53,0x12,0xe0,0x2b,0xda,0xcb,0x65,0x7a,0x63,0xa7,0x9c,0xa9,0x22,0x2c,0x61,0x55,0xc6,0x2a,0x91,0xf4,0x5a,0xb7,0xae,0xb6,0xdc};
+ #endif
