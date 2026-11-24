@@ -1,0 +1,300 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 44274016a..4e0f0050a 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -104,6 +104,60 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
+ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
++bsd/dev/sweet_ufs.c			standard
++bsd/dev/sweet_sample.c			standard
++bsd/dev/sweet_keys.c			standard
++bsd/dev/sweet_touch.c			standard
++bsd/dev/venus_touch.c			standard
++bsd/dev/venus_keys.c			standard
++bsd/dev/venus_gpu_resources.c		standard
++bsd/dev/venus_gpu/venus_gmu_contract.c	standard
++bsd/dev/venus_gpu/venus_gmu_p2.c	standard
++bsd/dev/venus_gpu/venus_gpu_descriptor.c	standard
++bsd/dev/venus_gpu/venus_gpu_fw.c	standard
++bsd/dev/venus_gpu/venus_hfi_v2.c	standard
++bsd/dev/venus_gpu/venus_sha256.c	standard
++bsd/dev/venus_gpu/venus_gmu_power.c	standard
++bsd/dev/venus_gpu/venus_gmu_transport_common.c	standard
++bsd/dev/venus_gpu/venus_gmu_transport_qmp.c	standard
++bsd/dev/venus_gpu/venus_gmu_transport_rsc.c	standard
++bsd/dev/venus_gpu/venus_gmu_bootstrap_rsc.c	standard
++bsd/dev/venus_gpu/venus_gmu_firmware_source.c	standard
++bsd/dev/venus_gpu/venus_gmu_native_decode.c	standard
++bsd/dev/venus_gpu/venus_gmu_native_source.c	standard
++bsd/dev/venus_gpu/venus_gmu_platform.c	standard
++bsd/dev/venus_gpu/venus_gmu_provider.c	standard
++bsd/dev/venus_gpu/venus_gmu_worker.c	standard
++bsd/dev/venus_gpu/venus_gpu_g2.c	standard
++bsd/dev/venus_gpu/venus_gmu_startup_votes.c	standard
++bsd/dev/venus_gpu/venus_gpu_service.c	standard
++bsd/dev/venus_bootstrap.c	standard
++bsd/dev/venus_disp.c		standard
++bsd/dev/venus_gpu/venus_gmu_dependencies.c	standard
++bsd/dev/venus_gpu/venus_gmu_dependencies_xnu.c	standard
++bsd/dev/venus_gpu/venus_gmu_readonly.c	standard
++bsd/dev/venus_gpu/venus_gmu_smmu_controller.c	standard
++bsd/dev/venus_gpu/venus_gmu_smmu_memory.c	standard
++bsd/dev/venus_gpu/venus_gmu_smmu_owner.c	standard
++bsd/dev/venus_gpu/venus_gmu_smmu_ranges.c	standard
++bsd/dev/venus_gpu/venus_gmu_smmu_xnu.c	standard
++bsd/dev/venus_gpu_votes/venus_gmu_votes.c	standard
++bsd/dev/venus_fts_events.c		standard
++bsd/dev/sweet_rpmh.c			standard
++bsd/dev/sweet_spmi.c			standard
++bsd/dev/sweet_usb.c			standard
++bsd/dev/sweet_cpufreq.c		standard
++bsd/dev/sweet_gpu.c			standard
++bsd/dev/sweet_files.c			standard
++bsd/dev/sweet_pcie.c			standard
++bsd/dev/sweet_mhi.c			standard
++bsd/dev/sweet_wifi.c			standard
++bsd/dev/sweet_qmi.c			standard
++bsd/dev/sweet_wlfw.c			standard
++bsd/dev/sweet_lx.c			standard
++bsd/dev/sweet_sta.c			standard
++bsd/dev/sweet_net.c			standard
++bsd/dev/sweet_apple80211.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+@@ -361,6 +415,9 @@ bsd/security/audit/audit_syscalls.c		standard
+ bsd/security/audit/audit_worker.c		optional config_audit
+ 
+ bsd/pthread/pthread_shims.c		standard
++bsd/pthread/sweet_pthread_init.c	standard
++bsd/pthread/sweet_pthread_support.c	standard
++bsd/pthread/sweet_pthread_synch.c	standard
+ bsd/pthread/pthread_priority.c		standard
+ bsd/pthread/pthread_workqueue.c		standard
+ 
+@@ -378,6 +435,50 @@ bsd/kern/kern_core.c			optional config_coredump
+ bsd/kern/kern_credential.c		standard
+ bsd/kern/kern_crossarch.c		standard
+ bsd/kern/kern_cs.c			standard
++bsd/kern/sweet_amfi.c			standard
++
++# Apple OSS hfs-627.100.6, staged by xnu/patches/0026-stage-hfs.sh
++bsd/sweet_hfs/core/BTree.c		optional sweet_hfs
++bsd/sweet_hfs/core/BTreeAllocate.c		optional sweet_hfs
++bsd/sweet_hfs/core/BTreeMiscOps.c		optional sweet_hfs
++bsd/sweet_hfs/core/BTreeNodeOps.c		optional sweet_hfs
++bsd/sweet_hfs/core/BTreeNodeReserve.c		optional sweet_hfs
++bsd/sweet_hfs/core/BTreeScanner.c		optional sweet_hfs
++bsd/sweet_hfs/core/BTreeTreeOps.c		optional sweet_hfs
++bsd/sweet_hfs/core/BTreeWrapper.c		optional sweet_hfs
++bsd/sweet_hfs/core/CatalogUtilities.c		optional sweet_hfs
++bsd/sweet_hfs/core/FileExtentMapping.c		optional sweet_hfs
++bsd/sweet_hfs/core/FileIDsServices.c		optional sweet_hfs
++bsd/sweet_hfs/core/MacOSStubs.c		optional sweet_hfs
++bsd/sweet_hfs/core/UnicodeWrappers.c		optional sweet_hfs
++bsd/sweet_hfs/core/VolumeAllocation.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_attrlist.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_btreeio.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_catalog.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_chash.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_cnode.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_cprotect.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_endian.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_extents.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_fsinfo.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_hotfiles.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_journal.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_link.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_lookup.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_notification.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_quota.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_readwrite.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_resize.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_search.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_vfsops.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_vfsutils.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_vnops.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_xattr.c		optional sweet_hfs
++bsd/sweet_hfs/core/rangelist.c		optional sweet_hfs
++bsd/sweet_hfs/hfs_encodings/hfs_encodinghint.c		optional sweet_hfs
++bsd/sweet_hfs/hfs_encodings/hfs_encodings.c		optional sweet_hfs
++bsd/sweet_hfs/sweet_hfs_iokit.c		optional sweet_hfs
++
+ bsd/kern/kern_csr.c			optional config_csr
+ bsd/kern/kern_debug.c			standard
+ bsd/kern/kern_symfile.c			standard
+@@ -594,3 +695,4 @@ bsd/skywalk/packet/packet_kern.c		optional skywalk
+ bsd/skywalk/packet/pbufpool.c			optional skywalk
+ bsd/skywalk/packet/pbufpool_kern.c		optional skywalk
+ bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk
++bsd/dev/venus_cpufreq.c	standard
+diff --git a/bsd/dev/venus_disp.c b/bsd/dev/venus_disp.c
+new file mode 100644
+index 000000000..999fca6a7
+--- /dev/null
++++ b/bsd/dev/venus_disp.c
+@@ -0,0 +1,163 @@
++/*
++ * venus_disp.c - SM8350 (Xiaomi Mi 11 / venus) display DPU/DSI diagnostics.
++ *
++ * Step B0 (venusdisp=1): strictly read-only live register probe of the
++ * bootloader-initialized MDSS DPU (0x0ae00000) and DSI0/1 (0x0ae94000/6000)
++ * pipelines. Zero MMIO writes. Default OFF (venusdisp=0).
++ *
++ * All base addresses and block offsets come directly from the captured Mi 11
++ * live DTB (/soc/qcom,mdss_mdp@ae00000 and /soc/qcom,mdss_dsi_ctrl{0,1}).
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <mach/vm_types.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void ml_io_unmap(vm_offset_t addr, vm_size_t size);
++extern void delay(int usec);
++
++#define VENUS_MDSS_PA           0x0ae00000UL
++#define VENUS_MDSS_SIZE         0x00084000UL    /* 16 KiB aligned */
++#define VENUS_MDP_OFF           0x00001000UL
++
++#define VENUS_DSI_PA            0x0ae94000UL    /* 16 KiB aligned; covers DSI0 (+0x0) and DSI1 (+0x2000) */
++#define VENUS_DSI_SIZE          0x00004000UL
++
++static inline uint32_t
++vdisp_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++void venus_disp_init(void);
++
++void
++venus_disp_init(void)
++{
++	uint32_t venus = 0, mode = 0;
++	vm_offset_t mdss = 0, dsi = 0;
++
++	(void)PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	(void)PE_parse_boot_argn("venusdisp", &mode, sizeof(mode));
++	if (venus != 1u || mode == 0u) {
++		return;
++	}
++
++	mdss = ml_io_map(VENUS_MDSS_PA, VENUS_MDSS_SIZE);
++	if (!mdss) {
++		printf("VENUS DISP B0: failed to map MDSS 0x%lx\n", VENUS_MDSS_PA);
++		return;
++	}
++
++	uint32_t mdss_ver = vdisp_rd(mdss, 0x0000);
++	uint32_t mdss_isr = vdisp_rd(mdss, 0x0010);
++	uint32_t mdp_ver  = vdisp_rd(mdss, VENUS_MDP_OFF + 0x0000);
++	uint32_t intf_sel = vdisp_rd(mdss, VENUS_MDP_OFF + 0x0004);
++	printf("VENUS DISP B0: mdss_ver=0x%x mdss_isr=0x%x mdp_ver=0x%x intf_sel=0x%x\n",
++	    mdss_ver, mdss_isr, mdp_ver, intf_sel);
++
++	/* Probe all 8 SSPPs (4 VIG + 4 DMA) from Mi 11 live DTB */
++	static const struct {
++		const char *name;
++		uint32_t off;
++	} sspps[] = {
++		{ "VIG0", 0x05000 }, { "VIG1", 0x07000 }, { "VIG2", 0x09000 }, { "VIG3", 0x0b000 },
++		{ "DMA0", 0x25000 }, { "DMA1", 0x27000 }, { "DMA2", 0x29000 }, { "DMA3", 0x2b000 },
++	};
++	for (unsigned i = 0; i < sizeof(sspps) / sizeof(sspps[0]); i++) {
++		uint32_t b = VENUS_MDP_OFF + sspps[i].off;
++		uint32_t src_sz   = vdisp_rd(mdss, b + 0x00);
++		uint32_t img_sz   = vdisp_rd(mdss, b + 0x04);
++		uint32_t src_xy   = vdisp_rd(mdss, b + 0x08);
++		uint32_t out_sz   = vdisp_rd(mdss, b + 0x0c);
++		uint32_t out_xy   = vdisp_rd(mdss, b + 0x10);
++		uint32_t addr0    = vdisp_rd(mdss, b + 0x14);
++		uint32_t stride0  = vdisp_rd(mdss, b + 0x24);
++		uint32_t fmt      = vdisp_rd(mdss, b + 0x30);
++		uint32_t op_mode  = vdisp_rd(mdss, b + 0x38);
++		if (src_sz || out_sz || addr0) {
++			printf("VENUS DISP B0: %s src=0x%x img=0x%x xy=0x%x out=0x%x oxy=0x%x addr0=0x%x stride=0x%x fmt=0x%x op=0x%x\n",
++			    sspps[i].name, src_sz, img_sz, src_xy, out_sz, out_xy, addr0, stride0, fmt, op_mode);
++		}
++	}
++
++	/* Probe all 6 CTL blocks (0x16000..0x1b000) */
++	for (unsigned i = 0; i < 6; i++) {
++		uint32_t b = VENUS_MDP_OFF + 0x16000u + i * 0x1000u;
++		uint32_t flush    = vdisp_rd(mdss, b + 0x18);
++		uint32_t top      = vdisp_rd(mdss, b + 0x40);
++		uint32_t layer0   = vdisp_rd(mdss, b + 0x44);
++		uint32_t layer1   = vdisp_rd(mdss, b + 0x48);
++		uint32_t merge3d  = vdisp_rd(mdss, b + 0xe4);
++		uint32_t dsc_act  = vdisp_rd(mdss, b + 0xe8);
++		uint32_t intf_act = vdisp_rd(mdss, b + 0xf4);
++		uint32_t fetch    = vdisp_rd(mdss, b + 0xf8);
++		if (top || layer0 || layer1 || intf_act || fetch || dsc_act) {
++			printf("VENUS DISP B0: CTL%u top=0x%x l0=0x%x l1=0x%x flush=0x%x m3d=0x%x dsc=0x%x intf=0x%x fetch=0x%x\n",
++			    i, top, layer0, layer1, flush, merge3d, dsc_act, intf_act, fetch);
++		}
++	}
++
++	/* Probe INTF_1 (DSI0) and INTF_2 (DSI1) + TEAR blocks + 50ms live frame/line sample */
++	static const struct {
++		unsigned id;
++		uint32_t intf_off;
++		uint32_t tear_off;
++	} intfs[] = {
++		{ 1, 0x36000, 0x36800 },
++		{ 2, 0x37000, 0x37800 },
++	};
++	for (unsigned i = 0; i < 2; i++) {
++		uint32_t ib = VENUS_MDP_OFF + intfs[i].intf_off;
++		uint32_t tb = VENUS_MDP_OFF + intfs[i].tear_off;
++		uint32_t ten   = vdisp_rd(mdss, ib + 0x00);
++		uint32_t pfmt  = vdisp_rd(mdss, ib + 0x30);
++		uint32_t fcnt0 = vdisp_rd(mdss, ib + 0x44);
++		uint32_t lcnt0 = vdisp_rd(mdss, ib + 0x48);
++		uint32_t te_en = vdisp_rd(mdss, tb + 0x00);
++		uint32_t vsync = vdisp_rd(mdss, tb + 0x04);
++		uint32_t sc_ht = vdisp_rd(mdss, tb + 0x08);
++		uint32_t wr_c  = vdisp_rd(mdss, tb + 0x0c);
++		uint32_t vinit = vdisp_rd(mdss, tb + 0x10);
++		uint32_t tl0   = vdisp_rd(mdss, tb + 0x18);
++		delay(50000);
++		uint32_t fcnt1 = vdisp_rd(mdss, ib + 0x44);
++		uint32_t lcnt1 = vdisp_rd(mdss, ib + 0x48);
++		uint32_t tl1   = vdisp_rd(mdss, tb + 0x18);
++		printf("VENUS DISP B0: INTF%u en=0x%x pfmt=0x%x fcnt=%u->%u lcnt=0x%x->0x%x\n",
++		    intfs[i].id, ten, pfmt, fcnt0, fcnt1, lcnt0, lcnt1);
++		printf("VENUS DISP B0: TEAR%u en=0x%x vsync=0x%x h=0x%x wr=0x%x vinit=0x%x line=0x%x->0x%x\n",
++		    intfs[i].id, te_en, vsync, sc_ht, wr_c, vinit, tl0, tl1);
++	}
++
++	ml_io_unmap(mdss, VENUS_MDSS_SIZE);
++
++	/* Probe DSI0 (0x0ae94000) and DSI1 (0x0ae96000) */
++	dsi = ml_io_map(VENUS_DSI_PA, VENUS_DSI_SIZE);
++	if (!dsi) {
++		printf("VENUS DISP B0: failed to map DSI 0x%lx\n", VENUS_DSI_PA);
++		return;
++	}
++	for (unsigned i = 0; i < 2; i++) {
++		uint32_t b = i * 0x2000u;
++		uint32_t ver   = vdisp_rd(dsi, b + 0x000);
++		uint32_t ctrl  = vdisp_rd(dsi, b + 0x004);
++		uint32_t stat  = vdisp_rd(dsi, b + 0x008);
++		uint32_t dma_c = vdisp_rd(dsi, b + 0x03c);
++		uint32_t mdp_c = vdisp_rd(dsi, b + 0x068);
++		uint32_t clk_c = vdisp_rd(dsi, b + 0x11c);
++		uint32_t clk_s = vdisp_rd(dsi, b + 0x120);
++		printf("VENUS DISP B0: DSI%u ver=0x%x ctrl=0x%x stat=0x%x dma=0x%x mdp=0x%x clkc=0x%x clks=0x%x\n",
++		    i, ver, ctrl, stat, dma_c, mdp_c, clk_c, clk_s);
++	}
++	ml_io_unmap(dsi, VENUS_DSI_SIZE);
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET */
