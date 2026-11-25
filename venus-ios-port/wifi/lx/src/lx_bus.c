@@ -836,6 +836,7 @@ lx_start(void)
 			lx_tell("lx: wifi_irq: the radio cannot be shown where to raise an interrupt: the rings are looked at, as before\n");
 		}
 	}
+	bool is_venus = lx_os_option("wifi_venus") != 0;
 	if (bus.umi) {
 		unsigned long long address;
 		unsigned data;
@@ -845,12 +846,12 @@ lx_start(void)
 		ab->pci.msi.ep_base_data = data;
 		set_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, &ab->dev_flags);
 		ab->hif.ops = &bus_ops_irq; /* MSI descriptors, with polling until IRQ integration. */
-		ab->mem = lx_os_map_registers(0x60300000, 0x100000);
-		ab->mem_len = 0x100000;
+		ab->mem = lx_os_map_registers(is_venus ? 0x60400000 : 0x60300000, is_venus ? 0x200000 : 0x100000);
+		ab->mem_len = is_venus ? 0x200000 : 0x100000;
 		ab->mem_ce = ab->mem;
 		if (!ab->mem) return ENOMEM;
 	}
-	ab->hw_rev = bus.umi ? ATH11K_HW_QCA6390_HW20 : ATH11K_HW_WCN6750_HW10;
+	ab->hw_rev = bus.umi ? (is_venus ? ATH11K_HW_WCN6855_HW20 : ATH11K_HW_QCA6390_HW20) : ATH11K_HW_WCN6750_HW10;
 	ab->fw_mode = ATH11K_FIRMWARE_MODE_NORMAL;
 	ret = ath11k_core_pre_init(ab);
 	if (!ret && bus.umi) {
