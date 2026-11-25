@@ -1,0 +1,341 @@
+diff --git a/bsd/dev/venus_gpu/venus_gmu_platform.c b/bsd/dev/venus_gpu/venus_gmu_platform.c
+index 3dfec2b..3ae0a47 100644
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.c
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.c
+@@ -1382,6 +1382,38 @@ enum vg2_result v169_g2_gx_enable(const struct v169_platform_ref *ref,struct v19
+         }
+         if(!start_acked){r=VG2_TIMEOUT;goto out_rel;}
+         g2_hfi_start_sent=true;
++
++        /*
++         * Boost Adreno 660 out of cold idle floor (powerlevel 9 = 315 MHz / 1.76 GB/s DDR)
++         * to powerlevel 2 (gmu_index=8 = 738 MHz, ddr_index=11 = 12.48 GB/s LPDDR5: 2.34x
++         * clock and 7.1x GPU memory bandwidth!). Non-fatal if GMU declines.
++         */
++        if(owner.p2.sequence.next && owner.p2.sequence.next <= 4095u){
++            uint32_t vote[4]={
++                vg2_hfi_header(30u,4u,0u,owner.p2.sequence.next++),
++                1u,  /* ack_type = 1 */
++                8u,  /* gmu_index = 8 -> 738 MHz (A660 profile powerlevel 2) */
++                11u, /* ddr_index = 11 -> 12.48 GB/s LPDDR5 max GPU bandwidth */
++            };
++            if(vg2_hfi_enqueue(&hfi,vote,4u)==VG2_OK && raw_write(t,WORD(0x1f994u),1u,end)){
++                uint32_t vhdr=0,verr=0xffffffffu;
++                bool vacked=false;
++                for(unsigned vi=0;vi<500u;vi++){
++                    uint32_t vpkt[19];size_t vn=0;
++                    enum vg2_result vdq=vg2_hfi_dequeue(&hfi,1u,vpkt,19u,&vn);
++                    if(vdq==VG2_EMPTY){delay(100);continue;}
++                    if(vdq!=VG2_OK)break;
++                    if(vn>=3u&&((vpkt[0]>>8)&0xffu)==vn&&((vpkt[0]>>16)&0xfu)==VG2_HFI_ACK_TYPE&&vpkt[1]==vote[0]){
++                        vhdr=vpkt[0];verr=vpkt[2];vacked=true;break;
++                    }
++                }
++                uint32_t pll_m=0,pll_l=0;
++                (void)raw_read(t,CC+0x000u,&pll_m,end);
++                (void)raw_read(t,CC+0x004u,&pll_l,end);
++                printf("VENUS G2: perf/bw vote idx=8(738MHz) bw=11(12.48GB/s) ack=%u hdr=0x%x err=%u pll0=0x%x/0x%x\n",
++                    vacked?1u:0u,vhdr,verr,pll_m,pll_l);
++            }
++        }
+     }
+ 
+     if(!raw_write(t,WORD(0x1f994u),1u<<30,end)){r=VG2_IO;goto out_rel;}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index dd644f1..847590c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -452,6 +452,13 @@ AppleCLCD::start(IOService *provider)
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++	{
++		uint32_t dispMode = 0;
++		PE_parse_boot_argn("venusdisp", &dispMode, sizeof(dispMode));
++		if (venus == 1 && dispMode >= 4u) {
++			sweet_surface_reserve_zc();
++		}
++	}
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index cc60dee..bdfd440 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -787,39 +787,32 @@ out:
+ bool
+ sweet_gpu_surface_ready(uint32_t id, void *kernel, uint64_t size)
+ {
++	static uint32_t drop_logged;
+ 	uint32_t fence = 0;
+ 	bool drawn = false;
+ 
+ 	if (gGPULock == NULL || id == 0) {
+ 		return true;
+ 	}
+-	/*
+-	 * Bounded short poll (<= 1.5 ms): Adreno 660 draws finish in ~0.4-1.2 ms;
+-	 * waiting briefly avoids dropping an entire VSync tick when the GPU is
+-	 * fractions of a millisecond from retiring the fence.
+-	 */
+-	for (uint32_t attempt = 0; attempt < 30u; attempt++) {
+-		fence = 0;
+-		drawn = false;
+-		IOLockLock(gGPULock);
+-		for (uint32_t k = 0; k < GPU_SURFACE_WRITES; k++) {
+-			if (gSurfaceWrites[k].id == id) {
+-				fence = gSurfaceWrites[k].fence;
+-				if (fence == 0 || gGPUStopped || sweet_gpu_done(fence)) {
+-					gSurfaceWrites[k].id = 0;
+-					fence = 0;
+-					drawn = true;
+-				}
+-				break;
++	IOLockLock(gGPULock);
++	for (uint32_t k = 0; k < GPU_SURFACE_WRITES; k++) {
++		if (gSurfaceWrites[k].id == id) {
++			fence = gSurfaceWrites[k].fence;
++			if (fence == 0 || gGPUStopped || sweet_gpu_done(fence)) {
++				gSurfaceWrites[k].id = 0;
++				fence = 0;
++				drawn = true;
+ 			}
+-		}
+-		IOLockUnlock(gGPULock);
+-		if (fence == 0) {
+ 			break;
+ 		}
+-		IODelay(50);
+ 	}
++	IOLockUnlock(gGPULock);
+ 	if (fence != 0) {
++		if (drop_logged < 5u) {
++			drop_logged++;
++			IOLog("SweetGPU: surface %u waiting fence %u (last submitted %u)\n",
++			    id, fence, sweet_gpu_last());
++		}
+ 		return false;
+ 	}
+ 	if (drawn && kernel != NULL && size != 0) {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index eb459eb..7c1a539 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -44,6 +44,8 @@
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSUnserialize.h>
+ #include <pexpert/pexpert.h>
++#include <vm/vm_kern.h>
++#include <vm/pmap.h>
+ #include <sys/proc.h>
+ 
+ enum {
+@@ -82,11 +84,82 @@ static uint32_t      sweet_surface_web_logged;
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
++#define SWEET_ZC_SLOTS                  2
++#define SWEET_ZC_SLOT_BYTES             18841600u /* 1440x3200 bpr=5888 (exact 1150 x 16 KiB) */
++static struct {
++	vm_offset_t va;
++	uint32_t    pa;
++	uint32_t    size;
++	bool        in_use;
++} sweet_zc_pool[SWEET_ZC_SLOTS];
++
++extern "C" addr64_t kvtophys(vm_offset_t addr);
++static void sweet_surface_init_lock(void);
++
++static void
++sweet_zc_flush_cache(vm_offset_t start, size_t size)
++{
++	uintptr_t p = start & ~63ULL;
++	uintptr_t end = start + size;
++	__asm__ volatile("dsb ish" ::: "memory");
++	for (; p < end; p += 64) {
++		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++void
++sweet_surface_reserve_zc(void)
++{
++	sweet_surface_init_lock();
++	ppnum_t max_pnum = (ppnum_t)(0xFFFFFFFFULL >> PAGE_SHIFT);
++	for (int i = 0; i < SWEET_ZC_SLOTS; i++) {
++		if (sweet_zc_pool[i].pa != 0u) {
++			continue;
++		}
++		vm_offset_t va = 0;
++		kern_return_t kr = kmem_alloc_contig(kernel_map, &va, SWEET_ZC_SLOT_BYTES,
++		    PAGE_SIZE - 1u, max_pnum, 0,
++		    (kma_flags_t)(KMA_DATA | KMA_NOPAGEWAIT | KMA_ZERO), VM_KERN_MEMORY_IOKIT);
++		if (kr != KERN_SUCCESS || va == 0) {
++			IOLog("SWEET SURF: ZC pool slot %d kmem_alloc_contig failed kr=0x%x\n", i, kr);
++			break;
++		}
++		uint64_t pa0 = kvtophys(va);
++		bool ok = (pa0 != 0 && (pa0 & (PAGE_SIZE - 1u)) == 0 &&
++		    pa0 + SWEET_ZC_SLOT_BYTES <= 0x100000000ULL);
++		for (uint32_t off = PAGE_SIZE; ok && off < SWEET_ZC_SLOT_BYTES; off += PAGE_SIZE) {
++			if (kvtophys(va + off) != pa0 + off) {
++				ok = false;
++			}
++		}
++		if (!ok) {
++			IOLog("SWEET SURF: ZC pool slot %d non-contig or >=4G pa0=0x%llx\n", i, pa0);
++			kmem_free(kernel_map, va, SWEET_ZC_SLOT_BYTES);
++			break;
++		}
++		/* Clean & invalidate cached zeroed lines so WC/GPU/DPU see clean RAM */
++		sweet_zc_flush_cache(va, SWEET_ZC_SLOT_BYTES);
++		sweet_zc_pool[i].va = va;
++		sweet_zc_pool[i].pa = (uint32_t)pa0;
++		sweet_zc_pool[i].size = SWEET_ZC_SLOT_BYTES;
++		sweet_zc_pool[i].in_use = false;
++		IOLog("SWEET SURF: ZC pool slot %d reserved phys=0x%x (%u B)\n",
++		    i, sweet_zc_pool[i].pa, SWEET_ZC_SLOT_BYTES);
++	}
++}
++
+ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+ 
+ void
+ SweetSurface::free()
+ {
++	if (zcSlot >= 0 && zcSlot < SWEET_ZC_SLOTS) {
++		IOLockLock(sweet_surface_lock);
++		sweet_zc_pool[zcSlot].in_use = false;
++		IOLockUnlock(sweet_surface_lock);
++		zcSlot = -1;
++	}
+ 	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
+ 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
+ 	}
+@@ -215,6 +288,7 @@ sweet_surface_alloc(void)
+ 		OSSafeReleaseNULL(s);
+ 		return NULL;
+ 	}
++	s->zcSlot = -1;
+ 	s->state = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
+ 	if (s->state == NULL) {
+@@ -735,52 +809,62 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			}
+ 		}
+ 	} else if (ret == kIOReturnSuccess) {
+-		IOBufferMemoryDescriptor *mem = NULL;
++		IOMemoryDescriptor *md = NULL;
+ 		IOOptionBits cacheMode = kIOMapDefaultCache;
+ 		uint32_t physContig = 0;
++		int8_t claimedSlot = -1;
+ 		char creator[32];
+ 		proc_selfname(creator, sizeof(creator));
+ 		uint32_t dispMode = 0;
+ 		PE_parse_boot_argn("venusdisp", &dispMode, sizeof(dispMode));
+-		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+-		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+-			if (dispMode >= 4u && s->width == 1440u && s->height == 3200u &&
+-			    s->bytesPerElement == 4u && s->planeCount == 0u &&
+-			    strcmp(creator, "backboardd") == 0) {
+-				IOBufferMemoryDescriptor *cmem =
+-				    IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+-				        kIODirectionInOut | kIOMemoryKernelUserShared |
+-				        kIOMapWriteCombineCache | kIOMemoryPhysicallyContiguous |
+-				        kIOMemoryHostPhysicallyContiguous,
+-				        s->allocSize, 0x00000000FFFFC000ULL);
+-				if (cmem != NULL) {
+-					IOByteCount segLen = 0;
+-					addr64_t pa = cmem->getPhysicalSegment(0, &segLen);
+-					if (pa != 0 && segLen >= s->allocSize &&
+-					    pa + s->allocSize <= 0x100000000ULL) {
+-						mem = cmem;
+-						cacheMode = kIOMapWriteCombineCache;
+-						physContig = (uint32_t)pa;
+-						IOLog("SWEET SURF: backboardd contig 32-bit WC surface phys=0x%x size=%u bpr=%u\n",
+-						    physContig, s->allocSize, s->bytesPerRow);
+-					} else {
+-						cmem->release();
+-					}
++		if (dispMode >= 4u && s->width == 1440u && s->height == 3200u &&
++		    s->bytesPerElement == 4u && s->planeCount == 0u &&
++		    s->allocSize <= SWEET_ZC_SLOT_BYTES && strcmp(creator, "backboardd") == 0) {
++			IOLockLock(sweet_surface_lock);
++			for (int zi = 0; zi < SWEET_ZC_SLOTS; zi++) {
++				if (sweet_zc_pool[zi].pa != 0u && !sweet_zc_pool[zi].in_use) {
++					sweet_zc_pool[zi].in_use = true;
++					claimedSlot = (int8_t)zi;
++					physContig = sweet_zc_pool[zi].pa;
++					break;
+ 				}
+ 			}
+-			if (mem == NULL) {
++			IOLockUnlock(sweet_surface_lock);
++			if (claimedSlot >= 0) {
++				md = IOMemoryDescriptor::withPhysicalAddress(physContig, s->allocSize, kIODirectionInOut);
++				if (md != NULL) {
++					cacheMode = kIOMapWriteCombineCache;
++					IOLog("SWEET SURF: backboardd ZC pool slot %d -> phys=0x%x size=%u bpr=%u\n",
++					    claimedSlot, physContig, s->allocSize, s->bytesPerRow);
++				} else {
++					IOLockLock(sweet_surface_lock);
++					sweet_zc_pool[claimedSlot].in_use = false;
++					IOLockUnlock(sweet_surface_lock);
++					claimedSlot = -1;
++					physContig = 0;
++				}
++			}
++		}
++		if (md == NULL) {
++			IOBufferMemoryDescriptor *mem = NULL;
++			if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
++			    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+ 				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 				    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
+ 			}
++			if (mem == NULL) {
++				OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
++				ret = kIOReturnNoMemory;
++			} else {
++				bzero(mem->getBytesNoCopy(), s->allocSize);
++				md = mem;
++			}
+ 		}
+-		if (mem == NULL) {
+-			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
+-			ret = kIOReturnNoMemory;
+-		} else {
+-			bzero(mem->getBytesNoCopy(), s->allocSize);
+-			s->memory = mem;
++		if (md != NULL) {
++			s->memory = md;
+ 			s->mapCache = cacheMode;
+ 			s->physContig = physContig;
++			s->zcSlot = claimedSlot;
+ 			if (!sweet_surface_publish(s)) {
+ 				ret = kIOReturnNoResources;
+ 			}
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 69f5dad..8767461 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -42,6 +42,7 @@ public:
+ 	bool                      clientMemory; /* the creator's own pages (IOSurfaceAddress), prepared */
+ 	bool                      readOnly;     /* ...prepared for reading only: mapped read-only */
+ 	uint32_t                  physContig;   /* 32-bit physical base if single contiguous block, else 0 */
++	int8_t                    zcSlot;       /* pre-reserved ZC pool slot index, or -1 */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+@@ -61,6 +62,9 @@ SweetSurface *sweet_surface_copy(uint32_t id);
+ SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
+     uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat);
+ 
++/* Pre-reserve contiguous 32-bit physical buffers early at boot for DPU zero-copy. */
++void sweet_surface_reserve_zc(void);
++
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+ 
