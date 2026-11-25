@@ -21,7 +21,8 @@ Subject: [PATCH 223] venus: inject libvenus-uifix.dylib into .app bundles when p
  int sweet_kernel_mkdir(const char *path, mode_t mode);
  int unlink1(vfs_context_t ctx, vnode_t start_dvp, user_addr_t path_arg, enum uio_seg segflg, int unlink_flags);
  
-@@ -423,6 +424,11 @@
+@@ -424,6 +425,11 @@
+ 		vnode_put(bvp);
  		sweet_venus_boot_ready = true;
  		printf("SWEET FILES: libvenus-boot.dylib present; enabling wireless debug launcher for configd\n");
  	}
@@ -32,6 +33,7 @@ Subject: [PATCH 223] venus: inject libvenus-uifix.dylib into .app bundles when p
 +	}
  }
  
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -5578,6 +5578,18 @@
@@ -53,14 +55,15 @@ Subject: [PATCH 223] venus: inject libvenus-uifix.dylib into .app bundles when p
  
  static bool
  sweet_exec_inject(struct image_params *imgp, char *env, size_t size)
-@@ -5616,5 +5628,9 @@
+@@ -5616,6 +5628,10 @@
  	if (sweet_venus_boot_ready && namelen == 7 && strncmp(name, "configd", 7) == 0) {
  		snprintf(env, size, "DYLD_INSERT_LIBRARIES=/usr/local/lib/libvenus-boot.dylib");
  		return true;
-+	}
+ 	}
 +	if (sweet_venus_uifix_ready && sweet_path_is_app(path)) {
 +		snprintf(env, size, "DYLD_INSERT_LIBRARIES=/usr/local/lib/libvenus-uifix.dylib");
 +		return true;
- 	}
++	}
  	return false;
  }
+ #endif

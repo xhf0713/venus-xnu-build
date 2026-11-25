@@ -223,7 +223,9 @@ static void
 say_repeats(void)
 {
 	if (bus.again != 0) {
-		printf("lx: ... and %u more to the chip's %#x, the last %#x\n", bus.again, bus.last, bus.last_value);
+		if (bus.said < SAID_FIRST) {
+			printf("lx: ... and %u more to the chip's %#x, the last %#x\n", bus.again, bus.last, bus.last_value);
+		}
 		bus.again = 0;
 	}
 }
