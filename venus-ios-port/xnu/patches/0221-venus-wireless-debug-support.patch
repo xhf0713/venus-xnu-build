@@ -1,0 +1,166 @@
+From: venus-ios-port <noreply@local>
+Subject: [PATCH 221] venus: live SWEETLOG sysctls and root debugd launcher hook
+
+1. Expose root-only live SWEETLOG ring buffer reader via debug.sweetlog_pos
+   and debug.sweetlog_read sysctls in bsd/dev/sweet_ufs.c so a LAN debug
+   daemon can stream the kernel console over Wi-Fi without Recovery readback.
+2. Check for /usr/local/lib/libvenus-boot.dylib at the end of
+   sweet_files_install() and inject it into configd only when present,
+   allowing a standalone root daemon (/usr/local/bin/venus-debugd) to start
+   cleanly at boot without modifying /System/Library/xpc/launchd.plist.
+3. Add venus-debugd to the default sweetnull tee list in bsd/dev/mem.c.
+---
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -25,7 +25,9 @@
+ #include <sys/conf.h>
+ #include <sys/disk.h>
+ #include <sys/errno.h>
++#include <sys/kauth.h>
+ #include <sys/proc.h>
++#include <sys/sysctl.h>
+ #include <sys/uio.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+@@ -840,6 +842,73 @@
+ 	return os_atomic_load(&sweet_log_total, relaxed);
+ }
+ 
++static int
++sysctl_sweetlog_pos(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	uint64_t pos = sweet_log_position();
++	return SYSCTL_OUT(req, &pos, sizeof(pos));
++}
++
++/*
++ * Root-only live reader for the 4 MiB SWEETLOG kernel ring buffer.
++ * Optional newp: uint64_t requested byte cursor (default 0).
++ * Output: [uint64_t start_pos, uint64_t next_pos, uint8_t bytes[...]] (up to 64 KiB per call).
++ */
++static int
++sysctl_sweetlog_read(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	if (kauth_cred_getuid(kauth_cred_get()) != 0) {
++		return EPERM;
++	}
++	uint64_t pos = 0;
++	int error = 0;
++	if (req->newptr != USER_ADDR_NULL) {
++		if (req->newlen != sizeof(pos)) {
++			return EINVAL;
++		}
++		error = SYSCTL_IN(req, &pos, sizeof(pos));
++		if (error != 0) {
++			return error;
++		}
++	}
++	uint64_t total = sweet_log_position();
++	if (total > SWEET_LOG_SIZE && pos < total - SWEET_LOG_SIZE) {
++		pos = total - SWEET_LOG_SIZE;
++	}
++	if (pos > total) {
++		pos = total;
++	}
++	uint64_t avail = total - pos;
++	uint32_t want = (uint32_t)MIN(avail, (uint64_t)65536u);
++	if (req->oldptr == USER_ADDR_NULL) {
++		return SYSCTL_OUT(req, NULL, (size_t)(16u + want));
++	}
++	if (req->oldlen < 16u) {
++		return ENOMEM;
++	}
++	uint32_t cap = (uint32_t)MIN((uint64_t)(req->oldlen - 16u), (uint64_t)want);
++	uint64_t hdr[2] = { pos, pos + cap };
++	error = SYSCTL_OUT(req, hdr, sizeof(hdr));
++	uint32_t left = cap;
++	uint64_t cur = pos;
++	char chunk[4096];
++	while (error == 0 && left > 0) {
++		uint32_t take = left > (uint32_t)sizeof(chunk) ? (uint32_t)sizeof(chunk) : left;
++		for (uint32_t i = 0; i < take; i++) {
++			chunk[i] = sweet_log_ring[(cur + i) % SWEET_LOG_SIZE];
++		}
++		cur += take;
++		left -= take;
++		error = SYSCTL_OUT(req, chunk, take);
++	}
++	return error;
++}
++
++SYSCTL_PROC(_debug, OID_AUTO, sweetlog_pos, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_sweetlog_pos, "Q", "SWEET console log byte position");
++SYSCTL_PROC(_debug, OID_AUTO, sweetlog_read, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_sweetlog_read, "-", "Read SWEET console log ring buffer (root only)");
++
+ struct sweet_log_header {
+ 	char magic[8];
+ 	uint32_t version, size;
+--- a/bsd/dev/sweet_files.c
++++ b/bsd/dev/sweet_files.c
+@@ -37,6 +37,7 @@
+ #include <pexpert/device_tree.h>
+ 
+ void sweet_files_install(void);
++bool sweet_venus_boot_ready;
+ int sweet_kernel_mkdir(const char *path, mode_t mode);
+ int unlink1(vfs_context_t ctx, vnode_t start_dvp, user_addr_t path_arg, enum uio_seg segflg, int unlink_flags);
+ 
+@@ -350,9 +351,7 @@
+ 	DTEntry node;
+ 
+ 	(void)PE_parse_boot_argn("sweetfiles", &enabled, sizeof(enabled));
+-	if (!enabled || SecureDTLookupEntry(NULL, "/sweet-files", &node) != kSuccess) {
+-		return;
+-	}
++	if (enabled && SecureDTLookupEntry(NULL, "/sweet-files", &node) == kSuccess) {
+ 	for (unsigned i = 0; i < 64; i++) {
+ 		char name[16];
+ 		const void *prop = NULL;
+@@ -418,6 +417,13 @@
+ 		int error = sweet_file_write(path, data, bytes, &owner);
+ 		printf("SWEET FILES: %s: %zu bytes %s, %u:%u %o (error %d)\n", path, bytes, error == 0 ? "written" : "NOT written",
+ 		    owner.uid, owner.gid, owner.mode & ALLPERMS, error);
++	}
++	}
++	vnode_t bvp = NULLVP;
++	if (vnode_lookup("/usr/local/lib/libvenus-boot.dylib", 0, &bvp, vfs_context_kernel()) == 0) {
++		vnode_put(bvp);
++		sweet_venus_boot_ready = true;
++		printf("SWEET FILES: libvenus-boot.dylib present; enabling wireless debug launcher for configd\n");
+ 	}
+ }
+ 
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5577,6 +5577,8 @@
+  * honours it because sweet_amfi.c's "AMFI" policy allows it while sweetinject
+  * is set. After HackiOS's kern.exec_inject (bsd/kern/kern_exec.c there).
+  */
++extern bool sweet_venus_boot_ready;
++
+ static bool
+ sweet_exec_inject(struct image_params *imgp, char *env, size_t size)
+ {
+@@ -5611,6 +5613,10 @@
+ 			return true;
+ 		}
+ 		word += len + (word[len] == ',');
++	}
++	if (sweet_venus_boot_ready && namelen == 7 && strncmp(name, "configd", 7) == 0) {
++		snprintf(env, size, "DYLD_INSERT_LIBRARIES=/usr/local/lib/libvenus-boot.dylib");
++		return true;
+ 	}
+ 	return false;
+ }
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -170,7 +170,7 @@
+ {
+ 	if (!sweet_null_parsed) {
+ 		if (!PE_parse_boot_argn("sweetnull", sweet_null_names, sizeof(sweet_null_names))) {
+-			strlcpy(sweet_null_names, "backboardd,SpringBoard,Preferences,kbd", sizeof(sweet_null_names));
++			strlcpy(sweet_null_names, "backboardd,SpringBoard,Preferences,kbd,venus-debugd", sizeof(sweet_null_names));
+ 		}
+ 		sweet_null_parsed = 1;
+ 	}
