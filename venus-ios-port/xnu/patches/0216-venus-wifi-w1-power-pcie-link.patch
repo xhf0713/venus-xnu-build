@@ -1,0 +1,559 @@
+--- /dev/null
++++ b/bsd/dev/venus_pcie_phy.h
+@@ -0,0 +1,79 @@
++/* Generated from Xiaomi Mi 11 (venus, SM8350) live DTB /soc/qcom,pcie@1c00000 qcom,phy-sequence.
++ * QMP PCIe0 PHY v0x526d (0x01c06000 +0x2000), power-down=0x240, status=0x214 bit 6. */
++static const struct { uint32_t offset, value, delay_us; } venus_pcie_phy[] = {
++	{ 0x0240u, 0x0003u, 0u },
++	{ 0x0094u, 0x0008u, 0u },
++	{ 0x0154u, 0x0034u, 0u },
++	{ 0x016cu, 0x0008u, 0u },
++	{ 0x0058u, 0x000fu, 0u },
++	{ 0x00a4u, 0x0042u, 0u },
++	{ 0x0110u, 0x0024u, 0u },
++	{ 0x011cu, 0x0003u, 0u },
++	{ 0x0118u, 0x00b4u, 0u },
++	{ 0x010cu, 0x0002u, 0u },
++	{ 0x01bcu, 0x0011u, 0u },
++	{ 0x00bcu, 0x0082u, 0u },
++	{ 0x00d4u, 0x0003u, 0u },
++	{ 0x00d0u, 0x0055u, 0u },
++	{ 0x00ccu, 0x0055u, 0u },
++	{ 0x00b0u, 0x001au, 0u },
++	{ 0x00acu, 0x000au, 0u },
++	{ 0x00c4u, 0x0068u, 0u },
++	{ 0x00e0u, 0x0002u, 0u },
++	{ 0x00dcu, 0x00aau, 0u },
++	{ 0x00d8u, 0x00abu, 0u },
++	{ 0x00b8u, 0x0034u, 0u },
++	{ 0x00b4u, 0x0014u, 0u },
++	{ 0x0158u, 0x0001u, 0u },
++	{ 0x0074u, 0x0006u, 0u },
++	{ 0x007cu, 0x0016u, 0u },
++	{ 0x0084u, 0x0036u, 0u },
++	{ 0x0078u, 0x0006u, 0u },
++	{ 0x0080u, 0x0016u, 0u },
++	{ 0x0088u, 0x0036u, 0u },
++	{ 0x01b0u, 0x001eu, 0u },
++	{ 0x01acu, 0x00cau, 0u },
++	{ 0x01b8u, 0x0018u, 0u },
++	{ 0x01b4u, 0x00a2u, 0u },
++	{ 0x0050u, 0x0007u, 0u },
++	{ 0x0010u, 0x0001u, 0u },
++	{ 0x001cu, 0x0031u, 0u },
++	{ 0x0020u, 0x0001u, 0u },
++	{ 0x0024u, 0x00deu, 0u },
++	{ 0x0028u, 0x0007u, 0u },
++	{ 0x0030u, 0x004cu, 0u },
++	{ 0x0034u, 0x0006u, 0u },
++	{ 0x0ee4u, 0x0020u, 0u },
++	{ 0x0e84u, 0x0075u, 0u },
++	{ 0x0e90u, 0x003fu, 0u },
++	{ 0x115cu, 0x007fu, 0u },
++	{ 0x1160u, 0x00ffu, 0u },
++	{ 0x1164u, 0x00bfu, 0u },
++	{ 0x1168u, 0x003fu, 0u },
++	{ 0x116cu, 0x00d8u, 0u },
++	{ 0x1170u, 0x00dcu, 0u },
++	{ 0x1174u, 0x00dcu, 0u },
++	{ 0x1178u, 0x005cu, 0u },
++	{ 0x117cu, 0x0034u, 0u },
++	{ 0x1180u, 0x00a6u, 0u },
++	{ 0x1190u, 0x0034u, 0u },
++	{ 0x10d8u, 0x0007u, 0u },
++	{ 0x0e3cu, 0x001du, 0u },
++	{ 0x0e40u, 0x000cu, 0u },
++	{ 0x10dcu, 0x0000u, 0u },
++	{ 0x104cu, 0x0008u, 0u },
++	{ 0x1050u, 0x0008u, 0u },
++	{ 0x1044u, 0x00f0u, 0u },
++	{ 0x11a4u, 0x0038u, 0u },
++	{ 0x10ccu, 0x00f0u, 0u },
++	{ 0x0694u, 0x0000u, 0u },
++	{ 0x0654u, 0x0000u, 0u },
++	{ 0x06a8u, 0x000fu, 0u },
++	{ 0x0048u, 0x0090u, 0u },
++	{ 0x0620u, 0x00c1u, 0u },
++	{ 0x0388u, 0x0077u, 0u },
++	{ 0x0398u, 0x000bu, 0u },
++	{ 0x02dcu, 0x0005u, 0u },
++	{ 0x0200u, 0x0000u, 0u },
++	{ 0x0244u, 0x0003u, 0u },
++};
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -25,6 +25,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+ int sweet_rpmh_wifi_power(void);
++int venus_rpmh_wifi_power(void);
+ int venus_rpmh_touch(unsigned);
+ 
+ static bool
+@@ -800,6 +801,118 @@
+ 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+ 	return error;
+ }
++
++static bool vr_wifi_powered;
++
++int
++venus_rpmh_wifi_power(void)
++{
++	if (!rh_is_venus()) {
++		return ENODEV;
++	}
++	if (__atomic_load_n(&vr_wifi_powered, __ATOMIC_ACQUIRE)) {
++		return 0;
++	}
++	static const struct { const char *resource; unsigned mv; bool ldo_mode; } rails[] = {
++		{ "smpe2",  1012, false }, /* PMR735A S2: vdd-wlan-aon */
++		{ "smpb11", 1012, false }, /* PM8350 S11: vdd-wlan-dig */
++		{ "smpb10", 1800, false }, /* PM8350 S10: vdd-wlan-io */
++		{ "smpc1",  1900, false }, /* PM8350C S1: vdd-wlan-rfa1 */
++		{ "smpb12", 1350, false }, /* PM8350 S12: vdd-wlan-rfa2 */
++		{ "ldoe7",  2800, true  }, /* PMR735A L7: wlan-ant-switch */
++		{ "ldob5",   880, true  }, /* PM8350 L5: pcie0 vreg-0p9 */
++		{ "ldob6",  1200, true  }, /* PM8350 L6: pcie0 vreg-1p8 (DT asks 1.2 V) */
++	};
++	uint32_t addresses[sizeof(rails) / sizeof(rails[0])];
++	bool locked = false;
++	for (unsigned tries = 0; tries < 5000u; ++tries) {
++		if (!__atomic_exchange_n(&rh_lock, 1u, __ATOMIC_ACQUIRE)) {
++			locked = true;
++			break;
++		}
++		delay(1000);
++	}
++	if (!locked) {
++		printf("VENUS RPMH: Wi-Fi power could not acquire rh_lock\n");
++		return EBUSY;
++	}
++	int error = EIO;
++	if (rh_poisoned) {
++		printf("VENUS RPMH: poisoned; refusing Wi-Fi rail votes\n");
++		goto out;
++	}
++	if (!rh_rsc || !rh_tcs || !rh_db) {
++		error = rh_map();
++		if (error) {
++			goto out;
++		}
++	}
++	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); ++i) {
++		error = rh_lookup(rails[i].resource, &addresses[i]);
++		if (error) {
++			goto out;
++		}
++	}
++	struct vr_snapshot snap;
++	error = vr_snapshot(&snap, false);
++	if (error) {
++		goto out;
++	}
++	int chosen = -1;
++	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
++		if (rh_free(t) && (snap.irq_enable & (1u << t))) {
++			chosen = (int)t;
++			break;
++		}
++	}
++	if (chosen < 0 || !vr_ns_irq_quiet(false)) {
++		printf("VENUS RPMH: Wi-Fi power no free ACTIVE TCS (chosen=%d)\n", chosen);
++		error = EBUSY;
++		goto out;
++	}
++	unsigned t = (unsigned)chosen;
++	uint32_t b = t * RH_TCS_STRIDE;
++	uint32_t irq_enable = snap.irq_enable;
++	uint32_t inherited_control = snap.tcs[t].control;
++	rh_poisoned = true;
++	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); ++i) {
++		printf("VENUS RPMH: Wi-Fi/PCIe %s (%#x) %u mV%s enable=1\n",
++		    rails[i].resource, addresses[i], rails[i].mv,
++		    rails[i].ldo_mode ? " HPM7" : "");
++		error = vr_single(t, addresses[i], rails[i].mv, inherited_control, irq_enable);
++		if (error) {
++			goto out;
++		}
++		if (rails[i].ldo_mode) {
++			error = vr_single(t, addresses[i] + 8u, 7u, inherited_control, irq_enable);
++			if (error) {
++				goto out;
++			}
++		}
++		error = vr_single(t, addresses[i] + 4u, 1u, inherited_control, irq_enable);
++		if (error) {
++			goto out;
++		}
++	}
++	if (!rh_sync(b + RH_MSGID, snap.tcs[t].command[0][0]) ||
++	    !rh_sync(b + RH_ADDR, snap.tcs[t].command[0][1]) ||
++	    !rh_sync(b + RH_DATA, snap.tcs[t].command[0][2]) ||
++	    rh_read(rh_tcs, RH_IRQ_EN) != irq_enable ||
++	    !vr_ns_irq_quiet(false)) {
++		error = EIO;
++		goto out;
++	}
++	rh_poisoned = false;
++	__atomic_store_n(&vr_wifi_powered, true, __ATOMIC_RELEASE);
++	printf("VENUS RPMH: Wi-Fi/PCIe0 all 8 rails ACKed on TCS%u\n", t);
++	error = 0;
++out:
++	if (error) {
++		printf("VENUS RPMH: Wi-Fi/PCIe0 rails failed errno=%d poisoned=%u\n", error, rh_poisoned);
++	}
++	__atomic_store_n(&rh_lock, 0u, __ATOMIC_RELEASE);
++	return error;
++}
+ /*163: sole existing apps-DRV owner extension. Everything above, including
+  * actual L2C writes/locks/error behavior, is retained. No init caller here. */
+ #include <dev/venus_gpu/venus_gmu_transport_internal.h>
+--- a/bsd/dev/sweet_pcie.h
++++ b/bsd/dev/sweet_pcie.h
+@@ -15,6 +15,7 @@
+ };
+ struct sweet_pcie {
+ 	const struct sweet_pcie_io *io;
++	bool is_venus;
+ 	bool failed, enumerated, dma_enabled;
+ 	uint32_t msi_cap;
+ };
+--- a/bsd/dev/sweet_pcie.c
++++ b/bsd/dev/sweet_pcie.c
+@@ -10,9 +10,11 @@
+ #include "sweet_pcie.h"
+ #include <sys/errno.h>
+ #include "sweet_pcie_phy.h"
++#include "venus_pcie_phy.h"
+ 
+ #define GCC  0x00100000u
+-#define GPIO 0x0f900000u /* Kona NORTH tile: TLMM base + 0x900000. */
++#define GPIO_APOLLO 0x0f900000u /* Kona NORTH tile: TLMM base + 0x900000. */
++#define GPIO_VENUS  0x0f100000u /* Lahaina unified TLMM: TLMM base + 0x100000. */
+ #define PARF 0x01c00000u
+ #define PHY  0x01c06000u
+ #define DBI  0x60000000u
+@@ -22,6 +24,15 @@
+ #define BIT(n) (1u << (n))
+ #define TRY(expr) do { error = (expr); if (error) goto fail; } while (0)
+ 
++static uint32_t gpio_base(const struct sweet_pcie *p)
++{
++	return p->is_venus ? GPIO_VENUS : GPIO_APOLLO;
++}
++static unsigned pin_wlan_en(const struct sweet_pcie *p) { return p->is_venus ? 64u : 20u; }
++static unsigned pin_perst(const struct sweet_pcie *p)   { return p->is_venus ? 94u : 79u; }
++static unsigned pin_clkreq(const struct sweet_pcie *p)  { return p->is_venus ? 95u : 80u; }
++static unsigned pin_wake(const struct sweet_pcie *p)    { return p->is_venus ? 96u : 81u; }
++
+ static uint32_t rd(struct sweet_pcie *p, uint32_t addr)
+ {
+ 	return p->io->read32(p->io->context, addr);
+@@ -61,10 +72,11 @@
+ }
+ static int gpio_output(struct sweet_pcie *p, unsigned pin, bool high, uint32_t config)
+ {
++	uint32_t base = gpio_base(p);
+ 	/* Set output latch before output-enable/mux to avoid a reset glitch. */
+-	int error = update(p, GPIO + pin * 0x1000 + 4, BIT(1), high ? BIT(1) : 0);
++	int error = update(p, base + pin * 0x1000 + 4, BIT(1), high ? BIT(1) : 0);
+ 	if (error) return error;
+-	return update(p, GPIO + pin * 0x1000, 0x3ff, config | BIT(9));
++	return update(p, base + pin * 0x1000, 0x3ff, config | BIT(9));
+ }
+ static int source_xo(struct sweet_pcie *p, uint32_t cmd)
+ {
+@@ -113,6 +125,43 @@
+ fail:
+ 	return error;
+ }
++static int venus_clocks(struct sweet_pcie *p)
++{
++	int error;
++	/* SM8350 (gcc-sm8350.c): uncollapse pcie_0_gdsc before touching PARF/PHY. */
++	TRY(update(p, GCC + 0x6b004, 7, 0));
++	pause_us(p, 1);
++	TRY(wait_bits(p, GCC + 0x6b004, BIT(31), BIT(31), 10000));
++	/* 19.2 MHz XO for pcie_0_aux_clk_src (0x6b058) and pcie_0_phy_rchng_clk_src (0x6b03c). */
++	TRY(source_xo(p, GCC + 0x6b058));
++	TRY(source_xo(p, GCC + 0x6b03c));
++	TRY(branch(p, 0x8c004)); /* gcc_pcie_0_clkref_en */
++	/* Clear retention/HWCG bits before voting branches on. */
++	TRY(update(p, GCC + 0x6b01c, 0x6000, 0)); /* mstr_axi */
++	TRY(update(p, GCC + 0x6b014, 0x6002, 0)); /* slv_axi */
++	TRY(update(p, GCC + 0x6b024, BIT(1), 0)); /* cfg_ahb */
++	TRY(update(p, GCC + 0x6b030, 0x6000, 0)); /* pipe */
++	TRY(update(p, GCC + 0x9000c, BIT(1), 0)); /* aggre_noc_pcie_tbu */
++	/* Keep pipe mux on REF_SRC (2) until PHY is initialized. */
++	TRY(update(p, GCC + 0x6b054, 3, 2));
++	/* Vote NOC/TBU/RCHNG clocks in APCS_CLOCK_BRANCH_ENA_VOTE (0x52000). */
++	TRY(update(p, GCC + 0x52000, 0, BIT(11) | BIT(12) | BIT(18) | BIT(19) | BIT(22)));
++	/* Vote PCIe0 clocks in APCS_CLOCK_BRANCH_ENA_VOTE_2 (0x52008), except PIPE. */
++	TRY(update(p, GCC + 0x52008, 0, 0x2f));
++	static const uint32_t gates[] = {0x6b010, 0x6b014, 0x6b024, 0x6b028, 0x6b038, 0x9000c};
++	for (unsigned i = 0; i < sizeof(gates) / sizeof(gates[0]); i++)
++		TRY(wait_bits(p, GCC + gates[i], BIT(31), 0, 10000));
++	report(p, "SM8350 mstr_axi CBCR", rd(p, GCC + 0x6b01c));
++	static const uint32_t resets[] = {0x6b000, 0x6c01c};
++	for (unsigned i = 0; i < sizeof(resets) / sizeof(resets[0]); i++) {
++		TRY(update(p, GCC + resets[i], 0, 1));
++		pause_us(p, 1000);
++		TRY(update(p, GCC + resets[i], 1, 0));
++	}
++	return 0;
++fail:
++	return error;
++}
+ static int outbound(struct sweet_pcie *p, unsigned index, uint32_t type,
+     uint32_t start, uint32_t end, uint32_t target)
+ {
+@@ -144,9 +193,13 @@
+ 		wr(p, DBI + 4, 2);
+ 		p->dma_enabled = false;
+ 	}
+-	(void)gpio_output(p, 79, false, 1);
++	(void)gpio_output(p, pin_perst(p), false, 1);
+ 	pause_us(p, 1000); /* PERST propagation before the SMMU can be restored. */
+-	(void)gpio_output(p, 20, false, 3 | (7u << 6));
++	(void)gpio_output(p, pin_wlan_en(p), false, 3 | (7u << 6));
++	if (p->is_venus) {
++		(void)update(p, GCC + 0x52008, BIT(4), 0);
++		(void)update(p, GCC + 0x6b054, 3, 2);
++	}
+ 	p->enumerated = false;
+ }
+ 
+@@ -157,20 +210,23 @@
+ 	if (p->io) return EBUSY;
+ 	p->io = io;
+ 	int error;
+-	TRY(gpio_output(p, 79, false, 1));
++	TRY(gpio_output(p, pin_perst(p), false, 1));
+ 	pause_us(p, 1000);
+ 	/* The PIPE clock is voted on once the PHY runs (below) and stays voted when the endpoint is
+ 	 * put in reset: an enumeration after that (ath11k's restart after calibration) would reset
+ 	 * the controller and PHY with it running. Start every enumeration as the first one does,
+ 	 * with the vote off (boot 55: the restart's link never came up, errno 60). */
+ 	TRY(update(p, GCC + 0x52008, BIT(4), 0));
++	if (p->is_venus) {
++		TRY(update(p, GCC + 0x6b054, 3, 2));
++	}
+ 	TRY(io->power_on(io->context));
+-	/* UMI stock pinctrl: CLKREQ mux1/pull-up; WAKE input/pull-up. */
+-	TRY(update(p, GPIO + 80 * 0x1000, 0x3ff, 7));
+-	TRY(update(p, GPIO + 81 * 0x1000, 0x3ff, 3));
+-	TRY(gpio_output(p, 20, true, 3 | (7u << 6)));
+-	pause_us(p, 1000);
+-	TRY(clocks(p));
++	/* Stock pinctrl: CLKREQ mux1/pull-up; WAKE input/pull-up. */
++	TRY(update(p, gpio_base(p) + pin_clkreq(p) * 0x1000, 0x3ff, 7));
++	TRY(update(p, gpio_base(p) + pin_wake(p) * 0x1000, 0x3ff, 3));
++	TRY(gpio_output(p, pin_wlan_en(p), true, 3 | (7u << 6)));
++	pause_us(p, p->is_venus ? 5000 : 1000);
++	TRY(p->is_venus ? venus_clocks(p) : clocks(p));
+ 	report(p, "power and clocks ready", rd(p, GCC + 0x6b004));
+ 	wr(p, PARF + 0x1000, 4); /* Root complex. */
+ 	TRY(update(p, PARF + 0x40, 1, 0));
+@@ -180,24 +236,36 @@
+ 	wr(p, PARF + 0x22c, 0); /* No unhandled PCIe interrupts during enumeration. */
+ 	wr(p, PARF + 0x358, 0x04000000);
+ 	TRY(update(p, PARF + 0x1a8, 0, BIT(31)));
+-	for (unsigned i = 0; i < sizeof(sweet_pcie_phy) / sizeof(sweet_pcie_phy[0]); i++) {
+-		wr(p, PHY + sweet_pcie_phy[i].offset, sweet_pcie_phy[i].value);
+-		if (sweet_pcie_phy[i].delay_us) pause_us(p, sweet_pcie_phy[i].delay_us);
++	if (p->is_venus) {
++		for (unsigned i = 0; i < sizeof(venus_pcie_phy) / sizeof(venus_pcie_phy[0]); i++) {
++			wr(p, PHY + venus_pcie_phy[i].offset, venus_pcie_phy[i].value);
++			if (venus_pcie_phy[i].delay_us) pause_us(p, venus_pcie_phy[i].delay_us);
++		}
++		pause_us(p, 1000);
++		TRY(update(p, GCC + 0x6b054, 3, 0)); /* Switch PIPE mux to PHY_SRC. */
++		TRY(update(p, GCC + 0x52008, 0, BIT(4))); /* PIPE: vendor skips halt polling. */
++		TRY(wait_bits(p, PHY + 0x214, BIT(6), 0, 100000));
++		report(p, "PHY ready", rd(p, PHY + 0x214));
++	} else {
++		for (unsigned i = 0; i < sizeof(sweet_pcie_phy) / sizeof(sweet_pcie_phy[0]); i++) {
++			wr(p, PHY + sweet_pcie_phy[i].offset, sweet_pcie_phy[i].value);
++			if (sweet_pcie_phy[i].delay_us) pause_us(p, sweet_pcie_phy[i].delay_us);
++		}
++		pause_us(p, 1000);
++		TRY(update(p, GCC + 0x52008, 0, BIT(4))); /* PIPE: vendor skips halt polling. */
++		TRY(wait_bits(p, PHY + 0x814, BIT(6), 0, 100000));
++		report(p, "PHY ready", rd(p, PHY + 0x814));
+ 	}
++	pause_us(p, 10000); /* DT ep-latency=10 ms. */
++	TRY(gpio_output(p, pin_perst(p), true, 1));
+ 	pause_us(p, 1000);
+-	TRY(update(p, GCC + 0x52008, 0, BIT(4))); /* PIPE: vendor skips halt polling. */
+-	TRY(wait_bits(p, PHY + 0x814, BIT(6), 0, 100000));
+-	report(p, "PHY ready", rd(p, PHY + 0x814));
+-	pause_us(p, 10000); /* UMI DT ep-latency=10 ms. */
+-	TRY(gpio_output(p, 79, true, 1));
+-	pause_us(p, 1000);
+ 	TRY(update(p, DBI + 0x80c, 0x1f00, 0x100));
+ 	wr(p, DBI + 0x8a8, 0x20);
+ 	TRY(update(p, DBI + 0x890, BIT(0), 0));
+ 	TRY(update(p, DBI + 0x8bc, 0, BIT(0)));
+ 	wr(p, DBI + 0x154, 0x55555555);
+ 	TRY(update(p, DBI + 0x8bc, BIT(0), 0));
+-	TRY(update(p, DBI + 0xa0, 0xf, 2)); /* Gen2 x1: stock UMI link rate. */
++	TRY(update(p, DBI + 0xa0, 0xf, 2)); /* Gen2 x1 */
+ 	/* Write only the control half of the PCIe capability (upper half is W1C). */
+ 	uint32_t control = rd(p, DBI + 0x78);
+ 	if (control == UINT32_MAX) { error = EIO; goto fail; }
+@@ -210,25 +278,26 @@
+ 	wr(p, DBI + 0x20, 0x60306030); /* 1 MiB non-prefetchable bridge window. */
+ 	wr(p, DBI + 0xb40, 0x14); /* AUX 19.2 MHz. */
+ 	TRY(outbound(p, 0, 4, CONF, CONF + 0xfff, 0x01000000)); /* CFG0, 01:00.0 */
++	uint32_t expected_id = p->is_venus ? 0x110317cbu : 0x110117cbu;
+ 	uint32_t id = 0;
+ 	for (unsigned i = 0; i < 1000; i++) {
+ 		id = rd(p, CONF);
+-		if (id == 0x110117cb) break;
++		if (id == expected_id || (p->is_venus && id == 0x110117cbu)) break;
+ 		pause_us(p, 1000);
+ 	}
+ 	report(p, "endpoint PCI ID", id);
+-	if (id != 0x110117cb) { error = ENODEV; goto fail; }
++	if (id != expected_id && !(p->is_venus && id == 0x110117cbu)) { error = ENODEV; goto fail; }
+ 	uint32_t command = rd(p, CONF + 4), bar = rd(p, CONF + 0x10);
+ 	if (command == UINT32_MAX || bar == UINT32_MAX || (bar & 1) ||
+ 	    ((bar >> 1) & 3) == 1 || ((bar >> 1) & 3) == 3) {
+ 		error = EIO; goto fail;
+ 	}
+-	/* QCA6390's known 1 MiB BAR; never enable DMA before installing its SMMU. */
++	/* Known 1 MiB BAR; never enable DMA before installing its SMMU. */
+ 	wr(p, CONF + 4, ((command & 0xffff) & ~7u) | BIT(10));
+ 	if (rd(p, CONF + 4) & 4) { error = EIO; goto fail; }
+ 	/* The SID table can contain uninitialized values after reset.
+ 	 * Initialize this owned, single-endpoint controller like the stock driver,
+-	 * after checking QCA6390 identity and disabling endpoint bus mastering. */
++	 * after checking endpoint identity and disabling endpoint bus mastering. */
+ 	for (unsigned i = 0; i < 256; i++) {
+ 		wr(p, PARF + 0x2000 + 4 * i, 0);
+ 		if (rd(p, PARF + 0x2000 + 4 * i) != 0) { error = EIO; goto fail; }
+@@ -244,6 +313,9 @@
+ 	if ((rd(p, CONF + 4) & 7) != 2 || (rd(p, CONF + 0x10) & ~15u) != BAR) {
+ 		error = EIO; goto fail;
+ 	}
++	if (p->is_venus) {
++		report(p, "TCSR_SOC_HW_VERSION", rd(p, BAR + 0x224));
++	}
+ 	uint32_t version = rd(p, BAR + 8);
+ 	report(p, "MHI version (DMA disabled)", version);
+ 	if (version != 0x01000000) {
+@@ -259,13 +331,14 @@
+ 			report(p, "BHI execution environment", rd(p, BAR + 0x128));
+ 		}
+ 	}
+-	/* Captured on real UMI PBL: MHIVER has a placeholder, BHI is readable. */
++	/* Captured on real PBL: MHIVER has a placeholder, BHI is readable. */
+ 	bool cold_pbl = version == 0xdeadbeef && rd(p, BAR) == 0x100 &&
+ 	    rd(p, BAR + 0x18) == 0x300 && rd(p, BAR + 0x20) == 0x700 &&
+-	    rd(p, BAR + 0x28) == 0x100 && rd(p, BAR + 0x2c) == 0x224 &&
++	    rd(p, BAR + 0x28) == 0x100 &&
++	    (rd(p, BAR + 0x2c) == 0x224 || (p->is_venus && rd(p, BAR + 0x2c) >= 0x200 && rd(p, BAR + 0x2c) < 0x1000)) &&
+ 	    rd(p, BAR + 0x104) == 1 && rd(p, BAR + 0x128) == 0;
+ 	if (version != 0x01000000 && !cold_pbl) { error = ENODEV; goto fail; }
+-	if (cold_pbl) report(p, "QCA6390 cold PBL signature validated", 1);
++	if (cold_pbl) report(p, p->is_venus ? "QCA6490 cold PBL signature validated" : "QCA6390 cold PBL signature validated", 1);
+ 	p->enumerated = true;
+ 	return 0;
+ fail:
+--- a/bsd/dev/sweet_wifi.c
++++ b/bsd/dev/sweet_wifi.c
+@@ -68,6 +68,7 @@
+ extern kern_return_t thread_terminate(thread_t);
+ extern int hz;
+ extern int sweet_rpmh_wifi_power(void);
++extern int venus_rpmh_wifi_power(void);
+ extern int sweet_wlfw_run(unsigned steps);
+ extern void read_random(void *buffer, u_int numBytes);
+ extern void hakios_lx_net_early(void);
+@@ -225,7 +226,9 @@
+ pcie_power(void *context)
+ {
+ 	(void)context;
+-	return sweet_rpmh_wifi_power();
++	unsigned venus = 0;
++	(void)PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	return venus ? venus_rpmh_wifi_power() : sweet_rpmh_wifi_power();
+ }
+ 
+ static void
+@@ -1463,16 +1466,23 @@
+ static int
+ venus_wifi_w0_run(unsigned steps)
+ {
+-	if (steps >= 2u) {
+-		printf("VENUS WIFI W0: refusing sweetwifi=%u (only read-only step 1 is enabled in W0)\n", steps);
++	if (steps >= 4u) {
++		printf("VENUS WIFI W1: refusing sweetwifi=%u (steps 1..3 enabled in W1; >=4 waits for W2)\n", steps);
+ 		return ENOTSUP;
+ 	}
++	/* Configure SM8350 Lahaina TLMM (0x0f100000 +0x100000) and QMP PHY (0x01c06000 +0x2000). */
++	wifi_regions[1].pa = 0x0f100000u;
++	wifi_regions[1].size = 0x100000u;
++	wifi_regions[3].size = 0x2000u;
++
+ 	vm_offset_t gcc = ml_io_map_unmappable(0x00100000u, 0xa0000u, VM_WIMG_IO);
+ 	vm_offset_t tlmm = ml_io_map_unmappable(0x0f100000u, 0x100000u, VM_WIMG_IO);
+ 	if (!gcc || !tlmm) {
+ 		printf("VENUS WIFI W0: cannot map GCC (%#lx) or TLMM (%#lx)\n", (unsigned long)gcc, (unsigned long)tlmm);
+ 		return ENOMEM;
+ 	}
++	wifi_regions[0].va = gcc;
++	wifi_regions[1].va = tlmm;
+ 	static const struct { const char *name; uint32_t offset; } clocks[] = {
+ 		{ "apcs_en0", 0x52000 },         { "apcs_en2", 0x52008 },
+ 		{ "pcie0_bcr", 0x6b000 },        { "pcie0_gdsc", 0x6b004 },
+@@ -1504,14 +1514,41 @@
+ 	venus_wifi_w0_cmddb_survey();
+ 	printf("VENUS WIFI W0: probing apps-smmu @%#x (read-only)\n", SMMU_PA);
+ 	smmu_survey();
+-	if (rs.base) {
+-		bool found = smmu_find();
+-		printf("VENUS WIFI W0: apps-smmu free slot=%s (match=%u ctx=%u)\n",
+-		    found ? "yes" : "no", rs.match, rs.context);
+-		rs.found = false;
++	if (steps < 2u) {
++		if (rs.base) {
++			bool found = smmu_find();
++			printf("VENUS WIFI W0: apps-smmu free slot=%s (match=%u ctx=%u)\n",
++			    found ? "yes" : "no", rs.match, rs.context);
++			rs.found = false;
++		}
++		printf("VENUS WIFI W0: read-only survey complete\n");
++		return 0;
+ 	}
+-	printf("VENUS WIFI W0: read-only survey complete\n");
+-	return 0;
++	if (!wifi_map_regions()) {
++		return ENOMEM;
++	}
++	printf("VENUS WIFI W1: step 2: RPMh rails, wlan-en, SM8350 PCIe0 link; bus mastering stays off\n");
++	memset(&wifi_pcie, 0, sizeof(wifi_pcie));
++	wifi_pcie.is_venus = true;
++	int error = sweet_pcie_enumerate(&wifi_pcie, &wifi_pcie_io);
++	if (!error) {
++		uint32_t hwv = pcie_read(NULL, WIFI_BAR + 0x224);
++		printf("VENUS WIFI W1: QCA6490/WCN6855 ANSWERS ON SM8350 PCIe0! soc_hw_ver=%#x (major=%u minor=%#x)\n",
++		    hwv, (hwv >> 8) & 0xfu, hwv & 0xffu);
++		pcie_report(NULL, "MHICFG", pcie_read(NULL, WIFI_BAR + 0x10));
++		pcie_report(NULL, "BHI offset", pcie_read(NULL, WIFI_BAR + 0x28));
++		pcie_report(NULL, "BHIE offset", pcie_read(NULL, WIFI_BAR + 0x2c));
++	}
++	if (!error && steps >= 3u) {
++		error = smmu_install() ? 0 : EIO;
++		printf("VENUS WIFI W1: step 3: apps-smmu context for stream %#x: %s\n",
++		    RADIO_STREAM, error ? "refused" : "TAKEN AND VERIFIED");
++	}
++	lck_mtx_lock(&wifi_mhi_lock);
++	sweet_pcie_quiesce(&wifi_pcie);
++	lck_mtx_unlock(&wifi_mhi_lock);
++	smmu_restore();
++	return error;
+ }
+ 
+ static int
