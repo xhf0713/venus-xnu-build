@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -94,6 +95,11 @@ sweet_ca_init(void)
 		return;
 	}
 	(void)sysctlbyname("kern.bootargs", arguments, &size, NULL, 0);
+	/* Ensure persistent Mesa ir3 shader cache directory exists for backboardd. */
+	if (getenv("MESA_SHADER_CACHE_DIR") == NULL) {
+		(void)mkdir("/var/tmp/mesa-cache", 0755);
+		setenv("MESA_SHADER_CACHE_DIR", "/var/tmp/mesa-cache", 0);
+	}
 	for (const char *argument = arguments; (argument = strstr(argument, "caenv=")) != NULL; argument += 6) {
 		char setting[128];
 		size_t length = strcspn(argument + 6, " ");
