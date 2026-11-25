@@ -1,0 +1,480 @@
+--- a/bsd/dev/venus_disp.c	2026-11-25 10:56:03
++++ b/bsd/dev/venus_disp.c	2026-11-25 10:56:03
+@@ -100,9 +100,40 @@
+ }
+ 
+ bool venus_disp_flip(uint32_t phys, uint32_t stride);
++uint32_t venus_disp_te_next_us(uint32_t period_us, uint32_t *fcnt_out);
+ 
+ /*
+- * DPU 7.0 hardware zero-copy page-flip for AppleCLCD::present().
++ * Hardware TE phase-lock helper for AppleCLCD::vsyncFired().
++ * Reads INTF_1 TEAR1_LINE_COUNT (0x362b0, 0..3200 lines per 120 Hz TE period)
++ * and returns microseconds until ~200 us past the next real Samsung E4 TE edge.
++ * Returns 0 when DPU live mapping is not armed (caller falls back to software timer).
++ */
++uint32_t
++venus_disp_te_next_us(uint32_t period_us, uint32_t *fcnt_out)
++{
++	if (!__atomic_load_n(&vdisp_zc_ready, __ATOMIC_ACQUIRE) ||
++	    vdisp_mdss_live == 0 || period_us < 4000u || period_us > 20000u) {
++		return 0u;
++	}
++	vm_offset_t mdss = vdisp_mdss_live;
++	uint32_t line = vdisp_rd(mdss, 0x362b0u) & 0xfffu;
++	if (fcnt_out != NULL) {
++		*fcnt_out = vdisp_rd(mdss, 0x360acu);
++	}
++	if (line > 3200u) {
++		line = 3200u;
++	}
++	uint32_t rem_us = ((3200u - line) * period_us) / 3200u;
++	/* Target +200 us after TE edge; if we just fired near TE, aim for the NEXT TE */
++	uint32_t target_us = rem_us + 200u;
++	if (target_us < (period_us / 4u)) {
++		target_us += period_us;
++	}
++	return target_us;
++}
++
++/*
++ * DPU 7.0 hardware zero-copy page-flip for AppleCLCD::present() / swap().
+  * Updates VIG0 (left 720x3200) and VIG1 (right 720x3200) SRC0_ADDR + SRC_YSTRIDE0
+  * and sets CTL0 CTL_FLUSH = BIT(0)|BIT(1) (VIG0|VIG1) so hardware AUTOREFRESH
+  * latches the new buffer atomically on the next 120 Hz TE pulse (~2 us, 0 memcpy).
+@@ -146,6 +177,7 @@
+ 	vdisp_wr(mdss, 0x05024u, stride);
+ 	vdisp_wr(mdss, 0x07014u, phys);
+ 	vdisp_wr(mdss, 0x07024u, stride);
++	uint32_t vig0_rb = vdisp_rd(mdss, 0x05014u);
+ 	vdisp_wr(mdss, 0x16018u, 0x3u); /* CTL_FLUSH: SSPP_VIG0 (BIT 0) | SSPP_VIG1 (BIT 1) */
+ 
+ 	vdisp_wr(mdss, VENUS_MDP_OFF + 0x2ac, cc0);
+@@ -155,8 +187,10 @@
+ 	vdisp_last_stride = stride;
+ 	uint32_t n = ++vdisp_flip_count;
+ 	if (n <= 6u || (n % 500u) == 0u) {
+-		printf("VENUS DISP ZC: flip #%u phys=0x%x stride=%u prev_flush=0x%x\n",
+-		    n, phys, stride, prev_flush);
++		uint32_t fcnt = vdisp_rd(mdss, 0x360acu);
++		uint32_t line = vdisp_rd(mdss, 0x362b0u) & 0xfffu;
++		printf("VENUS DISP ZC: flip #%u phys=0x%x stride=%u prev_flush=0x%x fcnt=%u line=%u vig0_rb=0x%x\n",
++		    n, phys, stride, prev_flush, fcnt, line, vig0_rb);
+ 	}
+ 	return true;
+ }
+--- a/bsd/dev/venus_touch.c	2026-11-25 10:56:04
++++ b/bsd/dev/venus_touch.c	2026-11-25 10:56:04
+@@ -1320,7 +1320,7 @@
+ 	vt.stage = 1u;
+ 	vt.start_delay = 20u;
+ 	vt.div = 4u;
+-	vt.poll_ms = 8u;
++	vt.poll_ms = 2u; /* ~480 Hz IRQ23-gated polling (0 SPI reads when idle) */
+ 	vt.seconds = 600u;
+ 	vt.reset = 0u;
+ 	vt.avdd = 0u;
+@@ -1335,7 +1335,7 @@
+ 	(void)PE_parse_boot_argn("venustouchvdd", &vt.vdd, sizeof(vt.vdd));
+ 	if (vt.stage < 1u || vt.stage > 3u || vt.start_delay < 20u ||
+ 	    vt.start_delay > 120u || vt.div < 3u || vt.div > 64u ||
+-	    vt.poll_ms < 4u || vt.poll_ms > 100u ||
++	    vt.poll_ms < 1u || vt.poll_ms > 100u ||
+ 	    (!vt_permanent() && (vt.seconds < 30u || vt.seconds > 3600u)) ||
+ 	    vt.reset > 1u || (vt.reset && vt.stage != 3u) ||
+ 	    vt.avdd > 1u || (vt.avdd && (vt.stage != 3u || vt.reset != 1u)) ||
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-11-25 10:56:06
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-11-25 10:56:06
+@@ -38,7 +38,9 @@
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" bool sweet_gpu_surface_ready(uint32_t id, void *kernel, uint64_t size);     /* SweetGPU.cpp */
++extern "C" bool sweet_gpu_surface_ready_now(uint32_t id);                              /* SweetGPU.cpp */
+ extern "C" bool venus_disp_flip(uint32_t phys, uint32_t stride);                       /* venus_disp.c */
++extern "C" uint32_t venus_disp_te_next_us(uint32_t period_us, uint32_t *fcnt_out);     /* venus_disp.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ 
+ #if defined(SWEET)
+@@ -233,6 +235,7 @@
+ 	IOMemoryMap  *fMap;
+ 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
+ 	IOLock       *fLock;            /* swaps and client list */
++	IOLock       *fFlipLock;        /* serializes venus_disp_flip() between swap() and vsyncFired() */
+ 	OSArray      *fClients;
+ 	uint32_t      fSwapID;
+ 	bool          fConsolePaused;
+@@ -243,8 +246,9 @@
+ 	uint64_t      fVsyncPeriodAbs;
+ 	uint64_t      fNextVsyncAbs;
+ 	uint64_t      fRateEpochAbs;
+-	uint32_t      fRateSwaps, fRateZC, fRateCopy, fRateDef, fRateDrop;
++	uint32_t      fRateSwaps, fRateZC, fRateImm, fRateCopy, fRateDef, fRateDrop;
+ 	uint64_t      fRatePresUS;
++	bool          fHwTeLogged;
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 	SweetFBStatsShared fStatsShared;
+@@ -258,6 +262,8 @@
+ 	uint32_t     *fRowBuf;
+ 
+ 	void statsFinish();
++	bool flipHardware(uint32_t phys, uint32_t stride);
++	void recordRate(uint64_t presStart, bool isZC, bool isImm, bool isCopy, bool isDef);
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+@@ -449,6 +455,7 @@
+ 	fOffX = fVenusFit ? 0 : (int32_t)(fLogicalW - fWidth) / 2;
+ 	fOffY = fVenusFit ? 0 : (int32_t)(fLogicalH - fHeight) / 2;
+ 	fLock = IOLockAlloc();
++	fFlipLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+@@ -460,7 +467,7 @@
+ 		}
+ 	}
+ 	fWorkLoop = IOWorkLoop::workLoop();
+-	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
++	if (fLock == NULL || fFlipLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");
+ 		OSSafeReleaseNULL(fSurface);    /* stays published: also held by the table */
+ 		OSSafeReleaseNULL(fWorkLoop);
+@@ -695,7 +702,7 @@
+ 		}
+ 		IOLockUnlock(fb->fLock);
+ 		if (step <= 6) {
+-			venus_disp_flip((uint32_t)fb->fPhys, fb->fRowBytes);
++			fb->flipHardware((uint32_t)fb->fPhys, fb->fRowBytes);
+ 			for (uint32_t y = 0; y < fb->fHeight; y++) {
+ 				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
+ 				for (uint32_t x = 0; x < fb->fWidth; x++) {
+@@ -781,22 +788,38 @@
+ 		fb->fStats.armBefore = mach_absolute_time();
+ 	}
+ 	/*
+-	 * Drift-free absolute deadline scheduling: subtract present() duration
+-	 * instead of adding a full period after present() finishes (which previously
+-	 * turned 60 Hz into 24-37 Hz whenever an 18.4 MB surface-2 copy ran).
++	 * Hardware TE phase-lock (venusdisp>=4): read INTF_1 TEAR1_LINE_COUNT (0..3200)
++	 * so AppleCLCD VSync notifications lock to the exact Samsung E4 120.0000 Hz TE
++	 * crystal edge with zero drift and zero beat-frequency frame collisions.
++	 * Falls back to drift-free absolute deadline scheduling before DPU is armed.
+ 	 */
+-	uint64_t after = mach_absolute_time();
+-	uint64_t target = fb->fNextVsyncAbs + fb->fVsyncPeriodAbs;
+-	if (target <= after) {
+-		uint64_t missed = (after - target) / fb->fVsyncPeriodAbs + 1;
+-		target += missed * fb->fVsyncPeriodAbs;
+-	}
+-	fb->fNextVsyncAbs = target;
+-	uint64_t rem_ns = 0;
+-	absolutetime_to_nanoseconds(target - after, &rem_ns);
+-	uint32_t rem_us = (uint32_t)(rem_ns / 1000ULL);
+-	if (rem_us < 250u) {
+-		rem_us = 250u;
++	uint32_t fcnt = 0;
++	uint32_t te_us = venus_disp_te_next_us(fb->fVsyncPeriodUS, &fcnt);
++	uint32_t rem_us = 0;
++	if (te_us != 0u) {
++		if (!fb->fHwTeLogged) {
++			fb->fHwTeLogged = true;
++			IOLog("SWEET FB: HW TE phase-lock ACTIVE (period=%u us next=%u us fcnt=%u)\n",
++			    fb->fVsyncPeriodUS, te_us, fcnt);
++		}
++		rem_us = te_us;
++		uint64_t nextAbs = 0;
++		clock_interval_to_absolutetime_interval(rem_us, NSEC_PER_USEC, &nextAbs);
++		fb->fNextVsyncAbs = mach_absolute_time() + nextAbs;
++	} else {
++		uint64_t after = mach_absolute_time();
++		uint64_t target = fb->fNextVsyncAbs + fb->fVsyncPeriodAbs;
++		if (target <= after) {
++			uint64_t missed = (after - target) / fb->fVsyncPeriodAbs + 1;
++			target += missed * fb->fVsyncPeriodAbs;
++		}
++		fb->fNextVsyncAbs = target;
++		uint64_t rem_ns = 0;
++		absolutetime_to_nanoseconds(target - after, &rem_ns);
++		rem_us = (uint32_t)(rem_ns / 1000ULL);
++		if (rem_us < 250u) {
++			rem_us = 250u;
++		}
+ 	}
+ 	sender->setTimeoutUS(rem_us);
+ 	if (arm) {
+@@ -842,16 +865,114 @@
+  * shows the latest frame every fFlushTicks ticks (boot-arg sweetfb_hz,
+  * default 10 Hz).
+  */
++bool
++AppleCLCD::flipHardware(uint32_t phys, uint32_t stride)
++{
++	if (fFlipLock == NULL) {
++		return venus_disp_flip(phys, stride);
++	}
++	IOLockLock(fFlipLock);
++	bool ok = venus_disp_flip(phys, stride);
++	IOLockUnlock(fFlipLock);
++	return ok;
++}
++
++void
++AppleCLCD::recordRate(uint64_t presStart, bool isZC, bool isImm, bool isCopy, bool isDef)
++{
++	uint64_t presEnd = mach_absolute_time();
++	uint64_t presNs = 0;
++	absolutetime_to_nanoseconds(presEnd - presStart, &presNs);
++	IOLockLock(fLock);
++	fRatePresUS += presNs / 1000ULL;
++	fRateSwaps++;
++	if (isZC) {
++		fRateZC++;
++	}
++	if (isImm) {
++		fRateImm++;
++	}
++	if (isCopy) {
++		fRateCopy++;
++	}
++	if (isDef) {
++		fRateDef++;
++	}
++	bool emit = false;
++	uint32_t fps10 = 0, presAvg = 0, swaps = 0, zc = 0, imm = 0, copy = 0, def = 0, drop = 0, ms = 0;
++	if (fRateEpochAbs == 0) {
++		fRateEpochAbs = presEnd;
++	} else if (fRateSwaps >= 100u) {
++		uint64_t elapsedNs = 0;
++		absolutetime_to_nanoseconds(presEnd - fRateEpochAbs, &elapsedNs);
++		ms = (uint32_t)(elapsedNs / 1000000ULL);
++		if (ms > 0u) {
++			fps10 = (uint32_t)(((uint64_t)fRateSwaps * 10000ULL) / ms);
++			presAvg = (uint32_t)(fRatePresUS / fRateSwaps);
++			swaps = fRateSwaps;
++			zc = fRateZC;
++			imm = fRateImm;
++			copy = fRateCopy;
++			def = fRateDef;
++			drop = fRateDrop;
++			emit = true;
++		}
++		fRateEpochAbs = presEnd;
++		fRateSwaps = fRateZC = fRateImm = fRateCopy = fRateDef = fRateDrop = 0;
++		fRatePresUS = 0;
++	}
++	IOLockUnlock(fLock);
++	if (emit) {
++		IOLog("SWEET FB: rate=%u.%u fps (swaps=%u zc=%u imm=%u copy=%u def=%u drop=%u over %u ms, pres_avg=%u us)\n",
++		    fps10 / 10u, fps10 % 10u, swaps, zc, imm, copy, def, drop, ms, presAvg);
++	}
++}
++
+ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
++	bool flippedNow = false;
++	uint64_t presStart = mach_absolute_time();
++
++	/*
++	 * Zero-latency DPU hardware page-flip: if this is a single-layer fullscreen
++	 * <4 GiB zero-copy surface whose GPU fence has already retired, stage VIG0/VIG1
++	 * + CTL_FLUSH=0x3 right now so the VERY NEXT hardware 120 Hz TE latches it
++	 * without waiting an extra 8.33 ms software vsync tick!
++	 */
++	if (!fPowerOff && !fVenusFit && fConsolePaused) {
++		uint32_t mask = get32(rec, 0x104);
++		if (mask != 0u && (mask & (mask - 1u)) == 0u) {
++			uint32_t layer = 0;
++			while (layer < SWEET_FB_LAYERS && !(mask & (1u << layer))) {
++				layer++;
++			}
++			uint32_t id = (layer < SWEET_FB_LAYERS) ? get32(rec, 0x54 + 4 * layer) : 0u;
++			if (id != 0u) {
++				SweetSurface *s = sweet_surface_copy(id);
++				if (s != NULL && s->physContig != 0u && s->planeCount == 0u &&
++				    s->offset == 0u && s->width == fWidth && s->height == fHeight &&
++				    sweet_gpu_surface_ready_now(id)) {
++					uint32_t row = (s == fSurface) ? fRowBytes : s->bytesPerRow;
++					if (flipHardware(s->physContig, row)) {
++						flippedNow = true;
++					}
++				}
++				OSSafeReleaseNULL(s);
++			}
++		}
++	}
++
+ 	IOLockLock(fLock);
+ 	if (fStats.enabled && !fStatsShared.closed) {
+ 		sweet_fb_stats_swap(fStatsShared, mach_absolute_time(), fStats.budget, fDirty);
+ 	}
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+-	fDirty = true;
++	fDirty = !flippedNow;
+ 	IOLockUnlock(fLock);
++	if (flippedNow) {
++		recordRate(presStart, true, true, false, false);
++	}
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
+ 	}
+@@ -884,7 +1005,9 @@
+ 		}
+ 		OSSafeReleaseNULL(s);
+ 		if (!ready) {
++			IOLockLock(fLock);
+ 			fRateDrop++;
++			IOLockUnlock(fLock);
+ 			return false;
+ 		}
+ 	}
+@@ -900,6 +1023,7 @@
+ 		}
+ 	}
+ 
++	bool didZC = false, didCopy = false, didDef = false;
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -928,10 +1052,10 @@
+ 		}
+ 		if (s == NULL || s == fSurface) {
+ 			if (s == fSurface) {
+-				if (venus_disp_flip(s->physContig, fRowBytes)) {
+-					fRateZC++;
++				if (flipHardware(s->physContig, fRowBytes)) {
++					didZC = true;
+ 				} else {
+-					fRateDef++;
++					didDef = true;
+ 				}
+ 			}
+ 			if (measure) {
+@@ -1107,17 +1231,17 @@
+ 		if (src != 0 && bpe == 4) {
+ 			if (singleLayer && dx == 0 && dy == 0 && sx == 0 && sy == 0 &&
+ 			    w == (int32_t)fWidth && h == (int32_t)fHeight && start == 0 &&
+-			    s->physContig != 0u && venus_disp_flip(s->physContig, row)) {
+-				fRateZC++;
++			    s->physContig != 0u && flipHardware(s->physContig, row)) {
++				didZC = true;
+ 			} else {
+-				venus_disp_flip((uint32_t)fPhys, fRowBytes);
++				flipHardware((uint32_t)fPhys, fRowBytes);
+ 				uint64_t copyBegin = measure ? mach_absolute_time() : 0;
+ 				for (int32_t y = 0; y < h; y++) {
+ 					memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 					    (const void *)(src + start + (uint64_t)(sy + y) * row + (uint64_t)sx * 4),
+ 					    (size_t)w * 4);
+ 				}
+-				fRateCopy++;
++				didCopy = true;
+ 				if (measure) {
+ 					uint64_t copyEnd = mach_absolute_time();
+ 					if (sweet_fb_stats_interval(copyBegin, copyEnd, fStats.epoch, fStats.deadline)) {
+@@ -1139,29 +1263,7 @@
+ 		}
+ 		s->release();
+ 	}
+-	{
+-		uint64_t presEnd = mach_absolute_time();
+-		uint64_t presNs = 0;
+-		absolutetime_to_nanoseconds(presEnd - presStart, &presNs);
+-		fRatePresUS += presNs / 1000ULL;
+-		fRateSwaps++;
+-		if (fRateEpochAbs == 0) {
+-			fRateEpochAbs = presEnd;
+-		} else if (fRateSwaps >= 100u) {
+-			uint64_t elapsedNs = 0;
+-			absolutetime_to_nanoseconds(presEnd - fRateEpochAbs, &elapsedNs);
+-			uint32_t ms = (uint32_t)(elapsedNs / 1000000ULL);
+-			if (ms > 0u) {
+-				uint32_t fps10 = (uint32_t)(((uint64_t)fRateSwaps * 10000ULL) / ms);
+-				uint32_t presAvg = (uint32_t)(fRatePresUS / fRateSwaps);
+-				IOLog("SWEET FB: rate=%u.%u fps (swaps=%u zc=%u copy=%u def=%u drop=%u over %u ms, pres_avg=%u us)\n",
+-				    fps10 / 10u, fps10 % 10u, fRateSwaps, fRateZC, fRateCopy, fRateDef, fRateDrop, ms, presAvg);
+-			}
+-			fRateEpochAbs = presEnd;
+-			fRateSwaps = fRateZC = fRateCopy = fRateDef = fRateDrop = 0;
+-			fRatePresUS = 0;
+-		}
+-	}
++	recordRate(presStart, didZC, false, didCopy, didDef);
+ 	return true;
+ }
+ 
+--- a/iokit/Kernel/arm/SweetGPU.cpp	2026-11-25 10:56:07
++++ b/iokit/Kernel/arm/SweetGPU.cpp	2026-11-25 10:56:07
+@@ -65,6 +65,7 @@
+ 
+ void SweetGPUStart(void);
+ bool sweet_gpu_surface_ready(uint32_t id, void *kernel, uint64_t size);
++bool sweet_gpu_surface_ready_now(uint32_t id);
+ }
+ 
+ /* Linux's include/uapi/drm/msm_drm.h and drm.h: the requests' numbers and structures. */
+@@ -784,6 +785,29 @@
+  * last told to draw into it; when it has, what this processor's cache holds of the surface (it may
+  * have read the surface before) goes, so the copy reads what the GPU wrote. Without a GPU, true.
+  */
++bool
++sweet_gpu_surface_ready_now(uint32_t id)
++{
++	bool ready = true;
++	if (gGPULock == NULL || id == 0) {
++		return true;
++	}
++	IOLockLock(gGPULock);
++	for (uint32_t k = 0; k < GPU_SURFACE_WRITES; k++) {
++		if (gSurfaceWrites[k].id == id) {
++			uint32_t fence = gSurfaceWrites[k].fence;
++			if (fence == 0 || gGPUStopped || sweet_gpu_done(fence)) {
++				gSurfaceWrites[k].id = 0;
++			} else {
++				ready = false;
++			}
++			break;
++		}
++	}
++	IOLockUnlock(gGPULock);
++	return ready;
++}
++
+ bool
+ sweet_gpu_surface_ready(uint32_t id, void *kernel, uint64_t size)
+ {
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp	2026-11-25 10:56:09
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp	2026-11-25 10:56:09
+@@ -77,7 +77,7 @@
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
+-	int log_success = 1;
++	int log_success = 0;
+ 	(void)PE_parse_boot_argn("sweetakslog", &log_success, sizeof(log_success));
+ 	sweet_aks_log_success = log_success != 0;
+ 	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp	2026-11-25 10:56:10
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp	2026-11-25 10:56:10
+@@ -553,12 +553,16 @@
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, any ? 1 : 0);
+ 	IOLockUnlock(fLock);
+ 
+-	if (was != down) {
+-		IOLog("SWEET HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y,
+-		    fEdge[finger] ? " edge" : "");
+-	}
+ 	dispatchEvent(collection);
+ 	collection->release();
++	if (was != down) {
++		static uint32_t touch_logged;
++		if (touch_logged < 16u) {
++			touch_logged++;
++			IOLog("SWEET HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y,
++			    fEdge[finger] ? " edge" : "");
++		}
++	}
+ }
+ 
+ /* key: 0 power (side button), 1 volume up, 2 volume down, 3 home */
