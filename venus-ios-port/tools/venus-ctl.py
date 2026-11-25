@@ -183,6 +183,11 @@ def main():
     sp.add_argument("target", help="PID or process name (e.g. backboardd)")
     sp.add_argument("-s", "--sig", type=int, default=15)
 
+    sp = sub.add_parser("screenshot", help="Capture live screen via /usr/local/bin/venus-snap to PNG/PPM")
+    sp.add_argument("output", help="Local output file (.png or .ppm)")
+    sp.add_argument("--scale", type=int, default=2, help="Downsample factor (1=1440x3200, 2=720x1600)")
+    sp.add_argument("--id", type=int, default=0, help="Optional IOSurface ID override")
+
     sub.add_parser("reboot", help="Cleanly reboot phone")
 
     args = p.parse_args()
@@ -249,6 +254,32 @@ def main():
         status, _, data = request(host, args.port, token, "POST", f"/kill?{q}")
         sys.stdout.buffer.write(data)
         sys.exit(0 if status == 200 else 1)
+
+    if args.cmd == "screenshot":
+        argv = ["/usr/local/bin/venus-snap", "--scale", str(args.scale)]
+        if args.id > 0:
+            argv += ["--id", str(args.id)]
+        argv.append("/tmp/venus-screen.ppm")
+        body = ("\n".join(argv) + "\n").encode("utf-8")
+        status, hdrs, data = request(host, args.port, token, "POST", "/exec", body=body, timeout=30.0)
+        if status != 200 or int(hdrs.get("x-exit-code", "1")) != 0:
+            sys.exit(f"venus-snap failed (HTTP {status}): {data.decode('utf-8', 'replace')}")
+        sys.stdout.buffer.write(data)
+        q = urllib.parse.urlencode({"path": "/tmp/venus-screen.ppm"})
+        status, _, raw = request(host, args.port, token, "GET", f"/file?{q}", timeout=60.0)
+        if status != 200:
+            sys.exit(f"pull failed (HTTP {status}): {raw.decode('utf-8', 'replace')}")
+        if args.output.lower().endswith(".png"):
+            tmp_ppm = args.output + ".tmp.ppm"
+            with open(tmp_ppm, "wb") as f:
+                f.write(raw)
+            subprocess.check_call(["sips", "-s", "format", "png", tmp_ppm, "--out", args.output], stdout=subprocess.DEVNULL)
+            os.remove(tmp_ppm)
+        else:
+            with open(args.output, "wb") as f:
+                f.write(raw)
+        print(f"Saved screenshot -> {args.output}")
+        return
 
     if args.cmd == "reboot":
         status, _, data = request(host, args.port, token, "POST", "/reboot")
