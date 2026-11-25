@@ -1,0 +1,494 @@
+diff --git a/bsd/dev/venus_disp.c b/bsd/dev/venus_disp.c
+index 053625d..3a651f6 100644
+--- a/bsd/dev/venus_disp.c
++++ b/bsd/dev/venus_disp.c
+@@ -1,19 +1,21 @@
+ /*
+- * venus_disp.c - SM8350 (Xiaomi Mi 11 / venus) display DPU/DSI diagnostics
+- *                and Step B1 real-hardware 120 Hz Samsung E4 panel switch.
++ * venus_disp.c - SM8350 (Xiaomi Mi 11 / venus) display DPU/DSI diagnostics,
++ *                Step B1 real-hardware 120 Hz Samsung E4 panel switch, and
++ *                DPU 7.0 VIG0+VIG1 hardware zero-copy page-flipping.
+  *
+  * Boot-arg venusdisp:
+  *   0 (default): off
+- *   1: read-only DISP_CC + MDSS/MDP + force-clocked VIG0/VIG1 + CTL0..5 + INTF1/TEAR1
++ *   1: read-only DISP_CC + MDSS/MDP + force-clocked VIG0/VIG1 + CTL0..5
+  *   2: + read-only DSI0
+  *   3: + Step B1 Samsung E4 K2_0A_MP 120 Hz MIPI DCS switch over DSI0 LP DMA
+  *        + TEAR1 120 Hz VSync update (0x180064 -> 0x180032) + 100 ms fcnt verification
++ *   4: + DPU 7.0 VIG0+VIG1 hardware zero-copy page-flipping (venus_disp_flip)
+  *
+- * Base-address convention (real-hardware verified in B0-v6):
++ * Base-address convention (real-hardware verified in B0-v6 & B1-v1):
+  *   - VENUS_DISPCC_PA = 0x0af00000 (GDSC @ +0x3000)
+  *   - VENUS_MDSS_PA   = 0x0ae00000 (MDSS_TOP @ +0x0000, MDP_TOP @ +0x1000)
+  *   - SSPP VIG0/1     = MDSS + 0x05000 / 0x07000 (clk_ctrl @ MDP + 0x2ac/0x2b4, clk_stat @ 0x2b0/0x2b8)
+- *   - CTL0..5         = MDSS + 0x16000..0x1b000
++ *   - CTL0            = MDSS + 0x16000 (CTL_FLUSH @ +0x18, VIG0=BIT(0), VIG1=BIT(1))
+  *   - INTF_1 + TEAR1  = MDSS + 0x36000 (TEAR @ +0x280..0x2b4)
+  *   - DSI0 (v2.5.0)   = 0x0ae94000 (6G_HW_VERSION @ +0x000, CTRL..CLK_STATUS shifted +0x004)
+  *   - cont_splash cmd = 0xe4cf0000 (inside cont_splash_region [0xe2a00000, 0xe4d00000), 16 KiB aligned)
+@@ -69,6 +71,11 @@ static const uint8_t venus_k2_120hz_burst[48] = {
+ };
+ 
+ static int vdisp_chan;
++static vm_offset_t vdisp_mdss_live;
++static volatile uint32_t vdisp_zc_ready;
++static uint32_t vdisp_last_phys;
++static uint32_t vdisp_last_stride;
++static uint32_t vdisp_flip_count;
+ 
+ static inline uint32_t
+ vdisp_rd(vm_offset_t base, uint32_t off)
+@@ -92,6 +99,66 @@ vdisp_sleep_sec(int secs)
+ 	(void)tsleep(&vdisp_chan, PZERO, "vdisp", hz * secs);
+ }
+ 
++bool venus_disp_flip(uint32_t phys, uint32_t stride);
++
++/*
++ * DPU 7.0 hardware zero-copy page-flip for AppleCLCD::present().
++ * Updates VIG0 (left 720x3200) and VIG1 (right 720x3200) SRC0_ADDR + SRC_YSTRIDE0
++ * and sets CTL0 CTL_FLUSH = BIT(0)|BIT(1) (VIG0|VIG1) so hardware AUTOREFRESH
++ * latches the new buffer atomically on the next 120 Hz TE pulse (~2 us, 0 memcpy).
++ */
++bool
++venus_disp_flip(uint32_t phys, uint32_t stride)
++{
++	if (!__atomic_load_n(&vdisp_zc_ready, __ATOMIC_ACQUIRE) ||
++	    vdisp_mdss_live == 0 || phys == 0u || (phys & 0x3fu) != 0u ||
++	    stride < 5760u || (stride & 0x3fu) != 0u) {
++		return false;
++	}
++	if (phys == vdisp_last_phys && stride == vdisp_last_stride) {
++		return true;
++	}
++
++	vm_offset_t mdss = vdisp_mdss_live;
++	uint32_t cc0 = vdisp_rd(mdss, VENUS_MDP_OFF + 0x2ac);
++	uint32_t cc1 = vdisp_rd(mdss, VENUS_MDP_OFF + 0x2b4);
++	vdisp_wr(mdss, VENUS_MDP_OFF + 0x2ac, cc0 | 1u);
++	vdisp_wr(mdss, VENUS_MDP_OFF + 0x2b4, cc1 | 1u);
++
++	bool clocked = false;
++	for (unsigned t = 0; t < 100u; t++) {
++		if ((vdisp_rd(mdss, VENUS_MDP_OFF + 0x2b0) & 1u) &&
++		    (vdisp_rd(mdss, VENUS_MDP_OFF + 0x2b8) & 1u)) {
++			clocked = true;
++			break;
++		}
++		delay(5);
++	}
++	if (!clocked) {
++		vdisp_wr(mdss, VENUS_MDP_OFF + 0x2ac, cc0);
++		vdisp_wr(mdss, VENUS_MDP_OFF + 0x2b4, cc1);
++		return false;
++	}
++
++	/* Update VIG0 + VIG1 shadow base address & row stride, then flush both pipes via CTL0 */
++	vdisp_wr(mdss, 0x05014u, phys);
++	vdisp_wr(mdss, 0x05024u, stride);
++	vdisp_wr(mdss, 0x07014u, phys);
++	vdisp_wr(mdss, 0x07024u, stride);
++	vdisp_wr(mdss, 0x16018u, 0x3u); /* CTL_FLUSH: SSPP_VIG0 (BIT 0) | SSPP_VIG1 (BIT 1) */
++
++	vdisp_wr(mdss, VENUS_MDP_OFF + 0x2ac, cc0);
++	vdisp_wr(mdss, VENUS_MDP_OFF + 0x2b4, cc1);
++
++	vdisp_last_phys = phys;
++	vdisp_last_stride = stride;
++	uint32_t n = ++vdisp_flip_count;
++	if (n <= 4u || (n % 500u) == 0u) {
++		printf("VENUS DISP ZC: flip #%u phys=0x%x stride=%u\n", n, phys, stride);
++	}
++	return true;
++}
++
+ static void
+ venus_disp_switch_120hz(vm_offset_t mdss, vm_offset_t dsi)
+ {
+@@ -208,9 +275,10 @@ venus_disp_worker(void *arg, wait_result_t wr)
+ {
+ 	uint32_t mode = (uint32_t)(uintptr_t)arg;
+ 	vm_offset_t dispcc = 0, mdss = 0, dsi = 0;
++	uint32_t vig0_addr = 0, vig1_addr = 0, vig0_stride = 0;
+ 
+ 	(void)wr;
+-	vdisp_sleep_sec(4);
++	vdisp_sleep_sec(2);
+ 	printf("VENUS DISP B0: step=0 mode=%u mapping DISP_CC 0x%lx\n", mode, VENUS_DISPCC_PA);
+ 
+ 	dispcc = ml_io_map_unmappable(VENUS_DISPCC_PA, VENUS_DISPCC_SIZE, VM_WIMG_IO);
+@@ -246,11 +314,6 @@ venus_disp_worker(void *arg, wait_result_t wr)
+ 	printf("VENUS DISP B0: step=2 mdss_ver=0x%x mdss_isr=0x%x mdp_ver=0x%x clk_stat=0x%x/0x%x\n",
+ 	    mdss_ver, mdss_isr, mdp_ver, cs0, cs1);
+ 
+-	/*
+-	 * Temporarily force-clock VIG0 (0x2ac bit 0) and VIG1 (0x2b4 bit 0) so we can
+-	 * read their exact SRC0_ADDR / stride / split-layer geometry even during DSI
+-	 * command-mode idle blanking, then restore dynamic clock gating immediately.
+-	 */
+ 	{
+ 		uint32_t cc0 = vdisp_rd(mdss, VENUS_MDP_OFF + 0x2ac);
+ 		uint32_t cc1 = vdisp_rd(mdss, VENUS_MDP_OFF + 0x2b4);
+@@ -287,6 +350,12 @@ venus_disp_worker(void *arg, wait_result_t wr)
+ 			uint32_t unpack  = vdisp_rd(mdss, b + 0x34);
+ 			uint32_t op_mode = vdisp_rd(mdss, b + 0x38);
+ 			uint32_t sw_stat = vdisp_rd(mdss, b + 0x70);
++			if (i == 0u) {
++				vig0_addr = addr0;
++				vig0_stride = stride0;
++			} else {
++				vig1_addr = addr0;
++			}
+ 			printf("VENUS DISP B0: step=3 %s src=0x%x xy=0x%x out=0x%x oxy=0x%x addr0=0x%x stride=0x%x fmt=0x%x unp=0x%x op=0x%x sw=0x%x\n",
+ 			    vigs[i].name, src_sz, src_xy, out_sz, out_xy, addr0, stride0, fmt, unpack, op_mode, sw_stat);
+ 		}
+@@ -294,7 +363,6 @@ venus_disp_worker(void *arg, wait_result_t wr)
+ 		vdisp_wr(mdss, VENUS_MDP_OFF + 0x2b4, cc1);
+ 	}
+ 
+-	/* Print active CTL0 state */
+ 	{
+ 		uint32_t b = 0x16000u;
+ 		printf("VENUS DISP B0: step=4 CTL0 top=0x%x l0=0x%x l1=0x%x flush=0x%x dsc=0x%x intf=0x%x fetch=0x%x\n",
+@@ -311,14 +379,22 @@ venus_disp_worker(void *arg, wait_result_t wr)
+ 			    vdisp_rd(dsi, 0x00c), vdisp_rd(dsi, 0x03c), vdisp_rd(dsi, 0x084),
+ 			    vdisp_rd(dsi, 0x110), vdisp_rd(dsi, 0x11c), vdisp_rd(dsi, 0x120));
+ 			if (mode >= 3u) {
+-				/* Give persistent log a checkpoint before sending 120 Hz DCS burst */
+-				vdisp_sleep_sec(4);
+ 				venus_disp_switch_120hz(mdss, dsi);
+ 			}
+ 			ml_io_unmap(dsi, VENUS_DSI0_SIZE);
+ 		}
+ 	}
+-	ml_io_unmap(mdss, VENUS_MDSS_SIZE);
++
++	if (mode >= 4u && vig0_addr != 0u && vig0_addr == vig1_addr && vig0_stride == 5760u) {
++		vdisp_mdss_live = mdss;
++		vdisp_last_phys = vig0_addr;
++		vdisp_last_stride = vig0_stride;
++		__atomic_store_n(&vdisp_zc_ready, 1u, __ATOMIC_RELEASE);
++		printf("VENUS DISP ZC: hardware zero-copy page-flip ARMED (initial=0x%x stride=%u)\n",
++		    vig0_addr, vig0_stride);
++	} else {
++		ml_io_unmap(mdss, VENUS_MDSS_SIZE);
++	}
+ 	printf("VENUS DISP B0: probe complete\n");
+ 	thread_terminate(current_thread());
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 7a4b362..dd644f1 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -38,6 +38,7 @@
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" bool sweet_gpu_surface_ready(uint32_t id, void *kernel, uint64_t size);     /* SweetGPU.cpp */
++extern "C" bool venus_disp_flip(uint32_t phys, uint32_t stride);                       /* venus_disp.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ 
+ #if defined(SWEET)
+@@ -241,6 +242,9 @@ public:
+ 	uint32_t      fVsyncPeriodUS; /* vsync interval in microseconds (16667=60Hz, 8333=120Hz) */
+ 	uint64_t      fVsyncPeriodAbs;
+ 	uint64_t      fNextVsyncAbs;
++	uint64_t      fRateEpochAbs;
++	uint32_t      fRateSwaps, fRateZC, fRateCopy, fRateDef, fRateDrop;
++	uint64_t      fRatePresUS;
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 	SweetFBStatsShared fStatsShared;
+@@ -497,6 +501,31 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	setProperty("APTLimitRefreshRate", false);
++	{
++		uint32_t targetHz = (fVsyncPeriodUS <= 8400u) ? 120u : (fVsyncPeriodUS <= 11200u) ? 90u : 60u;
++		uint64_t intervalQ32 = (1ULL << 32) / targetHz;
++		setProperty("DisplayRefreshRate", (uint64_t)targetHz, 32);
++		OSDictionary *dr = OSDictionary::withCapacity(6);
++		if (dr != NULL) {
++			OSNumber *nInt  = OSNumber::withNumber(intervalQ32, 64);
++			OSNumber *nMach = OSNumber::withNumber(fVsyncPeriodAbs, 64);
++			OSNumber *nZero = OSNumber::withNumber(0ULL, 64);
++			if (nInt != NULL && nMach != NULL && nZero != NULL) {
++				dr->setObject("displayMinRefreshInterval", nInt);
++				dr->setObject("displayMaxRefreshInterval", nInt);
++				dr->setObject("displayMinRefreshIntervalMachTime", nMach);
++				dr->setObject("displayMaxRefreshIntervalMachTime", nMach);
++				dr->setObject("displayRefreshStep", nZero);
++				dr->setObject("displayRefreshStepMachTime", nZero);
++				setProperty("IOMFBDisplayRefresh", dr);
++			}
++			OSSafeReleaseNULL(nInt);
++			OSSafeReleaseNULL(nMach);
++			OSSafeReleaseNULL(nZero);
++			OSSafeReleaseNULL(dr);
++		}
++	}
+ 	/*
+ 	 * present() puts no surface on the panel while the GPU is still drawing into it
+ 	 * (sweet_gpu_surface_ready(), 0114). Said here, the CoreAnimation bridge leaves the
+@@ -659,6 +688,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		}
+ 		IOLockUnlock(fb->fLock);
+ 		if (step <= 6) {
++			venus_disp_flip((uint32_t)fb->fPhys, fb->fRowBytes);
+ 			for (uint32_t y = 0; y < fb->fHeight; y++) {
+ 				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
+ 				for (uint32_t x = 0; x < fb->fWidth; x++) {
+@@ -824,7 +854,9 @@ AppleCLCD::swap(const uint8_t *rec)
+ bool
+ AppleCLCD::present(const uint8_t *rec, bool measure)
+ {
++	uint64_t presStart = mach_absolute_time();
+ 	uint32_t mask = get32(rec, 0x104);
++	bool singleLayer = (mask != 0u) && ((mask & (mask - 1u)) == 0u);
+ 	bool copied = false;
+ 
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+@@ -836,10 +868,16 @@ AppleCLCD::present(const uint8_t *rec, bool measure)
+ 			continue;
+ 		}
+ 		s = sweet_surface_copy(id);
+-		ready = s == NULL || s == fSurface || s->memory == NULL ||
+-		    sweet_gpu_surface_ready(id, (void *)s->kernelAddress(), s->memory->getLength());
++		if (s == NULL || s->memory == NULL) {
++			ready = true;
++		} else if (s == fSurface || s->mapCache == kIOMapWriteCombineCache) {
++			ready = sweet_gpu_surface_ready(id, NULL, 0);
++		} else {
++			ready = sweet_gpu_surface_ready(id, (void *)s->kernelAddress(), s->memory->getLength());
++		}
+ 		OSSafeReleaseNULL(s);
+ 		if (!ready) {
++			fRateDrop++;
+ 			return false;
+ 		}
+ 	}
+@@ -882,6 +920,13 @@ AppleCLCD::present(const uint8_t *rec, bool measure)
+ 			    get32(a, 12), dx, dy, w, h);
+ 		}
+ 		if (s == NULL || s == fSurface) {
++			if (s == fSurface) {
++				if (venus_disp_flip(s->physContig, fRowBytes)) {
++					fRateZC++;
++				} else {
++					fRateDef++;
++				}
++			}
+ 			if (measure) {
+ 				sweet_fb_stats_inc(s == NULL ? fStats.w.noSource : fStats.w.defaultSurface);
+ 			}
+@@ -1053,25 +1098,33 @@ AppleCLCD::present(const uint8_t *rec, bool measure)
+ 			src = 0;
+ 		}
+ 		if (src != 0 && bpe == 4) {
+-			uint64_t copyBegin = measure ? mach_absolute_time() : 0;
+-			for (int32_t y = 0; y < h; y++) {
+-				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+-				    (const void *)(src + start + (uint64_t)(sy + y) * row + (uint64_t)sx * 4),
+-				    (size_t)w * 4);
+-			}
+-			if (measure) {
+-				uint64_t copyEnd = mach_absolute_time();
+-				if (sweet_fb_stats_interval(copyBegin, copyEnd, fStats.epoch, fStats.deadline)) {
+-					sweet_fb_stats_time(fStats.w.copy, copyBegin, copyEnd);
+-					sweet_fb_stats_inc(fStats.w.layers);
+-					sweet_fb_stats_inc(fStats.w.bytes, (uint64_t)w * (uint64_t)h * 4);
+-					if (!copied) {
+-						copied = true;
+-						sweet_fb_stats_inc(fStats.w.copiedPresents);
++			if (singleLayer && dx == 0 && dy == 0 && sx == 0 && sy == 0 &&
++			    w == (int32_t)fWidth && h == (int32_t)fHeight && start == 0 &&
++			    s->physContig != 0u && venus_disp_flip(s->physContig, row)) {
++				fRateZC++;
++			} else {
++				venus_disp_flip((uint32_t)fPhys, fRowBytes);
++				uint64_t copyBegin = measure ? mach_absolute_time() : 0;
++				for (int32_t y = 0; y < h; y++) {
++					memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
++					    (const void *)(src + start + (uint64_t)(sy + y) * row + (uint64_t)sx * 4),
++					    (size_t)w * 4);
++				}
++				fRateCopy++;
++				if (measure) {
++					uint64_t copyEnd = mach_absolute_time();
++					if (sweet_fb_stats_interval(copyBegin, copyEnd, fStats.epoch, fStats.deadline)) {
++						sweet_fb_stats_time(fStats.w.copy, copyBegin, copyEnd);
++						sweet_fb_stats_inc(fStats.w.layers);
++						sweet_fb_stats_inc(fStats.w.bytes, (uint64_t)w * (uint64_t)h * 4);
++						if (!copied) {
++							copied = true;
++							sweet_fb_stats_inc(fStats.w.copiedPresents);
++						}
++					} else {
++						sweet_fb_stats_inc(fStats.w.cut);
++						measure = false;
+ 					}
+-				} else {
+-					sweet_fb_stats_inc(fStats.w.cut);
+-					measure = false;
+ 				}
+ 			}
+ 		} else if (measure) {
+@@ -1079,6 +1132,29 @@ AppleCLCD::present(const uint8_t *rec, bool measure)
+ 		}
+ 		s->release();
+ 	}
++	{
++		uint64_t presEnd = mach_absolute_time();
++		uint64_t presNs = 0;
++		absolutetime_to_nanoseconds(presEnd - presStart, &presNs);
++		fRatePresUS += presNs / 1000ULL;
++		fRateSwaps++;
++		if (fRateEpochAbs == 0) {
++			fRateEpochAbs = presEnd;
++		} else if (fRateSwaps >= 100u) {
++			uint64_t elapsedNs = 0;
++			absolutetime_to_nanoseconds(presEnd - fRateEpochAbs, &elapsedNs);
++			uint32_t ms = (uint32_t)(elapsedNs / 1000000ULL);
++			if (ms > 0u) {
++				uint32_t fps10 = (uint32_t)(((uint64_t)fRateSwaps * 10000ULL) / ms);
++				uint32_t presAvg = (uint32_t)(fRatePresUS / fRateSwaps);
++				IOLog("SWEET FB: rate=%u.%u fps (swaps=%u zc=%u copy=%u def=%u drop=%u over %u ms, pres_avg=%u us)\n",
++				    fps10 / 10u, fps10 % 10u, fRateSwaps, fRateZC, fRateCopy, fRateDef, fRateDrop, ms, presAvg);
++			}
++			fRateEpochAbs = presEnd;
++			fRateSwaps = fRateZC = fRateCopy = fRateDef = fRateDrop = 0;
++			fRatePresUS = 0;
++		}
++	}
+ 	return true;
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index a0b0fda..cc60dee 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -166,7 +166,7 @@ struct sweet_surface_request {                  /* userland/mesa/sweet-drm: stru
+ #define GPU_SUBMIT_BOS          4096
+ #define GPU_PATIENCE_MS         5000            /* for a wait without a limit */
+ #define GPU_ASK_AGAIN_US        50              /* while waiting: how long between two looks at the fence */
+-#define GPU_PUSH_AGAIN_MS       4               /* a surface is pushed out of the cache again this long after the last time */
++#define GPU_PUSH_AGAIN_MS       200             /* fallback cache push only for tiny (<256 KiB) mutable surfaces */
+ #define GPU_SURFACE_WRITES      32              /* surfaces whose last GPU write the display may still wait for */
+ #define GPU_BO_CACHE            64              /* per-client recycled non-surface BOs (avoids alloc + SMMU map/TLB churn) */
+ #define GPU_BO_CACHE_BYTES      (32u << 20)
+@@ -627,7 +627,8 @@ SweetGPUUserClient::surfaceBuffer(struct sweet_surface_request *request)
+ 		} else {
+ 			b->surface = s;
+ 			/* pushed out of the cache only where the kernel's and the programs' mappings are cached */
+-			b->kernel = OSDynamicCast(IOBufferMemoryDescriptor, s->memory) != NULL || s->clientMemory ?
++			b->kernel = (s->mapCache != kIOMapWriteCombineCache &&
++			    (OSDynamicCast(IOBufferMemoryDescriptor, s->memory) != NULL || s->clientMemory)) ?
+ 			    (void *)s->kernelAddress() : NULL;
+ 		}
+ 	}
+@@ -700,8 +701,14 @@ SweetGPUUserClient::submit(struct msm_gem_submit *request)
+ 			continue;
+ 		}
+ 		seed = b->surface->state != NULL ? *(volatile uint32_t *)((uint8_t *)b->surface->state->getBytesNoCopy() + 0xc) : 0;
++		/*
++		 * IOSurfaceUnlock bumps `seed` on every CPU write. Skip redundant
++		 * dc civac over unchanged surfaces (eliminating 25-63 ms glFlush stalls
++		 * caused by re-flushing 40-80 MB of wallpaper/window textures every 4 ms).
++		 */
+ 		if (b->pushed != 0 && seed == b->seed &&
+-		    ((bos[i].flags & MSM_SUBMIT_BO_WRITE) != 0 || began - b->pushed < again)) {
++		    ((bos[i].flags & MSM_SUBMIT_BO_WRITE) != 0 || b->surface->readOnly ||
++		     b->size >= (256u << 10) || began - b->pushed < again)) {
+ 			continue;
+ 		}
+ 		b->seed = seed;                 /* (SWEET_SURFACE_STATE_SEED in SweetSurface.cpp) */
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index ff3aa74..eb459eb 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -43,6 +43,7 @@
+ #include <libkern/c++/OSDictionary.h>
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSUnserialize.h>
++#include <pexpert/pexpert.h>
+ #include <sys/proc.h>
+ 
+ enum {
+@@ -251,6 +252,7 @@ sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
+ 	s->allocSize = (uint32_t)round_page(bytesPerRow * height);
+ 	s->memory = IOMemoryDescriptor::withPhysicalAddress(phys, s->allocSize, kIODirectionInOut);
+ 	s->mapCache = kIOMapWriteCombineCache;
++	s->physContig = (phys != 0 && phys + s->allocSize <= 0x100000000ULL) ? (uint32_t)phys : 0;
+ 	if (s->memory == NULL || !sweet_surface_publish(s)) {
+ 		s->release();
+ 		return NULL;
+@@ -734,10 +736,42 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		}
+ 	} else if (ret == kIOReturnSuccess) {
+ 		IOBufferMemoryDescriptor *mem = NULL;
++		IOOptionBits cacheMode = kIOMapDefaultCache;
++		uint32_t physContig = 0;
++		char creator[32];
++		proc_selfname(creator, sizeof(creator));
++		uint32_t dispMode = 0;
++		PE_parse_boot_argn("venusdisp", &dispMode, sizeof(dispMode));
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+-			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+-			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++			if (dispMode >= 4u && s->width == 1440u && s->height == 3200u &&
++			    s->bytesPerElement == 4u && s->planeCount == 0u &&
++			    strcmp(creator, "backboardd") == 0) {
++				IOBufferMemoryDescriptor *cmem =
++				    IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++				        kIODirectionInOut | kIOMemoryKernelUserShared |
++				        kIOMapWriteCombineCache | kIOMemoryPhysicallyContiguous |
++				        kIOMemoryHostPhysicallyContiguous,
++				        s->allocSize, 0x00000000FFFFC000ULL);
++				if (cmem != NULL) {
++					IOByteCount segLen = 0;
++					addr64_t pa = cmem->getPhysicalSegment(0, &segLen);
++					if (pa != 0 && segLen >= s->allocSize &&
++					    pa + s->allocSize <= 0x100000000ULL) {
++						mem = cmem;
++						cacheMode = kIOMapWriteCombineCache;
++						physContig = (uint32_t)pa;
++						IOLog("SWEET SURF: backboardd contig 32-bit WC surface phys=0x%x size=%u bpr=%u\n",
++						    physContig, s->allocSize, s->bytesPerRow);
++					} else {
++						cmem->release();
++					}
++				}
++			}
++			if (mem == NULL) {
++				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++				    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++			}
+ 		}
+ 		if (mem == NULL) {
+ 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
+@@ -745,7 +779,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		} else {
+ 			bzero(mem->getBytesNoCopy(), s->allocSize);
+ 			s->memory = mem;
+-			s->mapCache = kIOMapDefaultCache;
++			s->mapCache = cacheMode;
++			s->physContig = physContig;
+ 			if (!sweet_surface_publish(s)) {
+ 				ret = kIOReturnNoResources;
+ 			}
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index f33cd99..69f5dad 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -41,6 +41,7 @@ public:
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
+ 	bool                      clientMemory; /* the creator's own pages (IOSurfaceAddress), prepared */
+ 	bool                      readOnly;     /* ...prepared for reading only: mapped read-only */
++	uint32_t                  physContig;   /* 32-bit physical base if single contiguous block, else 0 */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
