@@ -1,0 +1,110 @@
+From: venus-ios-port <noreply@local>
+Subject: [PATCH 220] venus: optional ADT auto-join network for sweet_wifi/sweet_sta
+
+Allow optional boot-time Wi-Fi auto-join via the ADT /sweet-wifi node
+properties "autojoin-ssid" (1..32 bytes) and optional "autojoin-pass"
+(0 or 8..63 bytes, WPA2-PSK when present). Credentials stay purely in the
+local boot ADT and are never logged (only byte lengths are printed).
+
+When configured, hakios_sta_attach() seeds the standing network and queues
+the initial join on the serialized wifi-station thread so iOS wifid and en0
+receive HAKIOS_STA_JOIN_DONE and HAKIOS_STA_LINK normally once ath11k
+attaches, and automatically rejoins across Wi-Fi power toggles.
+---
+--- a/bsd/dev/sweet_wifi.c
++++ b/bsd/dev/sweet_wifi.c
+@@ -1818,15 +1818,46 @@
+ 	return true;
+ }
+ 
+-/* A network for the driver to join by itself (HackiOS's wifi_join): none here, iOS joins from Settings. */
++/*
++ * Optional boot-time auto-join network from the ADT's /sweet-wifi node ("autojoin-ssid" and
++ * optional "autojoin-pass"). Never logs the SSID or passphrase bytes, only their lengths.
++ */
+ bool
+ sweet_wifi_network(uint8_t *name, unsigned *name_length, uint8_t *passphrase, unsigned *passphrase_length)
+ {
+-	(void)name;
+-	(void)name_length;
+-	(void)passphrase;
+-	(void)passphrase_length;
+-	return false;
++	unsigned int ssid_len = 0, pass_len = 0;
++	const uint8_t *ssid = sweet_wifi_file("autojoin-ssid", &ssid_len);
++	const uint8_t *pass = sweet_wifi_file("autojoin-pass", &pass_len);
++
++	if (name == NULL || name_length == NULL || passphrase == NULL || passphrase_length == NULL || ssid == NULL) {
++		return false;
++	}
++	while (ssid_len > 0 && (ssid[ssid_len - 1] == '\0' || ssid[ssid_len - 1] == '\r' || ssid[ssid_len - 1] == '\n')) {
++		ssid_len--;
++	}
++	if (ssid_len == 0 || ssid_len > 32) {
++		printf("SWEET WIFI: ADT autojoin-ssid invalid length %u\n", ssid_len);
++		return false;
++	}
++	if (pass != NULL) {
++		while (pass_len > 0 && (pass[pass_len - 1] == '\0' || pass[pass_len - 1] == '\r' || pass[pass_len - 1] == '\n')) {
++			pass_len--;
++		}
++		if (pass_len != 0 && (pass_len < 8 || pass_len > 63)) {
++			printf("SWEET WIFI: ADT autojoin-pass invalid length %u\n", pass_len);
++			return false;
++		}
++	} else {
++		pass_len = 0;
++	}
++	memcpy(name, ssid, ssid_len);
++	*name_length = ssid_len;
++	if (pass != NULL && pass_len != 0) {
++		memcpy(passphrase, pass, pass_len);
++	}
++	*passphrase_length = pass_len;
++	printf("SWEET WIFI: ADT auto-join network configured (ssid_len=%u, pass_len=%u)\n", ssid_len, pass_len);
++	return true;
+ }
+ 
+ /*
+--- a/bsd/dev/sweet_sta.c
++++ b/bsd/dev/sweet_sta.c
+@@ -35,6 +35,7 @@
+ #include <sys/systm.h>
+ 
+ extern void thread_set_thread_name(thread_t thread, const char *name);
++extern bool sweet_wifi_network(uint8_t *name, unsigned *name_length, uint8_t *passphrase, unsigned *passphrase_length);
+ 
+ #define HEARD_MOST      128
+ #define CHANNELS_MOST   96
+@@ -211,12 +212,31 @@
+ 		thread_set_thread_name(thread, "wifi-station");
+ 		thread_deallocate(thread);
+ 		sta_thread_made = true;
++	}
++	struct hakios_sta_join auto_join;
++	bool have_auto = false;
++	unsigned auto_ssid_len = 0, auto_pass_len = 0;
++
++	bzero(&auto_join, sizeof(auto_join));
++	if (sweet_wifi_network(auto_join.ssid, &auto_ssid_len, auto_join.passphrase, &auto_pass_len) &&
++	    auto_ssid_len >= 1 && auto_ssid_len <= sizeof(auto_join.ssid) &&
++	    (auto_pass_len == 0 || (auto_pass_len >= 8 && auto_pass_len <= 63))) {
++		auto_join.ssid_length = (uint8_t)auto_ssid_len;
++		auto_join.passphrase_length = (uint8_t)auto_pass_len;
++		auto_join.security = auto_pass_len != 0 ? HAKIOS_STA_WPA2_PSK : HAKIOS_STA_OPEN;
++		have_auto = true;
+ 	}
+ 	channel_count = ops->channels(channels, CHANNELS_MOST);
+ 	lck_mtx_lock(&sta_lock);
+ 	sta_ops = ops;
+ 	sta_on = true;
++	if (have_auto && standing.ssid_length == 0 && !asked_join) {
++		standing = auto_join;
++		asked_join_what = auto_join;
++		asked_join = true;
++	}
+ 	lck_mtx_unlock(&sta_lock);
++	bzero(&auto_join, sizeof(auto_join));
+ 	thread_wakeup((event_t)&sta_ops);
+ 	hakios_apple80211_event(HAKIOS_STA_POWER, 1);
+ }
