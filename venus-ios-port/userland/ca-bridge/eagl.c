@@ -252,12 +252,18 @@ struct image {
 	bool alpha_first;               /* its pixels are opacity, blue, green, red in memory: see my_attachImage() */
 	bool deep;                      /* a 'b3a8' surface, whose first plane holds the frame as blue-first bytes: see my_attachImage() */
 	bool painted;                   /* something has been drawn into it (it is a target in fact, not only in name) */
+	bool dirty_full;                /* mirror blit must copy full target (scissor disabled or first draw) */
+	GLint dirty[4];                 /* union [x0, y0, x1, y1] of scissor rects drawn into this mirror target */
 	unsigned looked;                /* ... the frame in which that memory was last looked at, */
+	unsigned next_check;            /* ... next frame to re-hash unchanged surfaces (adaptive backoff) */
+	uint16_t stable;                /* ... consecutive frames with identical hash */
 	uint64_t sum;                   /* ... and what it added up to */
 	GLenum to, internal, format, type;
 	uint32_t plane, seed;
 	GLsizei width, height;
 };
+
+#define IMAGE_IDX_CAP 4096u
 
 struct eagl {
 	void *table[SLOTS];             /* [0] is the context itself: what every entry gets as its first argument */
@@ -266,6 +272,7 @@ struct eagl {
 	unsigned long api;
 	struct image images[256];
 	unsigned image_count;
+	uint16_t image_idx[IMAGE_IDX_CAP]; /* O(1) texture -> images[] index + 1 (0 = absent) */
 	GLuint framebuffer;             /* the one bound */
 	GLuint colour;                  /* ... and the texture that is its colour attachment (0: none, or no texture) */
 	GLuint reader;                  /* a framebuffer of ours, to read a texture back */
@@ -535,6 +542,10 @@ summary(struct eagl *e)
 static struct image *
 image_of(struct eagl *e, GLuint texture)
 {
+	if (texture < IMAGE_IDX_CAP) {
+		uint16_t slot = e->image_idx[texture];
+		return slot != 0 ? &e->images[slot - 1u] : NULL;
+	}
 	for (unsigned i = 0; i < e->image_count; i++) {
 		if (e->images[i].texture == texture) {
 			return &e->images[i];
@@ -563,6 +574,9 @@ image_new(struct eagl *e, GLuint texture, IOSurfaceRef surface)
 	memset(image, 0, sizeof(*image));
 	image->texture = texture;
 	image->surface = (IOSurfaceRef)CFRetain(surface);
+	if (texture < IMAGE_IDX_CAP) {
+		e->image_idx[texture] = (uint16_t)((unsigned)(image - e->images) + 1u);
+	}
 	return image;
 }
 
@@ -572,11 +586,21 @@ image_forget(struct eagl *e, GLuint texture)
 	struct image *image = image_of(e, texture);
 
 	if (image != NULL) {
+		unsigned idx = (unsigned)(image - e->images);
+		if (texture < IMAGE_IDX_CAP) {
+			e->image_idx[texture] = 0;
+		}
 		if (image->mirror != 0) {
 			glDeleteTextures(1, &image->mirror);
 		}
 		CFRelease(image->surface);
-		*image = e->images[--e->image_count];
+		e->image_count--;
+		if (idx < e->image_count) {
+			*image = e->images[e->image_count];
+			if (image->texture < IMAGE_IDX_CAP) {
+				e->image_idx[image->texture] = (uint16_t)(idx + 1u);
+			}
+		}
 	}
 }
 
@@ -711,25 +735,56 @@ surface_shared(struct eagl *e, struct image *image)
 static bool
 surface_changed(struct eagl *e, struct image *image)
 {
-	IOSurfaceRef surface = image->surface;
-	size_t size = IOSurfaceGetBytesPerRow(surface) * (size_t)(image->height - 1) +
-	    (size_t)image->width * bytes_a_pixel(image->format, image->type);
-	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
-	uint64_t sum = size, word;
-
-	if (image->looked == e->frames + 1 || base == NULL || IOSurfaceGetPlaneCount(surface) > 0) {
+	unsigned cur = e->frames + 1u;
+	if (image->looked == cur || cur < image->next_check) {
 		return false;
 	}
-	image->looked = e->frames + 1;
-	for (size_t at = 0; at + 8 <= size; at += 8) {
+	IOSurfaceRef surface = image->surface;
+	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+	if (base == NULL || IOSurfaceGetPlaneCount(surface) > 0) {
+		image->looked = cur;
+		image->next_check = cur + 30u;
+		return false;
+	}
+	size_t size = IOSurfaceGetBytesPerRow(surface) * (size_t)(image->height - 1) +
+	    (size_t)image->width * bytes_a_pixel(image->format, image->type);
+	uint64_t sum = size, word;
+
+	image->looked = cur;
+	/*
+	 * Fast strided sampling: hashing 100% of every static Home icon/wallpaper on
+	 * every frame burned ~25% of an X1 core (~2.2 ms/frame). Sample up to ~128
+	 * evenly-spaced 64-bit words plus the tail word, with adaptive backoff for
+	 * static surfaces (re-probed every 30 frames once stable; immediately every
+	 * frame again on any mutation). IOSurfaceGetSeed() is still checked every frame.
+	 */
+	size_t step = 8;
+	if (size > 1024) {
+		step = (size / 128u) & ~(size_t)7u;
+		if (step < 8) {
+			step = 8;
+		}
+	}
+	for (size_t at = 0; at + 8 <= size; at += step) {
 		memcpy(&word, base + at, 8);
 		sum = (sum ^ word) * 0x9e3779b97f4a7c15ull;
 		sum ^= sum >> 29;
 	}
+	if (size >= 8) {
+		memcpy(&word, base + size - 8, 8);
+		sum = (sum ^ word) * 0x9e3779b97f4a7c15ull;
+		sum ^= sum >> 29;
+	}
 	if (sum == image->sum) {
+		if (image->stable < 64u) {
+			image->stable++;
+		}
+		image->next_check = cur + (image->stable >= 12u ? 30u : image->stable >= 4u ? 6u : 1u);
 		return false;
 	}
 	image->sum = sum;
+	image->stable = 0;
+	image->next_check = cur + 1u;
 	return true;
 }
 
@@ -824,8 +879,19 @@ target_to_surface(struct eagl *e, struct image *image)
 	image->drawn = false;
 	if (image->mirror != 0) {
 		GLint read = 0, draw = 0;
+		GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+		GLint x0 = 0, y0 = 0, x1 = image->width, y1 = image->height;
 
-		/* the frame into the surface's memory, by the GPU (blit_targets); upside down if it is drawn so */
+		if (!image->dirty_full && image->dirty[2] > image->dirty[0] && image->dirty[3] > image->dirty[1]) {
+			x0 = image->dirty[0];
+			y0 = image->dirty[1];
+			x1 = image->dirty[2];
+			y1 = image->dirty[3];
+		}
+		image->dirty_full = false;
+		image->dirty[0] = image->dirty[1] = image->dirty[2] = image->dirty[3] = 0;
+
+		/* the frame (or dirty rect) into the surface's memory, by the GPU (blit_targets); upside down if it is drawn so */
 		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
 		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
 		if (e->reader == 0) {
@@ -834,12 +900,22 @@ target_to_surface(struct eagl *e, struct image *image)
 		if (e->writer == 0) {
 			glGenFramebuffers(1, &e->writer);
 		}
+		if (scissor) {
+			glDisable(GL_SCISSOR_TEST);
+		}
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
 		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
 		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->mirror, 0);
-		glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
-		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		if (image->invert) {
+			glBlitFramebuffer(x0, y0, x1, y1, x0, image->height - y0, x1, image->height - y1,
+			    GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		} else {
+			glBlitFramebuffer(x0, y0, x1, y1, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		}
+		if (scissor) {
+			glEnable(GL_SCISSOR_TEST);
+		}
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
 		if (IOSurfaceLock(surface, 0, NULL) == 0) {
@@ -1234,7 +1310,43 @@ drawing(struct eagl *e)
 
 	frame_begin(e);
 	if (e->framebuffer != 0 && e->colour != 0 && (image = image_of(e, e->colour)) != NULL && image->target) {
+		bool first_paint = !image->painted;
 		image->drawn = image->painted = true;
+		if (image->mirror != 0 && !image->dirty_full) {
+			if (first_paint || !glIsEnabled(GL_SCISSOR_TEST)) {
+				image->dirty_full = true;
+			} else {
+				GLint box[4] = { 0, 0, 0, 0 };
+				glGetIntegerv(GL_SCISSOR_BOX, box);
+				GLint bx0 = box[0] < 0 ? 0 : box[0];
+				GLint by0 = box[1] < 0 ? 0 : box[1];
+				GLint bx1 = box[0] + box[2];
+				GLint by1 = box[1] + box[3];
+				if (bx1 > image->width) {
+					bx1 = image->width;
+				}
+				if (by1 > image->height) {
+					by1 = image->height;
+				}
+				if (bx1 > bx0 && by1 > by0) {
+					if (image->dirty[2] <= image->dirty[0]) {
+						image->dirty[0] = bx0;
+						image->dirty[1] = by0;
+						image->dirty[2] = bx1;
+						image->dirty[3] = by1;
+					} else {
+						if (bx0 < image->dirty[0]) image->dirty[0] = bx0;
+						if (by0 < image->dirty[1]) image->dirty[1] = by0;
+						if (bx1 > image->dirty[2]) image->dirty[2] = bx1;
+						if (by1 > image->dirty[3]) image->dirty[3] = by1;
+					}
+					if (image->dirty[0] == 0 && image->dirty[1] == 0 &&
+					    image->dirty[2] == image->width && image->dirty[3] == image->height) {
+						image->dirty_full = true;
+					}
+				}
+			}
+		}
 		if (frame_lines && image->width >= 1000 && image->height >= 2000) {
 			/* the display's picture (a surface of its size): where this frame first draws into it */
 			e->line.into_display++;
