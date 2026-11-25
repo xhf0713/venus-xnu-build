@@ -1,0 +1,28 @@
+From: venus-ios-port <noreply@local>
+Subject: [PATCH 222] venus: auto-rejoin standing Wi-Fi network after AP deauth
+
+When the access point unexpectedly deauthenticates an idle station
+(observed in W5 after ~15 min with DEAUTH reason 3), hakios_sta_lost()
+previously notified Apple80211 without queuing a rejoin of the standing
+network. Queue standing rejoin automatically whenever the radio is still
+powered on and no explicit leave/power/join request is pending.
+---
+--- a/bsd/dev/sweet_sta.c
++++ b/bsd/dev/sweet_sta.c
+@@ -245,6 +245,16 @@
+ hakios_sta_lost(int error)
+ {
+ 	hakios_apple80211_event(HAKIOS_STA_LINK, error != 0 ? error : ECONNRESET);
++	lck_mtx_lock(&sta_lock);
++	if (sta_ops != NULL && sta_on && standing.ssid_length != 0 &&
++	    !asked_join && !asked_leave && !asked_power) {
++		asked_join_what = standing;
++		asked_join = true;
++		lck_mtx_unlock(&sta_lock);
++		thread_wakeup((event_t)&sta_ops);
++		return;
++	}
++	lck_mtx_unlock(&sta_lock);
+ }
+ 
+ /* ---- who wants a network ------------------------------------------------------------------------------- */
