@@ -68,6 +68,8 @@ static struct {
 	int ce_vector[CE_COUNT_MAX];		/* a copy engine's vector, -1: it has none (ce.c: CE_ATTR_DIS_INTR) */
 	int group_vector[ATH11K_EXT_IRQ_GRP_NUM_MAX];
 	unsigned long long late;		/* work the thread found that no interrupt had brought */
+	unsigned long long dp_polls;
+	unsigned long long dp_work[ATH11K_EXT_IRQ_GRP_NUM_MAX];
 } bus;
 
 /*
@@ -96,6 +98,9 @@ driver_says(const char *kind, const char *format, va_list list)
 	size_t length;
 
 	vsnprintf(line, sizeof(line), format, list);
+	if (kind[0] != '\0' && (strncmp(line, "event diag", 10) == 0 || strncmp(line, "event chan info", 15) == 0)) {
+		return;
+	}
 	length = strlen(line);
 	/* (Linux ends a line for whoever has not) */
 	printf("ath11k%s: %s%s", kind, line, length != 0 && line[length - 1] == '\n' ? "" : "\n");
@@ -337,9 +342,15 @@ bus_looks(void *argument)
 		for (unsigned i = 0; i < ab->hw_params.ce_count; i++) {
 			ath11k_ce_per_engine_service(ab, i);
 		}
+		if (bus.data) {
+			bus.dp_polls++;
+		}
 		for (unsigned i = 0; bus.data && i < ATH11K_EXT_IRQ_GRP_NUM_MAX; i++) {
 			int done = ath11k_dp_service_srng(ab, &ab->ext_irq_grp[i], DATA_BUDGET);
 
+			if (done > 0) {
+				bus.dp_work[i] += (unsigned long long)done;
+			}
 			more |= done >= DATA_BUDGET;
 			bus.late += bus.irq && done > 0;
 		}
@@ -950,4 +961,40 @@ int
 lx_transmit(const unsigned char *frame, unsigned long length)
 {
 	return (driver != NULL ? lx_station_send(frame, length) : ENETDOWN);
+}
+
+void
+lx_bus_dp_say(void)
+{
+	struct ath11k_base *ab = driver;
+	char work[160] = "";
+
+	for (unsigned i = 0; i < ATH11K_EXT_IRQ_GRP_NUM_MAX; i++) {
+		if (bus.dp_work[i] != 0) {
+			snprintf(work + strlen(work), sizeof(work) - strlen(work), " g%u=%llu", i, bus.dp_work[i]);
+		}
+	}
+	lx_tell("lx: DP state: data=%u polls=%llu work=[%s]\n", bus.data ? 1u : 0u, bus.dp_polls,
+	    work[0] ? work + 1 : "none");
+	if (ab == NULL) {
+		return;
+	}
+	lx_tell("lx: DP stats: reo_err=%u/%u/%u/%u rxdma_err=%u/%u/%u/%u\n",
+	    ab->soc_stats.hal_reo_error[0], ab->soc_stats.hal_reo_error[1],
+	    ab->soc_stats.hal_reo_error[2], ab->soc_stats.hal_reo_error[3],
+	    ab->soc_stats.rxdma_error[0], ab->soc_stats.rxdma_error[1],
+	    ab->soc_stats.rxdma_error[2], ab->soc_stats.rxdma_error[3]);
+	for (unsigned i = 0; i < DP_REO_DST_RING_MAX; i++) {
+		struct hal_srng *srng = &ab->hal.srng_list[ab->dp.reo_dst_ring[i].ring_id];
+		u32 hp = srng->u.dst_ring.hp_addr ? *srng->u.dst_ring.hp_addr : 0xffffffffu;
+		lx_tell("lx: DP reo_dst[%u]: ring=%u hp=%u cached_hp=%u tp=%u\n",
+		    i, ab->dp.reo_dst_ring[i].ring_id, hp, srng->u.dst_ring.cached_hp, srng->u.dst_ring.tp);
+	}
+	if (ab->num_radios > 0 && ab->pdevs[0].ar != NULL) {
+		struct ath11k *ar = ab->pdevs[0].ar;
+		struct hal_srng *rf = &ab->hal.srng_list[ar->dp.rx_refill_buf_ring.refill_buf_ring.ring_id];
+		u32 tp = rf->u.src_ring.tp_addr ? *rf->u.src_ring.tp_addr : 0xffffffffu;
+		lx_tell("lx: DP rx_refill: ring=%u hp=%u tp=%u cached_tp=%u\n",
+		    ar->dp.rx_refill_buf_ring.refill_buf_ring.ring_id, rf->u.src_ring.hp, tp, rf->u.src_ring.cached_tp);
+	}
 }

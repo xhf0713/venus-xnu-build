@@ -904,6 +904,19 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 	const struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
 
 	radio->frames++;
+	if (radio->joining && !(skb->len >= 36 && (skb->data[0] == 0x80 || skb->data[0] == 0x50))) {
+		static unsigned join_rx_logged;
+		if (join_rx_logged < 24u) {
+			const uint8_t *d = skb->data;
+			unsigned l = skb->len;
+			join_rx_logged++;
+			lx_tell("lx: join rx #%u len=%u flag=%#x b=%02x %02x %02x %02x %02x %02x %02x %02x eth=%02x%02x\n",
+			    join_rx_logged, l, status->flag,
+			    l > 0 ? d[0] : 0, l > 1 ? d[1] : 0, l > 2 ? d[2] : 0, l > 3 ? d[3] : 0,
+			    l > 4 ? d[4] : 0, l > 5 ? d[5] : 0, l > 6 ? d[6] : 0, l > 7 ? d[7] : 0,
+			    l > 12 ? d[12] : 0, l > 13 ? d[13] : 0);
+		}
+	}
 	if (status->flag & RX_FLAG_8023) {
 		ethernet_received(radio, skb);
 	} else if (skb->len >= 36 && (skb->data[0] == 0x80 || skb->data[0] == 0x50)) {	/* a beacon, an answer to a probe */
@@ -1866,6 +1879,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		    radio->handshake == LX_WPA_BAD ? "a message was not good: " : radio->handshake == LX_WPA_ANSWER ? "our message 2 was "
 		    "not answered (a wrong passphrase gives this)" : "the access point did not begin it", radio->handshake == LX_WPA_BAD ?
 		    radio->handshake_why : "", radio->eapol);
+		lx_bus_dp_say();
 		error = EAUTH;
 		goto out;
 	}
