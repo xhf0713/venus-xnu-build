@@ -1,0 +1,380 @@
+--- a/bsd/dev/sweet_pcie.c
++++ b/bsd/dev/sweet_pcie.c
+@@ -20,9 +20,19 @@
+ #define DBI  0x60000000u
+ #define ATU  0x60001000u
+ #define CONF 0x60100000u
+-#define BAR  0x60300000u
++#define BAR_APOLLO 0x60300000u
++#define BAR_VENUS  0x60400000u /* 2 MiB aligned for QCA6490/WCN6855 2 MiB BAR0 */
+ #define BIT(n) (1u << (n))
+ #define TRY(expr) do { error = (expr); if (error) goto fail; } while (0)
++
++static uint32_t bar_base(const struct sweet_pcie *p)
++{
++	return p->is_venus ? BAR_VENUS : BAR_APOLLO;
++}
++static uint32_t bar_size(const struct sweet_pcie *p)
++{
++	return p->is_venus ? 0x200000u : 0x100000u;
++}
+ 
+ static uint32_t gpio_base(const struct sweet_pcie *p)
+ {
+@@ -275,7 +285,7 @@
+ 	TRY(wait_bits(p, DBI + 0x80, BIT(29), BIT(29), 100000));
+ 	report(p, "link status", rd(p, DBI + 0x80));
+ 	wr(p, DBI + 0x18, 0x00010100); /* Primary 0, secondary/subordinate 1. */
+-	wr(p, DBI + 0x20, 0x60306030); /* 1 MiB non-prefetchable bridge window. */
++	wr(p, DBI + 0x20, p->is_venus ? 0x60506040u : 0x60306030u); /* 2 MiB (venus) or 1 MiB (apollo) non-prefetchable bridge window. */
+ 	wr(p, DBI + 0xb40, 0x14); /* AUX 19.2 MHz. */
+ 	TRY(outbound(p, 0, 4, CONF, CONF + 0xfff, 0x01000000)); /* CFG0, 01:00.0 */
+ 	uint32_t expected_id = p->is_venus ? 0x110317cbu : 0x110117cbu;
+@@ -292,7 +302,7 @@
+ 	    ((bar >> 1) & 3) == 1 || ((bar >> 1) & 3) == 3) {
+ 		error = EIO; goto fail;
+ 	}
+-	/* Known 1 MiB BAR; never enable DMA before installing its SMMU. */
++	/* Known BAR; never enable DMA before installing its SMMU. */
+ 	wr(p, CONF + 4, ((command & 0xffff) & ~7u) | BIT(10));
+ 	if (rd(p, CONF + 4) & 4) { error = EIO; goto fail; }
+ 	/* The SID table can contain uninitialized values after reset.
+@@ -303,40 +313,41 @@
+ 		if (rd(p, PARF + 0x2000 + 4 * i) != 0) { error = EIO; goto fail; }
+ 	}
+ 	report(p, "BDF-to-SID table initialized, DMA disabled", 256);
+-	wr(p, CONF + 0x10, BAR | (bar & 15));
++	uint32_t bbase = bar_base(p), bsize = bar_size(p);
++	wr(p, CONF + 0x10, bbase | (bar & 15));
+ 	if ((bar & 6) == 4) wr(p, CONF + 0x14, 0);
+-	TRY(outbound(p, 1, 0, BAR, BAR + 0xfffff, BAR));
++	TRY(outbound(p, 1, 0, bbase, bbase + bsize - 1u, bbase));
+ 	wr(p, DBI + 4, 2); /* Root bridge memory decode only. */
+ 	wr(p, CONF + 4, ((command & 0xffff) & ~7u) | 2 | BIT(10));
+ 	report(p, "endpoint command", rd(p, CONF + 4));
+ 	report(p, "endpoint BAR0", rd(p, CONF + 0x10));
+-	if ((rd(p, CONF + 4) & 7) != 2 || (rd(p, CONF + 0x10) & ~15u) != BAR) {
++	if ((rd(p, CONF + 4) & 7) != 2 || (rd(p, CONF + 0x10) & ~15u) != bbase) {
+ 		error = EIO; goto fail;
+ 	}
+ 	if (p->is_venus) {
+-		report(p, "TCSR_SOC_HW_VERSION", rd(p, BAR + 0x224));
++		report(p, "TCSR_SOC_HW_VERSION", rd(p, bbase + 0x224));
+ 	}
+-	uint32_t version = rd(p, BAR + 8);
++	uint32_t version = rd(p, bbase + 8);
+ 	report(p, "MHI version (DMA disabled)", version);
+ 	if (version != 0x01000000) {
+-		report(p, "MHI register length", rd(p, BAR));
+-		report(p, "MHI control", rd(p, BAR + 0x38));
+-		report(p, "MHICFG", rd(p, BAR + 0x10));
+-		report(p, "channel doorbells", rd(p, BAR + 0x18));
+-		report(p, "event doorbells", rd(p, BAR + 0x20));
+-		report(p, "BHI offset", rd(p, BAR + 0x28));
+-		report(p, "BHIE offset", rd(p, BAR + 0x2c));
+-		if (rd(p, BAR + 0x28) == 0x100) {
+-			report(p, "BHI major version", rd(p, BAR + 0x104));
+-			report(p, "BHI execution environment", rd(p, BAR + 0x128));
++		report(p, "MHI register length", rd(p, bbase));
++		report(p, "MHI control", rd(p, bbase + 0x38));
++		report(p, "MHICFG", rd(p, bbase + 0x10));
++		report(p, "channel doorbells", rd(p, bbase + 0x18));
++		report(p, "event doorbells", rd(p, bbase + 0x20));
++		report(p, "BHI offset", rd(p, bbase + 0x28));
++		report(p, "BHIE offset", rd(p, bbase + 0x2c));
++		if (rd(p, bbase + 0x28) == 0x100) {
++			report(p, "BHI major version", rd(p, bbase + 0x104));
++			report(p, "BHI execution environment", rd(p, bbase + 0x128));
+ 		}
+ 	}
+ 	/* Captured on real PBL: MHIVER has a placeholder, BHI is readable. */
+-	bool cold_pbl = version == 0xdeadbeef && rd(p, BAR) == 0x100 &&
+-	    rd(p, BAR + 0x18) == 0x300 && rd(p, BAR + 0x20) == 0x700 &&
+-	    rd(p, BAR + 0x28) == 0x100 &&
+-	    (rd(p, BAR + 0x2c) == 0x224 || (p->is_venus && rd(p, BAR + 0x2c) >= 0x200 && rd(p, BAR + 0x2c) < 0x1000)) &&
+-	    rd(p, BAR + 0x104) == 1 && rd(p, BAR + 0x128) == 0;
++	bool cold_pbl = version == 0xdeadbeef && rd(p, bbase) == 0x100 &&
++	    rd(p, bbase + 0x18) == 0x300 && rd(p, bbase + 0x20) == 0x700 &&
++	    rd(p, bbase + 0x28) == 0x100 &&
++	    (rd(p, bbase + 0x2c) == 0x224 || (p->is_venus && rd(p, bbase + 0x2c) >= 0x200 && rd(p, bbase + 0x2c) < 0x1000)) &&
++	    rd(p, bbase + 0x104) == 1 && rd(p, bbase + 0x128) == 0;
+ 	if (version != 0x01000000 && !cold_pbl) { error = ENODEV; goto fail; }
+ 	if (cold_pbl) report(p, p->is_venus ? "QCA6490 cold PBL signature validated" : "QCA6390 cold PBL signature validated", 1);
+ 	p->enumerated = true;
+@@ -387,24 +398,34 @@
+ {
+ 	if (!p || !p->io || !p->enumerated || p->failed) return ENODEV;
+ 	if (p->dma_enabled) return EBUSY;
++	uint32_t bbase = bar_base(p);
+ 	/* UMI DT sets qcom,set-wlaon-pwr-ctrl. CNSS clears SHUTDOWN_EN and
+ 	 * VDD4BLOW_SW_EN in WLAON_QFPROM_PWR_CTRL before the first MHI request.
+-	 * This disables those bits; it never enables fuse programming. */
+-	uint32_t saved_window = rd(p, BAR + 0x310c);
+-	if (saved_window == UINT32_MAX || saved_window == 0xdeadbeef) return EIO;
+-	wr(p, BAR + 0x310c, 0x4000003f); /* Internal 0x01f80000 window. */
+-	int error = EIO;
+-	if ((rd(p, BAR + 0x310c) & 0x4000003f) == 0x4000003f) {
+-		uint32_t power = rd(p, BAR + 0x8031c);
++	 * Mi 11 QCA6490 DT does not set qcom,set-wlaon-pwr-ctrl; log and leave
++	 * non-fatal on venus if WLAON window is already clear or absent. */
++	uint32_t saved_window = rd(p, bbase + 0x310c);
++	if (saved_window == UINT32_MAX || saved_window == 0xdeadbeef) {
++		if (p->is_venus) {
++			report(p, "WLAON skipped on QCA6490 (window reg)", saved_window);
++			return 0;
++		}
++		return EIO;
++	}
++	wr(p, bbase + 0x310c, 0x4000003f); /* Internal 0x01f80000 window. */
++	int error = p->is_venus ? 0 : EIO;
++	if ((rd(p, bbase + 0x310c) & 0x4000003f) == 0x4000003f) {
++		uint32_t power = rd(p, bbase + 0x8031c);
+ 		report(p, "WLAON power control before", power);
+ 		if (power != UINT32_MAX && power != 0xdeadbeef) {
+-			wr(p, BAR + 0x8031c, power & ~5u);
+-			uint32_t now = rd(p, BAR + 0x8031c);
+-			report(p, "WLAON power control after", now);
+-			if (now == (power & ~5u)) error = 0;
++			if (!p->is_venus || (power & 5u) != 0) {
++				wr(p, bbase + 0x8031c, power & ~5u);
++				uint32_t now = rd(p, bbase + 0x8031c);
++				report(p, "WLAON power control after", now);
++				if (now == (power & ~5u)) error = 0;
++			}
+ 		}
+ 	}
+-	wr(p, BAR + 0x310c, saved_window);
++	wr(p, bbase + 0x310c, saved_window);
+ 	return error;
+ }
+ 
+--- a/bsd/dev/sweet_mhi.c
++++ b/bsd/dev/sweet_mhi.c
+@@ -125,7 +125,7 @@
+ 	/* Real UMI PBL leaves MHIVER at the reserved-register sentinel. Its
+ 	 * complete BHI layout is readable before the mission-mode version appears. */
+ 	bool cold_pbl = version == 0xdeadbeef && length == 0x100 &&
+-	    bhi == 0x100 && bhie == 0x224 && channels == 0x300 && events == 0x700 &&
++	    bhi == 0x100 && (bhie >= 0x200 && bhie < 0x1000) && channels == 0x300 && events == 0x700 &&
+ 	    io->read32(io->context, bhi + 0x28) == 0;
+ 	if (version != 0x01000000 && !cold_pbl) return ENODEV;
+ 	host->io = io;
+--- a/bsd/dev/sweet_wifi.c
++++ b/bsd/dev/sweet_wifi.c
+@@ -634,7 +634,7 @@
+  * after the other jump over that window, so it can be filled whenever the firmware asks.
+  */
+ #define RADIO_FIXED_START       0x01000000ull           /* offsets from RADIO_IOVA */
+-#define RADIO_FIXED_END         0x01900000ull
++#define RADIO_FIXED_END         0x04000000ull           /* 48 MiB fixed window [0xa1000000, 0xa4000000) */
+ 
+ static bool
+ radio_map_locked(uint64_t pa, vm_offset_t va, uint64_t size, uint64_t attributes, uint64_t *iova, bool fixed)
+@@ -799,7 +799,7 @@
+ mhi_read(void *context, uint32_t offset)
+ {
+ 	(void)context;
+-	return offset <= 0xffc && !(offset & 3) ? pcie_read(NULL, WIFI_BAR + offset) : UINT32_MAX;
++	return offset <= 0xffc && !(offset & 3) ? pcie_read(NULL, wifi_regions[7].pa + offset) : UINT32_MAX;
+ }
+ 
+ static void
+@@ -807,7 +807,7 @@
+ {
+ 	(void)context;
+ 	if (offset <= 0xffc && !(offset & 3)) {
+-		pcie_write(NULL, WIFI_BAR + offset, value);
++		pcie_write(NULL, wifi_regions[7].pa + offset, value);
+ 	}
+ }
+ 
+@@ -1466,14 +1466,17 @@
+ static int
+ venus_wifi_w0_run(unsigned steps)
+ {
+-	if (steps >= 4u) {
+-		printf("VENUS WIFI W1: refusing sweetwifi=%u (steps 1..3 enabled in W1; >=4 waits for W2)\n", steps);
++	if (steps >= 11u) {
++		printf("VENUS WIFI W2: refusing sweetwifi=%u (steps 1..10 enabled in W2; >=11 waits for W3 ath11k)\n", steps);
+ 		return ENOTSUP;
+ 	}
+-	/* Configure SM8350 Lahaina TLMM (0x0f100000 +0x100000) and QMP PHY (0x01c06000 +0x2000). */
++	/* Configure SM8350 Lahaina TLMM (0x0f100000 +0x100000), QMP PHY (0x01c06000 +0x2000),
++	 * and QCA6490/WCN6855 2 MiB BAR0 (0x60400000 +0x200000). */
+ 	wifi_regions[1].pa = 0x0f100000u;
+ 	wifi_regions[1].size = 0x100000u;
+ 	wifi_regions[3].size = 0x2000u;
++	wifi_regions[7].pa = 0x60400000u;
++	wifi_regions[7].size = 0x200000u;
+ 
+ 	vm_offset_t gcc = ml_io_map_unmappable(0x00100000u, 0xa0000u, VM_WIMG_IO);
+ 	vm_offset_t tlmm = ml_io_map_unmappable(0x0f100000u, 0x100000u, VM_WIMG_IO);
+@@ -1527,23 +1530,28 @@
+ 	if (!wifi_map_regions()) {
+ 		return ENOMEM;
+ 	}
+-	printf("VENUS WIFI W1: step 2: RPMh rails, wlan-en, SM8350 PCIe0 link; bus mastering stays off\n");
++	printf("VENUS WIFI W2: step 2: RPMh rails, wlan-en, SM8350 PCIe0 link (2 MiB BAR @%#x); bus mastering stays off\n",
++	    wifi_regions[7].pa);
+ 	memset(&wifi_pcie, 0, sizeof(wifi_pcie));
+ 	wifi_pcie.is_venus = true;
+ 	int error = sweet_pcie_enumerate(&wifi_pcie, &wifi_pcie_io);
+ 	if (!error) {
+-		uint32_t hwv = pcie_read(NULL, WIFI_BAR + 0x224);
+-		printf("VENUS WIFI W1: QCA6490/WCN6855 ANSWERS ON SM8350 PCIe0! soc_hw_ver=%#x (major=%u minor=%#x)\n",
++		uint32_t bar = wifi_regions[7].pa;
++		uint32_t hwv = pcie_read(NULL, bar + 0x224);
++		printf("VENUS WIFI W2: QCA6490/WCN6855 ANSWERS ON SM8350 PCIe0! soc_hw_ver=%#x (major=%u minor=%#x)\n",
+ 		    hwv, (hwv >> 8) & 0xfu, hwv & 0xffu);
+-		pcie_report(NULL, "MHICFG", pcie_read(NULL, WIFI_BAR + 0x10));
+-		pcie_report(NULL, "BHI offset", pcie_read(NULL, WIFI_BAR + 0x28));
+-		pcie_report(NULL, "BHIE offset", pcie_read(NULL, WIFI_BAR + 0x2c));
++		pcie_report(NULL, "MHICFG", pcie_read(NULL, bar + 0x10));
++		pcie_report(NULL, "BHI offset", pcie_read(NULL, bar + 0x28));
++		pcie_report(NULL, "BHIE offset", pcie_read(NULL, bar + 0x2c));
+ 	}
+ 	if (!error && steps >= 3u) {
+ 		error = smmu_install() ? 0 : EIO;
+-		printf("VENUS WIFI W1: step 3: apps-smmu context for stream %#x: %s\n",
++		printf("VENUS WIFI W2: step 3: apps-smmu context for stream %#x: %s\n",
+ 		    RADIO_STREAM, error ? "refused" : "TAKEN AND VERIFIED");
+ 	}
++	if (!error && steps >= 4u) {
++		error = wifi_firmware(steps);
++	}
+ 	lck_mtx_lock(&wifi_mhi_lock);
+ 	sweet_pcie_quiesce(&wifi_pcie);
+ 	lck_mtx_unlock(&wifi_mhi_lock);
+--- a/bsd/dev/sweet_wlfw.c
++++ b/bsd/dev/sweet_wlfw.c
+@@ -23,6 +23,7 @@
+ #include <sys/systm.h>
+ #include <sys/errno.h>
+ #include <kern/clock.h>
++#include <pexpert/pexpert.h>
+ #include <libkern/libkern.h>
+ #include "hakios.qmi.h"
+ #pragma clang diagnostic push
+@@ -39,7 +40,16 @@
+ #define QCA_DDR_IOVA            0xa1000000ull   /* stock CNSS: the firmware's main region */
+ #define QCA_CAL_IOVA            0xa1600000ull   /* ... its cold-boot calibration region */
+ #define QCA_M3_IOVA             0xa1880000ull   /* ... M3 after the calibration area */
++#define VENUS_M3_IOVA           0xa3800000ull   /* venus: 8 MiB M3 window at top of [0xa1000000, 0xa4000000) */
+ #define QCA_WAKE_MSI            813u            /* stock CNSS: WAKE after the three MHI vectors */
++
++static bool
++wlfw_is_venus(void)
++{
++	unsigned v = 0;
++	(void)PE_parse_boot_argn("venus", &v, sizeof(v));
++	return v != 0;
++}
+ 
+ static struct qmi_handle handle;
+ static struct {
+@@ -271,36 +281,59 @@
+ 	bool have_ddr = false, have_cal = false;
+ 	bzero(&request, sizeof(request));
+ 	bzero(&reply, sizeof(reply));
+-	for (uint32_t i = 0; i < wlfw.mem_seg_count; i++) {
+-		if (wlfw.mem_seg[i].size == 0) {
+-			printf("SWEET WIFI: memory segment %u of 0 bytes\n", i);
+-			return false;
+-		}
+-		if (wlfw.mem_seg[i].type == QMI_WLANFW_MEM_TYPE_DDR_V01 && !have_ddr &&
+-		    wlfw.mem_seg[i].size <= QCA_CAL_IOVA - QCA_DDR_IOVA) {
+-			have_ddr = true;
+-			wlfw.mem_seg[i].address = QCA_DDR_IOVA;
+-		} else if (wlfw.mem_seg[i].type == QMI_WLANFW_MEM_CAL_V01 && !have_cal &&
+-		    wlfw.mem_seg[i].size <= QCA_M3_IOVA - QCA_CAL_IOVA) {
+-			have_cal = true;
+-			wlfw.mem_seg[i].address = QCA_CAL_IOVA;
+-		} else {
+-			printf("SWEET WIFI: memory segment %u (type %u, %#x bytes) is not one stock CNSS places\n", i,
+-			    wlfw.mem_seg[i].type, wlfw.mem_seg[i].size);
+-			return false;
+-		}
+-	}
+-	for (unsigned pass = 0; pass < 2; pass++) {             /* DDR first: the IOVAs are handed out upwards */
++	if (wlfw_is_venus()) {
++		uint64_t next = QCA_DDR_IOVA;
+ 		for (uint32_t i = 0; i < wlfw.mem_seg_count; i++) {
+-			if ((wlfw.mem_seg[i].type == QMI_WLANFW_MEM_TYPE_DDR_V01) != (pass == 0)) {
+-				continue;
++			if (wlfw.mem_seg[i].size == 0) {
++				printf("SWEET WIFI: memory segment %u of 0 bytes\n", i);
++				return false;
+ 			}
++			uint64_t span = ((uint64_t)wlfw.mem_seg[i].size + 0xfffffull) & ~0xfffffull;
++			if (next + span > VENUS_M3_IOVA) {
++				printf("SWEET WIFI: venus segment %u (type %u, %#x bytes) exceeds 40 MiB window\n",
++				    i, wlfw.mem_seg[i].type, wlfw.mem_seg[i].size);
++				return false;
++			}
++			wlfw.mem_seg[i].address = next;
++			next += span;
+ 			if (sweet_wifi_memory_at(wlfw.mem_seg[i].size, wlfw.mem_seg[i].address) == NULL) {
+ 				return false;
+ 			}
+-			printf("SWEET WIFI:   memory segment %u: %#x bytes at IOVA %#llx\n", i, wlfw.mem_seg[i].size,
+-			    wlfw.mem_seg[i].address);
++			printf("SWEET WIFI:   venus memory segment %u (type %u): %#x bytes at IOVA %#llx\n",
++			    i, wlfw.mem_seg[i].type, wlfw.mem_seg[i].size, wlfw.mem_seg[i].address);
+ 		}
++	} else {
++		for (uint32_t i = 0; i < wlfw.mem_seg_count; i++) {
++			if (wlfw.mem_seg[i].size == 0) {
++				printf("SWEET WIFI: memory segment %u of 0 bytes\n", i);
++				return false;
++			}
++			if (wlfw.mem_seg[i].type == QMI_WLANFW_MEM_TYPE_DDR_V01 && !have_ddr &&
++			    wlfw.mem_seg[i].size <= QCA_CAL_IOVA - QCA_DDR_IOVA) {
++				have_ddr = true;
++				wlfw.mem_seg[i].address = QCA_DDR_IOVA;
++			} else if (wlfw.mem_seg[i].type == QMI_WLANFW_MEM_CAL_V01 && !have_cal &&
++			    wlfw.mem_seg[i].size <= QCA_M3_IOVA - QCA_CAL_IOVA) {
++				have_cal = true;
++				wlfw.mem_seg[i].address = QCA_CAL_IOVA;
++			} else {
++				printf("SWEET WIFI: memory segment %u (type %u, %#x bytes) is not one stock CNSS places\n", i,
++				    wlfw.mem_seg[i].type, wlfw.mem_seg[i].size);
++				return false;
++			}
++		}
++		for (unsigned pass = 0; pass < 2; pass++) {             /* DDR first: the IOVAs are handed out upwards */
++			for (uint32_t i = 0; i < wlfw.mem_seg_count; i++) {
++				if ((wlfw.mem_seg[i].type == QMI_WLANFW_MEM_TYPE_DDR_V01) != (pass == 0)) {
++					continue;
++				}
++				if (sweet_wifi_memory_at(wlfw.mem_seg[i].size, wlfw.mem_seg[i].address) == NULL) {
++					return false;
++				}
++				printf("SWEET WIFI:   memory segment %u: %#x bytes at IOVA %#llx\n", i, wlfw.mem_seg[i].size,
++				    wlfw.mem_seg[i].address);
++			}
++		}
+ 	}
+ 	request.mem_seg_len = wlfw.mem_seg_count;
+ 	for (uint32_t i = 0; i < wlfw.mem_seg_count; i++) {
+@@ -447,7 +480,8 @@
+ 		printf("SWEET WIFI: step 9: no /sweet-wifi \"m3\" in the ADT\n");
+ 		goto out;
+ 	}
+-	void *m3_memory = sweet_wifi_memory_at(m3_size, QCA_M3_IOVA);
++	uint64_t m3_iova = wlfw_is_venus() ? VENUS_M3_IOVA : QCA_M3_IOVA;
++	void *m3_memory = sweet_wifi_memory_at(m3_size, m3_iova);
+ 	if (m3_memory == NULL) {
+ 		goto out;
+ 	}
+@@ -457,9 +491,9 @@
+ 	struct qmi_wlanfw_m3_info_resp_msg_v01 m3_reply;
+ 	bzero(&m3, sizeof(m3));
+ 	bzero(&m3_reply, sizeof(m3_reply));
+-	m3.addr = QCA_M3_IOVA;
++	m3.addr = m3_iova;
+ 	m3.size = m3_size;
+-	printf("SWEET WIFI: step 9: M3, %u bytes (the Mi 10's: 0x411bc), at IOVA %#llx\n", m3_size, QCA_M3_IOVA);
++	printf("SWEET WIFI: step 9: M3, %u bytes (the Mi 10's: 0x411bc), at IOVA %#llx\n", m3_size, m3_iova);
+ 	if (!ask("step 9: M3", QMI_WLANFW_M3_INFO_REQ_V01, QMI_WLANFW_M3_INFO_REQ_MSG_V01_MAX_MSG_LEN,
+ 	    qmi_wlanfw_m3_info_req_msg_v01_ei, &m3, qmi_wlanfw_m3_info_resp_msg_v01_ei, &m3_reply, false)) {
+ 		goto out;
