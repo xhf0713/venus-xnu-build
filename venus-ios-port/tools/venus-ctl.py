@@ -175,6 +175,9 @@ def main():
     sp.add_argument("remote")
     sp.add_argument("--mode", default="0644")
 
+    sp = sub.add_parser("rm", help="Delete a file on phone")
+    sp.add_argument("remote")
+
     sp = sub.add_parser("exec", help="Execute program with args on phone")
     sp.add_argument("--timeout", type=int, default=30)
     sp.add_argument("argv", nargs=argparse.REMAINDER)
@@ -187,6 +190,20 @@ def main():
     sp.add_argument("output", help="Local output file (.png or .ppm)")
     sp.add_argument("--scale", type=int, default=2, help="Downsample factor (1=1440x3200, 2=720x1600)")
     sp.add_argument("--id", type=int, default=0, help="Optional IOSurface ID override")
+
+    sp = sub.add_parser("tap", help="Inject touch tap at 1440x3200 coords via /usr/local/bin/venus-tap")
+    sp.add_argument("x", type=int)
+    sp.add_argument("y", type=int)
+    sp.add_argument("--ms", type=int, default=80)
+
+    sp = sub.add_parser("swipe", help="Inject touch swipe at 1440x3200 coords")
+    sp.add_argument("x1", type=int)
+    sp.add_argument("y1", type=int)
+    sp.add_argument("x2", type=int)
+    sp.add_argument("y2", type=int)
+    sp.add_argument("--ms", type=int, default=250)
+
+    sub.add_parser("home", help="Inject bottom-edge Home swipe gesture")
 
     sub.add_parser("reboot", help="Cleanly reboot phone")
 
@@ -231,6 +248,12 @@ def main():
         sys.stdout.buffer.write(data)
         sys.exit(0 if status == 200 else 1)
 
+    if args.cmd == "rm":
+        q = urllib.parse.urlencode({"path": args.remote})
+        status, _, data = request(host, args.port, token, "DELETE", f"/file?{q}")
+        sys.stdout.buffer.write(data)
+        sys.exit(0 if status == 200 else 1)
+
     if args.cmd == "exec":
         argv = args.argv
         if argv and argv[0] == "--":
@@ -256,30 +279,37 @@ def main():
         sys.exit(0 if status == 200 else 1)
 
     if args.cmd == "screenshot":
+        want_png = args.output.lower().endswith(".png")
+        remote_tmp = "/tmp/venus-screen.png" if want_png else "/tmp/venus-screen.ppm"
         argv = ["/usr/local/bin/venus-snap", "--scale", str(args.scale)]
         if args.id > 0:
             argv += ["--id", str(args.id)]
-        argv.append("/tmp/venus-screen.ppm")
+        argv.append(remote_tmp)
         body = ("\n".join(argv) + "\n").encode("utf-8")
         status, hdrs, data = request(host, args.port, token, "POST", "/exec", body=body, timeout=30.0)
         if status != 200 or int(hdrs.get("x-exit-code", "1")) != 0:
             sys.exit(f"venus-snap failed (HTTP {status}): {data.decode('utf-8', 'replace')}")
         sys.stdout.buffer.write(data)
-        q = urllib.parse.urlencode({"path": "/tmp/venus-screen.ppm"})
+        q = urllib.parse.urlencode({"path": remote_tmp})
         status, _, raw = request(host, args.port, token, "GET", f"/file?{q}", timeout=60.0)
         if status != 200:
             sys.exit(f"pull failed (HTTP {status}): {raw.decode('utf-8', 'replace')}")
-        if args.output.lower().endswith(".png"):
-            tmp_ppm = args.output + ".tmp.ppm"
-            with open(tmp_ppm, "wb") as f:
-                f.write(raw)
-            subprocess.check_call(["sips", "-s", "format", "png", tmp_ppm, "--out", args.output], stdout=subprocess.DEVNULL)
-            os.remove(tmp_ppm)
-        else:
-            with open(args.output, "wb") as f:
-                f.write(raw)
-        print(f"Saved screenshot -> {args.output}")
+        with open(args.output, "wb") as f:
+            f.write(raw)
+        print(f"Saved screenshot ({len(raw)} bytes) -> {args.output}")
         return
+
+    if args.cmd in ("tap", "swipe", "home"):
+        if args.cmd == "home":
+            argv = ["/usr/local/bin/venus-tap", "--home"]
+        elif args.cmd == "tap":
+            argv = ["/usr/local/bin/venus-tap", str(args.x), str(args.y), str(args.ms)]
+        else:
+            argv = ["/usr/local/bin/venus-tap", "--swipe", str(args.x1), str(args.y1), str(args.x2), str(args.y2), str(args.ms)]
+        body = ("\n".join(argv) + "\n").encode("utf-8")
+        status, hdrs, data = request(host, args.port, token, "POST", "/exec", body=body, timeout=15.0)
+        sys.stdout.buffer.write(data)
+        sys.exit(0 if status == 200 and int(hdrs.get("x-exit-code", "1")) == 0 else 1)
 
     if args.cmd == "reboot":
         status, _, data = request(host, args.port, token, "POST", "/reboot")

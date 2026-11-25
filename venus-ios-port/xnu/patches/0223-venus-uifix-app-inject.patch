@@ -1,0 +1,66 @@
+From: venus-ios-port <noreply@local>
+Subject: [PATCH 223] venus: inject libvenus-uifix.dylib into .app bundles when present
+
+1. Check for /usr/local/lib/libvenus-uifix.dylib in sweet_files_install()
+   (bsd/dev/sweet_files.c) and set sweet_venus_uifix_ready when present.
+2. In sweet_exec_inject() (bsd/kern/kern_exec.c), when sweet_venus_uifix_ready
+   is true and the executed path contains ".app/", inject
+   DYLD_INSERT_LIBRARIES=/usr/local/lib/libvenus-uifix.dylib.
+   The dylib links only libSystem.B.dylib and activates only when UIKitCore
+   is loaded, fixing iOS 16 portrait keyboard width (480pt vs 414pt template)
+   on venus 1440x3200 @3x so 123 (More-Key) stays on Numbers-And-Punctuation
+   and QWERTY/Pinyin/Emoji keyboards align cleanly without right-edge clipping.
+---
+--- a/bsd/dev/sweet_files.c
++++ b/bsd/dev/sweet_files.c
+@@ -37,6 +37,7 @@
+ 
+ void sweet_files_install(void);
+ bool sweet_venus_boot_ready;
++bool sweet_venus_uifix_ready;
+ int sweet_kernel_mkdir(const char *path, mode_t mode);
+ int unlink1(vfs_context_t ctx, vnode_t start_dvp, user_addr_t path_arg, enum uio_seg segflg, int unlink_flags);
+ 
+@@ -423,6 +424,11 @@
+ 		sweet_venus_boot_ready = true;
+ 		printf("SWEET FILES: libvenus-boot.dylib present; enabling wireless debug launcher for configd\n");
+ 	}
++	if (vnode_lookup("/usr/local/lib/libvenus-uifix.dylib", 0, &bvp, vfs_context_kernel()) == 0) {
++		vnode_put(bvp);
++		sweet_venus_uifix_ready = true;
++		printf("SWEET FILES: libvenus-uifix.dylib present; enabling UIKit keyboard geometry fix for .app bundles\n");
++	}
+ }
+ 
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5578,6 +5578,18 @@
+  * is set. After HackiOS's kern.exec_inject (bsd/kern/kern_exec.c there).
+  */
+ extern bool sweet_venus_boot_ready;
++extern bool sweet_venus_uifix_ready;
++
++static bool
++sweet_path_is_app(const char *path)
++{
++	for (const char *p = path; p[0] && p[1] && p[2] && p[3] && p[4]; p++) {
++		if (p[0] == '.' && p[1] == 'a' && p[2] == 'p' && p[3] == 'p' && p[4] == '/') {
++			return true;
++		}
++	}
++	return false;
++}
+ 
+ static bool
+ sweet_exec_inject(struct image_params *imgp, char *env, size_t size)
+@@ -5616,5 +5628,9 @@
+ 	if (sweet_venus_boot_ready && namelen == 7 && strncmp(name, "configd", 7) == 0) {
+ 		snprintf(env, size, "DYLD_INSERT_LIBRARIES=/usr/local/lib/libvenus-boot.dylib");
+ 		return true;
++	}
++	if (sweet_venus_uifix_ready && sweet_path_is_app(path)) {
++		snprintf(env, size, "DYLD_INSERT_LIBRARIES=/usr/local/lib/libvenus-uifix.dylib");
++		return true;
+ 	}
+ 	return false;
+ }

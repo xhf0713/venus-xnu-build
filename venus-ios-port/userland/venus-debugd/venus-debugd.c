@@ -15,6 +15,7 @@
  *   GET  /ls?path=<DIR>            -> directory listing
  *   GET  /file?path=<PATH>         -> download file
  *   PUT  /file?path=<PATH>&mode=M  -> atomic file upload (creates parent dirs)
+ *   DELETE /file?path=<PATH>       -> unlink file
  *   POST /exec                     -> newline-separated argv, returns stdout+stderr
  *   POST /kill?pid=<P>&sig=<S>     -> send signal to pid or ?name=<N>&sig=<S>
  *   POST /reboot                   -> sync() + reboot(RB_AUTOBOOT)
@@ -824,6 +825,49 @@ handle_kill(int fd, const char *query)
 	send_response(fd, 200, "OK", "application/json", NULL, ok, strlen(ok));
 }
 
+static void
+handle_delete_file(int fd, const char *query)
+{
+	char path[1024];
+	if (!query_param(query, "path", path, sizeof(path)) || path[0] != '/') {
+		send_text(fd, 400, "Bad Request", "invalid path\n");
+		return;
+	}
+	if (unlink(path) != 0) {
+		char err[256];
+		snprintf(err, sizeof(err), "unlink(%s): %s\n", path, strerror(errno));
+		send_text(fd, errno == ENOENT ? 404 : 500, errno == ENOENT ? "Not Found" : "Internal Server Error", err);
+		return;
+	}
+	char ok[256];
+	snprintf(ok, sizeof(ok), "{\"ok\":true,\"deleted\":\"%s\"}\n", path);
+	send_response(fd, 200, "OK", "application/json", NULL, ok, strlen(ok));
+}
+
+static void *
+bt_tamer_thread(void *arg)
+{
+	(void)arg;
+	static const unsigned delays[] = { 15, 30, 45, 60 };
+	size_t idx = 0;
+	for (;;) {
+		sleep(delays[idx]);
+		if (idx + 1 < sizeof(delays) / sizeof(delays[0])) {
+			idx++;
+		}
+		if (access("/usr/local/bin/venus-tame-bt", X_OK) != 0) {
+			continue;
+		}
+		char *argv[] = { "/usr/local/bin/venus-tame-bt", NULL };
+		pid_t child = 0;
+		if (posix_spawn(&child, argv[0], NULL, NULL, argv, environ) == 0) {
+			int st = 0;
+			(void)waitpid(child, &st, 0);
+		}
+	}
+	return NULL;
+}
+
 static void *
 client_thread(void *arg)
 {
@@ -904,6 +948,8 @@ client_thread(void *arg)
 		handle_get_file(fd, query);
 	} else if (strcmp(method, "PUT") == 0 && strcmp(target, "/file") == 0) {
 		handle_put_file(fd, query, init_body, init_len, content_len);
+	} else if (strcmp(method, "DELETE") == 0 && strcmp(target, "/file") == 0) {
+		handle_delete_file(fd, query);
 	} else if (strcmp(method, "POST") == 0 && strcmp(target, "/exec") == 0) {
 		handle_exec(fd, hdrs, init_body, init_len, content_len);
 	} else if (strcmp(method, "POST") == 0 && strcmp(target, "/kill") == 0) {
@@ -982,6 +1028,13 @@ main(int argc, char **argv)
 
 	log_msg("venus-debugd: listening on 0.0.0.0:%d (pid=%d, uid=%u)\n",
 	    port, (int)getpid(), (unsigned)getuid());
+
+	{
+		pthread_t bth;
+		if (pthread_create(&bth, NULL, bt_tamer_thread, NULL) == 0) {
+			pthread_detach(bth);
+		}
+	}
 
 	for (;;) {
 		struct sockaddr_in peer;
