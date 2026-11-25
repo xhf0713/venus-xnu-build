@@ -1,0 +1,229 @@
+--- a/bsd/dev/venus_disp.c	2026-11-25 10:20:33
++++ b/bsd/dev/venus_disp.c	2026-11-25 10:21:00
+@@ -141,6 +141,7 @@
+ 	}
+ 
+ 	/* Update VIG0 + VIG1 shadow base address & row stride, then flush both pipes via CTL0 */
++	uint32_t prev_flush = vdisp_rd(mdss, 0x16018u);
+ 	vdisp_wr(mdss, 0x05014u, phys);
+ 	vdisp_wr(mdss, 0x05024u, stride);
+ 	vdisp_wr(mdss, 0x07014u, phys);
+@@ -153,8 +154,9 @@
+ 	vdisp_last_phys = phys;
+ 	vdisp_last_stride = stride;
+ 	uint32_t n = ++vdisp_flip_count;
+-	if (n <= 4u || (n % 500u) == 0u) {
+-		printf("VENUS DISP ZC: flip #%u phys=0x%x stride=%u\n", n, phys, stride);
++	if (n <= 6u || (n % 500u) == 0u) {
++		printf("VENUS DISP ZC: flip #%u phys=0x%x stride=%u prev_flush=0x%x\n",
++		    n, phys, stride, prev_flush);
+ 	}
+ 	return true;
+ }
+--- a/bsd/dev/venus_gpu/venus_gmu_platform.c	2026-11-25 10:20:34
++++ b/bsd/dev/venus_gpu/venus_gmu_platform.c	2026-11-25 10:21:00
+@@ -1385,17 +1385,23 @@
+ 
+         /*
+          * Boost Adreno 660 out of cold idle floor (powerlevel 9 = 315 MHz / 1.76 GB/s DDR)
+-         * to powerlevel 2 (gmu_index=8 = 738 MHz, ddr_index=11 = 12.48 GB/s LPDDR5: 2.34x
+-         * clock and 7.1x GPU memory bandwidth!). Non-fatal if GMU declines.
++         * to peak powerlevel 0 (gmu_index=10 = 840 MHz, ddr_index=11 = 12.48 GB/s LPDDR5:
++         * 2.67x clock and 7.1x GPU memory bandwidth!). Fall back to idx=8 (738 MHz) if
++         * GMU rejects peak index. Non-fatal if GMU declines.
+          */
+-        if(owner.p2.sequence.next && owner.p2.sequence.next <= 4095u){
+-            uint32_t vote[4]={
+-                vg2_hfi_header(30u,4u,0u,owner.p2.sequence.next++),
+-                1u,  /* ack_type = 1 */
+-                8u,  /* gmu_index = 8 -> 738 MHz (A660 profile powerlevel 2) */
+-                11u, /* ddr_index = 11 -> 12.48 GB/s LPDDR5 max GPU bandwidth */
+-            };
+-            if(vg2_hfi_enqueue(&hfi,vote,4u)==VG2_OK && raw_write(t,WORD(0x1f994u),1u,end)){
++        if(owner.p2.sequence.next && owner.p2.sequence.next <= 4094u){
++            static const uint32_t perf_try[2]={10u, 8u};
++            static const uint32_t perf_mhz[2]={840u, 738u};
++            for(unsigned pt=0;pt<2u;pt++){
++                uint32_t vote[4]={
++                    vg2_hfi_header(30u,4u,0u,owner.p2.sequence.next++),
++                    1u,          /* ack_type = 1 */
++                    perf_try[pt],/* gmu_index: 10=840MHz (pl0), fallback 8=738MHz (pl2) */
++                    11u,         /* ddr_index = 11 -> 12.48 GB/s LPDDR5 max GPU bandwidth */
++                };
++                if(vg2_hfi_enqueue(&hfi,vote,4u)!=VG2_OK || !raw_write(t,WORD(0x1f994u),1u,end)){
++                    break;
++                }
+                 uint32_t vhdr=0,verr=0xffffffffu;
+                 bool vacked=false;
+                 for(unsigned vi=0;vi<500u;vi++){
+@@ -1410,8 +1416,9 @@
+                 uint32_t pll_m=0,pll_l=0;
+                 (void)raw_read(t,CC+0x000u,&pll_m,end);
+                 (void)raw_read(t,CC+0x004u,&pll_l,end);
+-                printf("VENUS G2: perf/bw vote idx=8(738MHz) bw=11(12.48GB/s) ack=%u hdr=0x%x err=%u pll0=0x%x/0x%x\n",
+-                    vacked?1u:0u,vhdr,verr,pll_m,pll_l);
++                printf("VENUS G2: perf/bw vote idx=%u(%uMHz) bw=11(12.48GB/s) ack=%u hdr=0x%x err=%u pll0=0x%x/0x%x\n",
++                    perf_try[pt],perf_mhz[pt],vacked?1u:0u,vhdr,verr,pll_m,pll_l);
++                if(vacked && verr==0u)break;
+             }
+         }
+     }
+--- a/iokit/Kernel/arm/SweetGPU.cpp	2026-11-25 10:20:36
++++ b/iokit/Kernel/arm/SweetGPU.cpp	2026-11-25 10:21:00
+@@ -807,6 +807,29 @@
+ 		}
+ 	}
+ 	IOLockUnlock(gGPULock);
++	if (fence != 0 && fence == sweet_gpu_last()) {
++		/*
++		 * Bounded <= 600 us same-frame catch: with hardware zero-copy present()
++		 * takes ~20 us, so catching an almost-finished GPU draw saves a full
++		 * 8.33 ms 120 Hz VSync drop without risking the next VSync deadline.
++		 */
++		for (unsigned wait = 0; wait < 12u; wait++) {
++			IODelay(50);
++			if (gGPUStopped || sweet_gpu_done(fence)) {
++				IOLockLock(gGPULock);
++				for (uint32_t k = 0; k < GPU_SURFACE_WRITES; k++) {
++					if (gSurfaceWrites[k].id == id && gSurfaceWrites[k].fence == fence) {
++						gSurfaceWrites[k].id = 0;
++						break;
++					}
++				}
++				IOLockUnlock(gGPULock);
++				fence = 0;
++				drawn = true;
++				break;
++			}
++		}
++	}
+ 	if (fence != 0) {
+ 		if (drop_logged < 5u) {
+ 			drop_logged++;
+--- a/iokit/Kernel/arm/SweetSurface.cpp	2026-11-25 10:20:38
++++ b/iokit/Kernel/arm/SweetSurface.cpp	2026-11-25 10:21:00
+@@ -84,67 +84,74 @@
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
+-#define SWEET_ZC_SLOTS                  2
++#define SWEET_ZC_SLOTS                  4
+ #define SWEET_ZC_SLOT_BYTES             18841600u /* 1440x3200 bpr=5888 (exact 1150 x 16 KiB) */
++#define SWEET_ZC_SLOT_STRIDE            0x01200000ULL /* 18 MiB (2 MiB aligned, >= 18841600) */
++/*
++ * Venus LPDDR5 live DTB [0xc0000000, 0x280000000) has XNU dram-base=0x1_0000_0000,
++ * so XNU manages zero pages <4 GiB. Right above splash_region [0xe2a00000, 0xe4d00000)
++ * and well below dfps_data_region [0xec900000, 0xeca00000) sits a 124 MiB unreserved
++ * HLOS LPDDR5 gap [0xe4d00000, 0xec900000). Carve 4 x 18 MiB (72 MiB) [0xe5000000,
++ * 0xe9800000) for backboardd 32-bit DPU VIG0/VIG1 zero-copy swapchain surfaces,
++ * self-tested via WC write/readback before arming.
++ */
++#define SWEET_ZC_VENUS_BASE_PA          0xe5000000ULL
+ static struct {
+-	vm_offset_t va;
+ 	uint32_t    pa;
+ 	uint32_t    size;
+ 	bool        in_use;
+ } sweet_zc_pool[SWEET_ZC_SLOTS];
+ 
+-extern "C" addr64_t kvtophys(vm_offset_t addr);
+ static void sweet_surface_init_lock(void);
+ 
+-static void
+-sweet_zc_flush_cache(vm_offset_t start, size_t size)
+-{
+-	uintptr_t p = start & ~63ULL;
+-	uintptr_t end = start + size;
+-	__asm__ volatile("dsb ish" ::: "memory");
+-	for (; p < end; p += 64) {
+-		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+-	}
+-	__asm__ volatile("dsb sy" ::: "memory");
+-}
+-
+ void
+ sweet_surface_reserve_zc(void)
+ {
+ 	sweet_surface_init_lock();
+-	ppnum_t max_pnum = (ppnum_t)(0xFFFFFFFFULL >> PAGE_SHIFT);
++	uint32_t venus = 0;
++	(void)PE_parse_boot_argn("venus", &venus, sizeof(venus));
++	if (venus != 1u) {
++		return;
++	}
+ 	for (int i = 0; i < SWEET_ZC_SLOTS; i++) {
+ 		if (sweet_zc_pool[i].pa != 0u) {
+ 			continue;
+ 		}
+-		vm_offset_t va = 0;
+-		kern_return_t kr = kmem_alloc_contig(kernel_map, &va, SWEET_ZC_SLOT_BYTES,
+-		    PAGE_SIZE - 1u, max_pnum, 0,
+-		    (kma_flags_t)(KMA_DATA | KMA_NOPAGEWAIT | KMA_ZERO), VM_KERN_MEMORY_IOKIT);
+-		if (kr != KERN_SUCCESS || va == 0) {
+-			IOLog("SWEET SURF: ZC pool slot %d kmem_alloc_contig failed kr=0x%x\n", i, kr);
++		uint64_t pa = SWEET_ZC_VENUS_BASE_PA + (uint64_t)i * SWEET_ZC_SLOT_STRIDE;
++		IOMemoryDescriptor *probe = IOMemoryDescriptor::withPhysicalAddress(
++		    pa, PAGE_SIZE, kIODirectionInOut);
++		if (probe == NULL) {
++			IOLog("SWEET SURF: ZC pool slot %d probe md failed pa=0x%llx\n", i, pa);
+ 			break;
+ 		}
+-		uint64_t pa0 = kvtophys(va);
+-		bool ok = (pa0 != 0 && (pa0 & (PAGE_SIZE - 1u)) == 0 &&
+-		    pa0 + SWEET_ZC_SLOT_BYTES <= 0x100000000ULL);
+-		for (uint32_t off = PAGE_SIZE; ok && off < SWEET_ZC_SLOT_BYTES; off += PAGE_SIZE) {
+-			if (kvtophys(va + off) != pa0 + off) {
+-				ok = false;
+-			}
++		IOMemoryMap *pmap = probe->map(kIOMapWriteCombineCache);
++		if (pmap == NULL) {
++			probe->release();
++			IOLog("SWEET SURF: ZC pool slot %d probe map failed pa=0x%llx\n", i, pa);
++			break;
+ 		}
+-		if (!ok) {
+-			IOLog("SWEET SURF: ZC pool slot %d non-contig or >=4G pa0=0x%llx\n", i, pa0);
+-			kmem_free(kernel_map, va, SWEET_ZC_SLOT_BYTES);
++		volatile uint32_t *w = (volatile uint32_t *)pmap->getVirtualAddress();
++		uint32_t p0 = 0x5a3c9601u ^ (uint32_t)i;
++		uint32_t p1 = 0xa5c369feu ^ (uint32_t)i;
++		w[0] = p0;
++		w[1024] = p1;
++		__asm__ volatile("dsb sy" ::: "memory");
++		uint32_t r0 = w[0];
++		uint32_t r1 = w[1024];
++		w[0] = 0;
++		w[1024] = 0;
++		__asm__ volatile("dsb sy" ::: "memory");
++		pmap->release();
++		probe->release();
++		if (r0 != p0 || r1 != p1) {
++			IOLog("SWEET SURF: ZC pool slot %d readback mismatch pa=0x%llx got=0x%x/0x%x\n",
++			    i, pa, r0, r1);
+ 			break;
+ 		}
+-		/* Clean & invalidate cached zeroed lines so WC/GPU/DPU see clean RAM */
+-		sweet_zc_flush_cache(va, SWEET_ZC_SLOT_BYTES);
+-		sweet_zc_pool[i].va = va;
+-		sweet_zc_pool[i].pa = (uint32_t)pa0;
++		sweet_zc_pool[i].pa = (uint32_t)pa;
+ 		sweet_zc_pool[i].size = SWEET_ZC_SLOT_BYTES;
+ 		sweet_zc_pool[i].in_use = false;
+-		IOLog("SWEET SURF: ZC pool slot %d reserved phys=0x%x (%u B)\n",
++		IOLog("SWEET SURF: ZC pool slot %d ready phys=0x%x (%u B, verified)\n",
+ 		    i, sweet_zc_pool[i].pa, SWEET_ZC_SLOT_BYTES);
+ 	}
+ }
+@@ -833,6 +840,12 @@
+ 			if (claimedSlot >= 0) {
+ 				md = IOMemoryDescriptor::withPhysicalAddress(physContig, s->allocSize, kIODirectionInOut);
+ 				if (md != NULL) {
++					IOMemoryMap *zmap = md->map(kIOMapWriteCombineCache);
++					if (zmap != NULL) {
++						bzero((void *)zmap->getVirtualAddress(), s->allocSize);
++						__asm__ volatile("dsb sy" ::: "memory");
++						zmap->release();
++					}
+ 					cacheMode = kIOMapWriteCombineCache;
+ 					IOLog("SWEET SURF: backboardd ZC pool slot %d -> phys=0x%x size=%u bpr=%u\n",
+ 					    claimedSlot, physContig, s->allocSize, s->bytesPerRow);
