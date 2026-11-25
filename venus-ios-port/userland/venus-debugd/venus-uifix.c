@@ -1,21 +1,27 @@
 /*
- * libvenus-uifix.dylib: fixes iOS 16 portrait keyboard geometry on wide-screen
- * Xiaomi Mi 11 venus (1440x3200 @3x = 480pt > Apple's 414pt PortraitTruffle
- * keyboard template width).
+ * libvenus-uifix.dylib: runtime UIKit / CoreImage fixes for Xiaomi Mi 11 venus
+ * (1440x3200 @3x = 480pt portrait, no AGX EAGL GPU in app processes).
  *
- * Without this fix:
- *  1. +[UIKeyboardLayoutStar keyboardSizeForInputMode:screenTraits:keyboardType:]
- *     returns width=414pt while the stretched keyplane is 480pt wide, shifting
- *     QWERTY/Pinyin/Emoji keyboards right by +33pt (+99px) and clipping p /
- *     Backspace / Return off the right edge.
- *  2. Tapping 123 (More-Key) calls setKeyplaneName:@"numbers-and-punctuation",
- *     which notifies _didChangeKeyplaneWithContext: with sizeDidChange=YES
- *     (480 != 414), triggering -[UIKeyboardImpl setFrame:] -> updateLayout ->
- *     setToInitialKeyplane, immediately resetting back to alphabetic letters on
- *     the same microsecond.
+ * Fix 1 (UIKitCore keyboard geometry):
+ *   +[UIKeyboardLayoutStar keyboardSizeForInputMode:screenTraits:keyboardType:]
+ *   returns Apple's hardcoded 414pt PortraitTruffle width even though venus is
+ *   480pt wide. That shifts QWERTY/Pinyin/Emoji right by +33pt (+99px) and
+ *   causes tapping 123 (More-Key) to emit sizeDidChange=YES (480 != 414) ->
+ *   -[UIKeyboardImpl setFrame:] -> updateLayout -> setToInitialKeyplane,
+ *   immediately resetting Numbers-And-Punctuation back to alphabetic.
+ *   We return screenTraits.keyboardWidth (480pt) for portrait iPhone while
+ *   preserving landscape safe-area width (662pt).
  *
- * Links ONLY /usr/lib/libSystem.B.dylib (zero UIKit/ObjC link dependencies) and
- * activates only when UIKitCore is loaded in the process.
+ * Fix 2 (CoreImage null-EAGL crash guard):
+ *   On venus only backboardd has libsweet-gl.dylib; other .app processes have
+ *   no EAGL/Metal driver so +[CIContext internalGLContextWithOptions:] builds
+ *   a CI::GLContext with a zeroed GL dispatch table and immediately SIGSEGVs
+ *   jumping to NULL at glDisable(GL_DEPTH_TEST) (e.g. SpringBoard's
+ *   [CUIShapeEffectStack sharedCIContext]). Returning NULL from
+ *   internalGLContextWithOptions: when no EAGL driver is loaded prevents the
+ *   SIGSEGV cleanly.
+ *
+ * Links ONLY /usr/lib/libSystem.B.dylib (zero UIKit/CoreImage/ObjC link deps).
  */
 #include <CoreGraphics/CGGeometry.h>
 #include <dlfcn.h>
@@ -40,7 +46,8 @@ static void *g_sel_idiom = NULL;
 static void *g_sel_isFloating = NULL;
 static void *g_sel_isMinor = NULL;
 static void *g_msgSend = NULL;
-static volatile int g_hooked = 0;
+static volatile int g_uikit_hooked = 0;
+static volatile int g_ci_hooked = 0;
 
 static CGSize
 venus_keyboardSizeForInputMode(void *self, void *cmd, void *mode, void *traits, long kbType)
@@ -60,13 +67,19 @@ venus_keyboardSizeForInputMode(void *self, void *cmd, void *mode, void *traits, 
 	return sz;
 }
 
-static void
-try_hook_uikit(void)
+static void *
+venus_internalGLContextWithOptions(void *self, void *cmd, void *opts)
 {
-	if (g_hooked) return;
-	if (!dlopen("/System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore", RTLD_NOLOAD)) {
-		return;
-	}
+	(void)self;
+	(void)cmd;
+	(void)opts;
+	return NULL;
+}
+
+static void
+try_hooks(void)
+{
+	if (g_uikit_hooked && g_ci_hooked) return;
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOLOAD);
 	if (!objc) return;
 
@@ -80,20 +93,37 @@ try_hook_uikit(void)
 		return;
 	}
 
-	void *cls = fn_getClass("UIKeyboardLayoutStar");
-	if (!cls) return;
-	void *sel = fn_sel("keyboardSizeForInputMode:screenTraits:keyboardType:");
-	void *m = fn_getCM(cls, sel);
-	if (!m) return;
+	if (!g_uikit_hooked &&
+	    dlopen("/System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore", RTLD_NOLOAD)) {
+		void *cls = fn_getClass("UIKeyboardLayoutStar");
+		if (cls) {
+			void *sel = fn_sel("keyboardSizeForInputMode:screenTraits:keyboardType:");
+			void *m = fn_getCM(cls, sel);
+			if (m) {
+				g_sel_keyboardWidth = fn_sel("keyboardWidth");
+				g_sel_idiom = fn_sel("idiom");
+				g_sel_isFloating = fn_sel("isFloating");
+				g_sel_isMinor = fn_sel("isKeyboardMinorEdgeWidth");
+				g_msgSend = fn_msgSend;
+				g_orig_kbSize = (kbSize_imp_t)fn_getIMP(m);
+				fn_setIMP(m, (void *)venus_keyboardSizeForInputMode);
+				g_uikit_hooked = 1;
+			}
+		}
+	}
 
-	g_sel_keyboardWidth = fn_sel("keyboardWidth");
-	g_sel_idiom = fn_sel("idiom");
-	g_sel_isFloating = fn_sel("isFloating");
-	g_sel_isMinor = fn_sel("isKeyboardMinorEdgeWidth");
-	g_msgSend = fn_msgSend;
-	g_orig_kbSize = (kbSize_imp_t)fn_getIMP(m);
-	fn_setIMP(m, (void *)venus_keyboardSizeForInputMode);
-	g_hooked = 1;
+	if (!g_ci_hooked &&
+	    dlopen("/System/Library/Frameworks/CoreImage.framework/CoreImage", RTLD_NOLOAD)) {
+		void *cls = fn_getClass("CIContext");
+		if (cls) {
+			void *sel = fn_sel("internalGLContextWithOptions:");
+			void *m = fn_getCM(cls, sel);
+			if (m) {
+				fn_setIMP(m, (void *)venus_internalGLContextWithOptions);
+				g_ci_hooked = 1;
+			}
+		}
+	}
 }
 
 static void
@@ -101,8 +131,8 @@ on_image_added(const struct mach_header *mh, intptr_t slide)
 {
 	(void)mh;
 	(void)slide;
-	if (!g_hooked) {
-		try_hook_uikit();
+	if (!g_uikit_hooked || !g_ci_hooked) {
+		try_hooks();
 	}
 }
 
@@ -110,8 +140,8 @@ __attribute__((constructor))
 static void
 venus_uifix_init(void)
 {
-	try_hook_uikit();
-	if (!g_hooked) {
+	try_hooks();
+	if (!g_uikit_hooked || !g_ci_hooked) {
 		_dyld_register_func_for_add_image(on_image_added);
 	}
 }
