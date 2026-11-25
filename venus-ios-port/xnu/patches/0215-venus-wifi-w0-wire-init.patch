@@ -1,0 +1,72 @@
+--- a/bsd/dev/sweet_wifi.c
++++ b/bsd/dev/sweet_wifi.c
+@@ -78,6 +78,7 @@
+ extern void SweetNetworkStackStart(void);       /* iokit/Kernel/arm/SweetNetworkStack.cpp (0129) */
+ extern void SweetIOKitDaemonStandIn(void);      /* ... (0131) */
+ void sweet_wifi_init(void);
++void venus_wifi_init(void);
+ const uint8_t *sweet_wifi_file(const char *name, unsigned int *size);
+ void *sweet_wifi_memory_at(size_t size, uint64_t iova);
+ void sweet_wifi_clean(const void *memory, size_t size);
+@@ -1876,4 +1877,28 @@
+ 		printf("SWEET WIFI: kernel_thread_start failed\n");
+ 	}
+ }
++
++void
++venus_wifi_init(void)
++{
++	thread_t thread;
++	(void)PE_parse_boot_argn("sweetwifi", &wifi_steps, sizeof(wifi_steps));
++	(void)PE_parse_boot_argn("sweetwifidelay", &wifi_delay, sizeof(wifi_delay));
++	(void)PE_parse_boot_argn("sweetwifipoll", &wifi_poll_ms, sizeof(wifi_poll_ms));
++	if (!wifi_steps) {
++		return;
++	}
++	if (wifi_steps > 12) {
++		wifi_steps = 12;
++	}
++	if (wifi_poll_ms < 1000 || wifi_poll_ms > 60000) {
++		wifi_poll_ms = 5000;
++	}
++	printf("VENUS WIFI: scheduling worker (sweetwifi=%u delay=%us)\n", wifi_steps, wifi_delay);
++	if (kernel_thread_start(wifi_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("VENUS WIFI: kernel_thread_start failed\n");
++	}
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -58,11 +58,13 @@
+ extern void venus_gmu_readonly_init(void);
+ extern void venus_gmu_worker_init(void);
+ extern void venus_bootstrap_init(void);
++extern void venus_disp_init(void);
+ extern void venus_cpufreq_init(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_cpufreq_init(void);
+ extern void sweet_gpu_init(void);
+ extern void sweet_wifi_init(void);
++extern void venus_wifi_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -742,6 +744,8 @@
+ 	if (venus) {
+ 		printf("SWEET VENUS: Apollo-specific drivers disabled (venus=1)\n");
+ 		venus_bootstrap_init();
++		/* Default-off read-only SM8350 DPU/DSI live pipeline diagnostic. */
++		venus_disp_init();
+ 		/* Explicit, one-shot EPSS domain0 candidate; remains off by default. */
+ 		venus_cpufreq_init();
+ 		/* Independent, opt-in ST producer; never calls Apollo touch. */
+@@ -751,6 +755,7 @@
+ 		venus_gpu_resources_init();
+ 		venus_gmu_readonly_init();
+ 		venus_gmu_worker_init();
++		venus_wifi_init();
+ 	} else {
+ 		/* CPU clock first: firmware leaves the cores slow (Apollo). */
+ 		sweet_cpufreq_init();
