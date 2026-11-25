@@ -1,0 +1,185 @@
+--- a/bsd/dev/sweet_wifi.c
++++ b/bsd/dev/sweet_wifi.c
+@@ -1343,11 +1343,182 @@
+ 	lck_mtx_unlock(&wifi_mhi_lock);
+ 	printf("SWEET WIFI: firmware steps up to %u: errno %d, execution environment %#x\n", steps, error, ee);
+ 	return error;
++}
++
++static bool
++venus_wifi_is_venus(void)
++{
++	unsigned v = 0;
++	(void)PE_parse_boot_argn("venus", &v, sizeof(v));
++	return v != 0;
++}
++
++static uint32_t
++venus_db32(vm_offset_t base, uint32_t off)
++{
++	return wifi_rd(base + (off & ~3u));
++}
++
++static uint16_t
++venus_db16(vm_offset_t base, uint32_t off)
++{
++	return (uint16_t)(venus_db32(base, off) >> (8u * (off & 3u)));
++}
++
++static uint8_t
++venus_db8(vm_offset_t base, uint32_t off)
++{
++	return (uint8_t)(venus_db32(base, off) >> (8u * (off & 3u)));
+ }
+ 
++static bool
++venus_cmddb_interesting(const char *name)
++{
++	static const char *const exact[] = {
++		"smpe2", "smpb11", "smpb10", "smpc1", "smpb12",
++		"ldoe7", "ldob5", "ldob6", "cx.lvl", "mx.lvl",
++	};
++	for (unsigned i = 0; i < sizeof(exact) / sizeof(exact[0]); i++) {
++		if (strcmp(name, exact[i]) == 0) {
++			return true;
++		}
++	}
++	/* Also capture RPMh clock resources (e.g. lnbbclk*, rfclk*, xo*) for PCIe0 ref_clk_src. */
++	for (unsigned i = 0; name[i]; i++) {
++		if (name[i] == 'c' && name[i + 1] == 'l' && name[i + 2] == 'k') {
++			return true;
++		}
++		if (name[i] == 'x' && name[i + 1] == 'o') {
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++venus_wifi_w0_cmddb_survey(void)
++{
++	const uint32_t db_pa = 0x80860000u, db_size = 0x20000u, hdr_sz = 144u, ent_sz = 24u;
++	vm_offset_t db = ml_io_map_unmappable(db_pa, db_size, VM_WIMG_IO);
++	if (!db) {
++		printf("VENUS WIFI W0: cannot map cmd-db @%#x\n", db_pa);
++		return;
++	}
++	uint32_t ver = venus_db32(db, 0), magic = venus_db32(db, 4), flags = venus_db32(db, 140);
++	printf("VENUS WIFI W0: cmd-db ver=%#x magic=%#x flags=%#x\n", ver, magic, flags);
++	if (ver != 1u || magic != 0x0c0330dbu) {
++		printf("VENUS WIFI W0: unexpected cmd-db header; skipping scan\n");
++		return;
++	}
++	for (unsigned s = 0; s < 8u; s++) {
++		uint32_t h = 8u + 16u * s;
++		unsigned slave = venus_db16(db, h);
++		if (!slave) {
++			continue;
++		}
++		uint32_t entries = hdr_sz + venus_db16(db, h + 2u);
++		uint32_t aux = hdr_sz + venus_db16(db, h + 4u);
++		unsigned count = venus_db16(db, h + 6u);
++		unsigned aux_ver = venus_db16(db, h + 8u);
++		printf("VENUS WIFI W0: cmd-db hdr[%u] slave=%u count=%u aux_ver=%#x\n",
++		    s, slave, count, aux_ver);
++		if (slave < 3u || slave > 5u || (entries & 3u) ||
++		    entries > db_size || count * ent_sz > db_size - entries || aux > db_size) {
++			printf("VENUS WIFI W0: malformed cmd-db header %u\n", s);
++			continue;
++		}
++		for (unsigned j = 0; j < count; j++) {
++			uint32_t e = entries + j * ent_sz;
++			uint32_t w0 = venus_db32(db, e), w1 = venus_db32(db, e + 4u);
++			char name[9];
++			for (unsigned k = 0; k < 4u; k++) {
++				name[k] = (char)((w0 >> (8u * k)) & 0xffu);
++				name[4u + k] = (char)((w1 >> (8u * k)) & 0xffu);
++			}
++			name[8] = '\0';
++			if (!venus_cmddb_interesting(name)) {
++				continue;
++			}
++			uint32_t p0 = venus_db32(db, e + 8u);
++			uint32_t p1 = venus_db32(db, e + 12u);
++			uint32_t addr = venus_db32(db, e + 16u);
++			unsigned alen = venus_db16(db, e + 20u);
++			uint32_t aoff = aux + venus_db16(db, e + 22u);
++			uint32_t ab0 = 0, ab1 = 0;
++			if (alen > 0 && aoff <= db_size && alen <= db_size - aoff) {
++				for (unsigned k = 0; k < alen && k < 4u; k++) {
++					ab0 |= (uint32_t)venus_db8(db, aoff + k) << (8u * k);
++				}
++				for (unsigned k = 4u; k < alen && k < 8u; k++) {
++					ab1 |= (uint32_t)venus_db8(db, aoff + k) << (8u * (k - 4u));
++				}
++			}
++			printf("VENUS WIFI W0: cmd-db %-8s slave=%u addr=%#x prio=%#x:%#x aux[%u]=%#x:%#x\n",
++			    name, slave, addr, p0, p1, alen, ab0, ab1);
++		}
++	}
++}
++
+ static int
++venus_wifi_w0_run(unsigned steps)
++{
++	if (steps >= 2u) {
++		printf("VENUS WIFI W0: refusing sweetwifi=%u (only read-only step 1 is enabled in W0)\n", steps);
++		return ENOTSUP;
++	}
++	vm_offset_t gcc = ml_io_map_unmappable(0x00100000u, 0xa0000u, VM_WIMG_IO);
++	vm_offset_t tlmm = ml_io_map_unmappable(0x0f100000u, 0x100000u, VM_WIMG_IO);
++	if (!gcc || !tlmm) {
++		printf("VENUS WIFI W0: cannot map GCC (%#lx) or TLMM (%#lx)\n", (unsigned long)gcc, (unsigned long)tlmm);
++		return ENOMEM;
++	}
++	static const struct { const char *name; uint32_t offset; } clocks[] = {
++		{ "apcs_en0", 0x52000 },         { "apcs_en2", 0x52008 },
++		{ "pcie0_bcr", 0x6b000 },        { "pcie0_gdsc", 0x6b004 },
++		{ "pcie0_slv_q2a", 0x6b010 },    { "pcie0_slv_axi", 0x6b014 },
++		{ "pcie0_mstr_axi", 0x6b01c },   { "pcie0_cfg_ahb", 0x6b024 },
++		{ "pcie0_aux", 0x6b028 },        { "pcie0_pipe", 0x6b030 },
++		{ "pcie0_phy_rchng", 0x6b038 },  { "pcie0_phy_rchng_cmd", 0x6b03c },
++		{ "pcie0_pipe_mux", 0x6b054 },   { "pcie0_aux_cmd", 0x6b058 },
++		{ "aggre_noc_pcie0", 0x6b080 },  { "pcie0_phy_bcr", 0x6c01c },
++		{ "pcie0_clkref_en", 0x8c004 },  { "ddrss_sf_tbu", 0x8d080 },
++		{ "aggre_noc_pcie1", 0x8d084 },  { "aggre_noc_pcie_tbu", 0x9000c },
++	};
++	static const struct { const char *name; uint32_t pin; } pins[] = {
++		{ "wlan_en", 64 },       { "bt_en", 65 },
++		{ "pcie0_perst", 94 },   { "pcie0_clkreq", 95 },
++		{ "pcie0_wake", 96 },    { "wlan_sw_ctrl", 153 },
++	};
++	printf("VENUS WIFI W0: SM8350/QCA6490 read-only survey (GCC + TLMM + cmd-db + apps-smmu)\n");
++	for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); i++) {
++		printf("VENUS WIFI W0: GCC %-18s (%#x) = %#x\n", clocks[i].name,
++		    0x00100000u + clocks[i].offset, wifi_rd(gcc + clocks[i].offset));
++	}
++	for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
++		uint32_t off = pins[i].pin * 0x1000u;
++		printf("VENUS WIFI W0: GPIO%-3u %-12s (%#x) cfg=%#x io=%#x\n",
++		    pins[i].pin, pins[i].name, 0x0f100000u + off,
++		    wifi_rd(tlmm + off), wifi_rd(tlmm + off + 4u));
++	}
++	venus_wifi_w0_cmddb_survey();
++	printf("VENUS WIFI W0: probing apps-smmu @%#x (read-only)\n", SMMU_PA);
++	smmu_survey();
++	if (rs.base) {
++		bool found = smmu_find();
++		printf("VENUS WIFI W0: apps-smmu free slot=%s (match=%u ctx=%u)\n",
++		    found ? "yes" : "no", rs.match, rs.context);
++		rs.found = false;
++	}
++	printf("VENUS WIFI W0: read-only survey complete\n");
++	return 0;
++}
++
++static int
+ wifi_run(unsigned steps)
+ {
++	if (venus_wifi_is_venus()) {
++		return venus_wifi_w0_run(steps);
++	}
+ 	if (!wifi_map_regions()) {
+ 		return ENOMEM;
+ 	}
