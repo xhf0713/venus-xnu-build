@@ -1,0 +1,241 @@
+--- a/bsd/dev/sweet_gpu.c	2026-11-25 11:30:17
++++ b/bsd/dev/sweet_gpu.c	2026-11-25 11:30:17
+@@ -1066,6 +1066,7 @@
+ void sweet_gpu_mapped(void);
+ void sweet_gpu_unmap(uint64_t address, uint64_t size);
+ void sweet_gpu_to_memory(void *start, uint64_t size);
++void sweet_gpu_clean_only(void *start, uint64_t size);
+ uint32_t sweet_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+ bool sweet_gpu_done(uint32_t fence);
+ uint32_t sweet_gpu_last(void);
+@@ -1225,6 +1226,17 @@
+ 	for (uint64_t o = 0; o < size; o += 4096u)
+ 		gpu_unmap(&core_space, address + o);
+ 	gpu_smmu_refresh(kept.smmu, kept.pg, kept.npg, kept.cb, &core_space);
++}
++
++/* Clean CPU cache lines to PoC for GPU reads without evicting CPU L1/L2/L3 (caller issues barrier). */
++void
++sweet_gpu_clean_only(void *start, uint64_t size)
++{
++	if (start != NULL && size != 0) {
++		vm_offset_t s = (vm_offset_t)start;
++		for (vm_offset_t line = s & ~(vm_offset_t)63; line < s + size; line += 64)
++			__asm__ volatile("dc cvac, %0" : : "r"(line) : "memory");
++	}
+ }
+ 
+ /* Memory the core and a program share, out of this processor's cache (NULL, 0: a barrier only). */
+--- a/bsd/dev/venus_disp.c	2026-11-25 11:30:18
++++ b/bsd/dev/venus_disp.c	2026-11-25 11:30:18
+@@ -105,8 +105,9 @@
+ /*
+  * Hardware TE phase-lock helper for AppleCLCD::vsyncFired().
+  * Reads INTF_1 TEAR1_LINE_COUNT (0x362b0, 0..3200 lines per 120 Hz TE period)
+- * and returns microseconds until ~200 us past the next real Samsung E4 TE edge.
+- * Returns 0 when DPU live mapping is not armed (caller falls back to software timer).
++ * and returns microseconds until ~1.2 ms BEFORE the next real Samsung E4 TE edge
++ * (line ~2740) so finished GPU frames flip immediately before TE (~1.2 ms display
++ * latency instead of waiting a full extra 7.1 ms frame!).
+  */
+ uint32_t
+ venus_disp_te_next_us(uint32_t period_us, uint32_t *fcnt_out)
+@@ -123,10 +124,11 @@
+ 	if (line > 3200u) {
+ 		line = 3200u;
+ 	}
+-	uint32_t rem_us = ((3200u - line) * period_us) / 3200u;
+-	/* Target +200 us after TE edge; if we just fired near TE, aim for the NEXT TE */
+-	uint32_t target_us = rem_us + 200u;
+-	if (target_us < (period_us / 4u)) {
++	/* Target line 2740 (~1.2 ms before TE edge at line 3200/0). */
++	uint32_t target_line = 2740u;
++	uint32_t delta_lines = (line < target_line) ? (target_line - line) : (3200u - line + target_line);
++	uint32_t target_us = (delta_lines * period_us) / 3200u;
++	if (target_us < (period_us / 3u)) {
+ 		target_us += period_us;
+ 	}
+ 	return target_us;
+--- a/bsd/dev/venus_gpu/venus_gpu_g2.c	2026-11-25 11:30:20
++++ b/bsd/dev/venus_gpu/venus_gpu_g2.c	2026-11-25 11:30:20
+@@ -258,8 +258,10 @@
+     uint64_t *l3 = l2 ? g2_next_table(sp, &l2[(va >> 21) & 0x1ffu]) : NULL;
+     if (!l3)
+         return false;
+-    l3[(va >> 12) & 0x1ffu] = pa | attrs | G2_PTE_PAGE;
+-    g2_to_memory((vm_offset_t)&l3[(va >> 12) & 0x1ffu], sizeof(uint64_t));
++    uint64_t *pte = &l3[(va >> 12) & 0x1ffu];
++    *pte = pa | attrs | G2_PTE_PAGE;
++    /* Clean PTE cache line without per-page dsb sy; g2_ext_tlb() issues one dsb sy before TLB flush. */
++    __asm__ volatile("dc cvac, %0" : : "r"((vm_offset_t)pte & ~(vm_offset_t)63) : "memory");
+     return true;
+ }
+ 
+@@ -273,8 +275,9 @@
+     uint64_t e2 = l2 ? l2[(va >> 21) & 0x1ffu] : 0ull;
+     uint64_t *l3 = (e2 & 1ull) ? g2_find_table(sp, e2 & G2_PTE_ADDRESS) : NULL;
+     if (l3) {
+-        l3[(va >> 12) & 0x1ffu] = 0ull;
+-        g2_to_memory((vm_offset_t)&l3[(va >> 12) & 0x1ffu], sizeof(uint64_t));
++        uint64_t *pte = &l3[(va >> 12) & 0x1ffu];
++        *pte = 0ull;
++        __asm__ volatile("dc cvac, %0" : : "r"((vm_offset_t)pte & ~(vm_offset_t)63) : "memory");
+     }
+ }
+ 
+@@ -352,6 +355,7 @@
+ static void
+ g2_ext_tlb(void)
+ {
++    __asm__ volatile("dsb sy" ::: "memory");
+     if (g2_kept_smmu)
+         g2_smmu_tlb_flush(g2_kept_smmu, g2_kept_cb1_off);
+ }
+--- a/iokit/Kernel/arm/SweetGPU.cpp	2026-11-25 11:30:21
++++ b/iokit/Kernel/arm/SweetGPU.cpp	2026-11-25 11:30:21
+@@ -58,6 +58,7 @@
+ void sweet_gpu_mapped(void);
+ void sweet_gpu_unmap(uint64_t address, uint64_t size);
+ void sweet_gpu_to_memory(void *start, uint64_t size);
++void sweet_gpu_clean_only(void *start, uint64_t size);
+ uint32_t sweet_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+ bool sweet_gpu_done(uint32_t fence);
+ uint32_t sweet_gpu_last(void);
+@@ -170,8 +171,9 @@
+ #define GPU_PUSH_AGAIN_MS       200             /* fallback cache push only for tiny (<256 KiB) mutable surfaces */
+ #define GPU_SURFACE_WRITES      32              /* surfaces whose last GPU write the display may still wait for */
+ #define GPU_BO_CACHE            64              /* per-client recycled non-surface BOs (avoids alloc + SMMU map/TLB churn) */
+-#define GPU_BO_CACHE_BYTES      (32u << 20)
+-#define GPU_BO_CACHE_MAX_BO     (4u << 20)
++#define GPU_BO_CACHE_BYTES      (128u << 20)
++#define GPU_BO_CACHE_MAX_BO     (24u << 20)
++#define GPU_RETIRE_QUEUE        64              /* async non-blocking retirement for in-flight closed BOs/surfaces */
+ 
+ static IOLock *gGPULock;                        /* around everything that is the GPU's (sweet_gpu_...) */
+ static bool gGPUStopped;                        /* the core stopped answering: nothing is waited for again */
+@@ -286,7 +288,15 @@
+ 	uint64_t address;
+ 	uint64_t size;
+ 	uint32_t flags;
++	uint32_t fence;
++};
++
++struct gpu_retire_entry {
++	IOMemoryDescriptor *memory;
++	uint64_t address;
++	uint64_t size;
+ 	uint32_t fence;
++	SweetSurface *surface;
+ };
+ 
+ class SweetGPUUserClient : public IOUserClient
+@@ -298,6 +308,8 @@
+ 	uint32_t fCacheCount;
+ 	uint64_t fCacheBytes;
+ 	uint32_t fCacheHits;
++	struct gpu_retire_entry fRetire[GPU_RETIRE_QUEUE];
++	uint32_t fRetireCount;
+ 	uint32_t fNextBuffer;                   /* where the search for a free handle starts */
+ 	uint32_t fNextQueue;
+ 	uint32_t fSubmits;
+@@ -306,6 +318,7 @@
+ 	struct gpu_buffer *buffer(uint32_t handle);
+ 	struct gpu_buffer *newBuffer(IOMemoryDescriptor *memory, uint64_t size, uint32_t flags, uint32_t *handle);
+ 	void releaseRawBuffer(IOMemoryDescriptor *memory, uint64_t address, uint64_t size, uint32_t fence, SweetSurface *surface);
++	void drainRetired(bool force);
+ 	void freeBuffer(struct gpu_buffer *b);
+ 	IOReturn gemNew(struct msm_gem_new *request);
+ 	IOReturn surfaceBuffer(struct sweet_surface_request *request);
+@@ -372,6 +385,21 @@
+ 		sweet_gpu_address_free(address, size);
+ 		memory->release();
+ 		OSSafeReleaseNULL(surface);
++	}
++}
++
++void
++SweetGPUUserClient::drainRetired(bool force)
++{
++	uint32_t i = 0;
++	while (i < fRetireCount) {
++		if (!force && fRetire[i].fence != 0 && !gGPUStopped && !sweet_gpu_done(fRetire[i].fence)) {
++			i++;
++			continue;
++		}
++		struct gpu_retire_entry e = fRetire[i];
++		fRetire[i] = fRetire[--fRetireCount];
++		releaseRawBuffer(e.memory, e.address, e.size, e.fence, e.surface);
+ 	}
+ }
+ 
+@@ -388,7 +416,8 @@
+ 	if (memory == NULL) {
+ 		return;
+ 	}
+-	/* Recycle small non-surface BOs without blocking on fence or churning SMMU/TLB. */
++	drainRetired(false);
++	/* Recycle non-surface BOs (up to 24 MiB) without blocking on fence or churning SMMU/TLB. */
+ 	if (surface == NULL && !gGPUStopped && size <= GPU_BO_CACHE_MAX_BO) {
+ 		while (fCacheCount >= GPU_BO_CACHE || fCacheBytes + size > GPU_BO_CACHE_BYTES) {
+ 			uint32_t evict = GPU_BO_CACHE;
+@@ -417,6 +446,16 @@
+ 			return;
+ 		}
+ 	}
++	/* Defer still-in-flight surfaces/large BOs so MSM_GEM_CLOSE never stalls backboardd on gpuWait(). */
++	if (fence != 0 && !gGPUStopped && !sweet_gpu_done(fence) && fRetireCount < GPU_RETIRE_QUEUE) {
++		struct gpu_retire_entry *r = &fRetire[fRetireCount++];
++		r->memory = memory;
++		r->address = address;
++		r->size = size;
++		r->fence = fence;
++		r->surface = surface;
++		return;
++	}
+ 	releaseRawBuffer(memory, address, size, fence, surface);
+ }
+ 
+@@ -438,6 +477,7 @@
+ 			fCacheBytes -= e.size;
+ 			releaseRawBuffer(e.memory, e.address, e.size, e.fence, NULL);
+ 		}
++		drainRetired(true);
+ 		IOLockUnlock(gGPULock);
+ 	}
+ 	if (!isInactive()) {
+@@ -686,6 +726,7 @@
+ 		goto out;
+ 	}
+ 	IOLockLock(gGPULock);
++	drainRetired(false);
+ 	/*
+ 	 * What this processor's cache holds of an IOSurface the GPU is to read or write (somebody drew
+ 	 * into it with this processor, or read it, as the display does) goes out of the cache now: when
+@@ -704,8 +745,9 @@
+ 		seed = b->surface->state != NULL ? *(volatile uint32_t *)((uint8_t *)b->surface->state->getBytesNoCopy() + 0xc) : 0;
+ 		/*
+ 		 * IOSurfaceUnlock bumps `seed` on every CPU write. Skip redundant
+-		 * dc civac over unchanged surfaces (eliminating 25-63 ms glFlush stalls
+-		 * caused by re-flushing 40-80 MB of wallpaper/window textures every 4 ms).
++		 * cache maintenance over unchanged surfaces. For read-only GPU texture
++		 * inputs, use clean-only `dc cvac` (keeping CPU L1/L2/L3 hot!) with one
++		 * single dsb sy barrier after the loop.
+ 		 */
+ 		if (b->pushed != 0 && seed == b->seed &&
+ 		    ((bos[i].flags & MSM_SUBMIT_BO_WRITE) != 0 || b->surface->readOnly ||
+@@ -714,9 +756,13 @@
+ 		}
+ 		b->seed = seed;                 /* (SWEET_SURFACE_STATE_SEED in SweetSurface.cpp) */
+ 		b->pushed = began;
+-		sweet_gpu_to_memory(b->kernel, b->size);
++		if (bos[i].flags & MSM_SUBMIT_BO_WRITE) {
++			sweet_gpu_to_memory(b->kernel, b->size);
++		} else {
++			sweet_gpu_clean_only(b->kernel, b->size);
++		}
+ 	}
+-	sweet_gpu_to_memory(NULL, 0);           /* what the program wrote last is in memory (a barrier) */
++	sweet_gpu_to_memory(NULL, 0);           /* single dsb sy barrier for all cleaned buffers */
+ 	for (uint32_t i = 0; i < nr_cmds; i++) {
+ 		struct gpu_buffer *b = cmds[i].submit_idx < nr_bos ? buffer(bos[cmds[i].submit_idx].handle) : NULL;
+ 
